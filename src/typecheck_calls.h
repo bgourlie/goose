@@ -3650,15 +3650,14 @@ inline void TypeCheck::RecordReturn(FnSpec *tspec, vector<Val> &vals, Node *at) 
 // is one the storage an argument names exactly holds, which for a class of
 // the caller's is a view that class's storage held (RootAlt::classread).
 inline Val TypeCheck::RetAltVal(FnSpec *spec, const RootAlt &alt, vector<Val> &argvals,
-                                TypeExpr *t, Node *at) {
+                                TypeExpr *t, Node *at, bool afterstores) {
     Val m;
     m.type = t;
     // Static data, where every return giving it gave static data: no back
     // edge's, which may pass a parameter the key gave static data anything
     // else (CallResult).
-    m.Set(alt.root, alt.exact && (alt.root || !spec->inprogress), alt.from, alt.slotread);
-    m.alts[0].classread = alt.classread;
-    m.alts[0].projected = alt.projected;
+    m.Add(alt);
+    if (!alt.root && spec->inprogress) m.alts[0].exact = false;
     m.writable = true;
     if (!alt.root || alt.root->isglobal || alt.root->ownerspec) return m;
     auto v = m;
@@ -3669,10 +3668,27 @@ inline Val TypeCheck::RetAltVal(FnSpec *spec, const RootAlt &alt, vector<Val> &a
         auto &a = argvals[p];
         auto x = m;
         auto base = view ? ViewClassOf(spec, p) : spec->params[p]->ref.Root();
-        auto ar = ProjectClass(alt.root, base,
-                               view ? a.held.AsRoots() : ClassArgRoots(spec->argtypes[p], a),
-                               alt.projected && !alt.exact);
-        x.TakeAlts(alt.exact || alt.projected ? ar : Bounds(ar));
+        auto args = view ? a.held.AsRoots() : ClassArgRoots(spec->argtypes[p], a);
+        auto link = alt.ownerlink;
+        auto linked = link && link->componentowner == base && afterstores && !spec->inprogress;
+        Roots ar;
+        if (linked) {
+            // Stores made by the call have been replayed. Read the argument's
+            // link just as an inline field access would, including every owner
+            // the slot may have held.
+            LVal owner;
+            owner.type = GetStructInst(link->componentbase)->ftypes[link->componentfield];
+            owner.isslot = true;
+            owner.TakeAlts(ProjectRoots(args, link->componentbase, link->componentfield));
+            for (auto &slot : owner.alts)
+                if (slot.exact && slot.root && slot.root->type) NoteEnvRead(slot.root);
+            ReadBackLVal(owner);
+            ar = alt.projected ? ProjectRoots(owner, alt.root->componentbase, alt.root->componentfield)
+                               : owner.AsRoots();
+        } else {
+            ar = ProjectClass(alt.root, base, args, alt.projected && !alt.exact);
+        }
+        x.TakeAlts(linked || alt.exact || alt.projected ? ar : Bounds(ar));
         for (auto &xa : x.alts) xa.slotread = alt.slotread && xa.slotread;
         if (alt.classread)
             for (size_t k = 0; k < x.alts.size(); k++)
@@ -3738,7 +3754,7 @@ inline Val TypeCheck::CallResult(Call *c, FnSpec *spec, vector<Val> &argvals) {
                 // Each root a return gives, merged as branches are (§9.2).
                 auto first = true;
                 for (auto &alt : ri.alts.alts) {
-                    auto m = RetAltVal(spec, alt, argvals, v.type, c);
+                    auto m = RetAltVal(spec, alt, argvals, v.type, c, true);
                     v = first ? m : MergeVals(v, true, m, true, c, true);
                     first = false;
                 }

@@ -1505,7 +1505,15 @@ inline Roots TypeCheck::ReadBackRoot(TypeExpr *rt, const Roots &container, bool 
             if (ClassOf(of) == SC_ROOT && IsClassRoot(croot) && croot->componentowner) {
                 auto base = croot;
                 while (base->componentowner) base = base->componentowner;
-                out.Add({ base, false, from });
+                RootAlt a { base, false, from };
+                // Remember one direct owner link. A reference inside an
+                // aggregate field, or a second hop, has no such slot.
+                if (from && croot->componentowner == base) {
+                    auto ft = GetStructInst(croot->componentbase)->ftypes[croot->componentfield];
+                    if (ft->kind == TY_REF && TypeEq(ast.PlainOf(ft->ref->sub), ast.PlainOf(of)))
+                        a.ownerlink = croot;
+                }
+                out.Add(a);
                 continue;
             }
             out.Add({ croot, false, from, false, classread });

@@ -72,6 +72,14 @@ int main() {
     bound.Weaken();
     assert(!bound.alts[0].projected);
     assert(Join(projected, bound) == bound);
+    auto linked = One({ &root, false, nullptr, false, false, true, &source });
+    auto other_link = One({ &root, false, nullptr, false, false, true, &other_source });
+    assert(Join(linked, other_link) == projected);
+    assert(Join(linked, projected) == projected);
+    assert(!linked.Same(other_link, Roots::Compare::Cycle));
+    assert(linked.Same(other_link, Roots::Compare::GlobalReach));
+    linked.Weaken();
+    assert(linked == bound);
     pending.SetUnknown();
     assert(empty.Add(pending));                    // A change in discovery state is feedback too.
     assert(empty == pending);

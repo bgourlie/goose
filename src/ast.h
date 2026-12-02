@@ -515,6 +515,10 @@ struct RootAlt {
     // This excludes sibling fields without claiming one exact owner instance.
     // Reading an ordinary reference out of the component loses this proof.
     bool projected = false;
+    // The owner was loaded directly from this reference field of a parameter's
+    // root struct. A caller can read the same field of its argument and then
+    // project the component, if any, within that owner.
+    VarDef *ownerlink = nullptr;
     bool operator==(const RootAlt &) const = default;
 };
 
@@ -546,7 +550,10 @@ struct Roots {
             return false;
         auto key = [how](RootAlt a) {
             if (how == Compare::Cycle) a.from = nullptr;
-            if (how == Compare::GlobalReach) a.slotread = a.classread = a.projected = false;
+            if (how == Compare::GlobalReach) {
+                a.slotread = a.classread = a.projected = false;
+                a.ownerlink = nullptr;
+            }
             return a;
         };
         for (auto &a : alts)
@@ -597,6 +604,7 @@ struct Roots {
             b.slotread = b.slotread && a.slotread;
             b.classread = b.classread && a.classread;
             b.projected = b.projected && a.projected;
+            if (b.ownerlink != a.ownerlink) b.ownerlink = nullptr;
             if (b.from != a.from) b.from = nullptr;
             return b != before;
         }
@@ -616,6 +624,7 @@ struct Roots {
             a.exact = false;
             a.classread = false;
             a.projected = false;
+            a.ownerlink = nullptr;
         }
     }
     // Where a value was read out of (slotread, classread): nothing a
