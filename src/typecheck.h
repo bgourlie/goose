@@ -1366,7 +1366,7 @@ struct TypeCheck {
     bool Viewable(TypeExpr *t);
     void GrowShrinkElems(TypeExpr *t, vector<TypeExpr *> &out);
     bool GrowShrinkContains(TypeExpr *t, TypeExpr *of);
-    bool RefMayPointInto(VarDef *v, VarDef *root, bool growonly = false,
+    bool RefMayPointInto(VarDef *v, const RootAlt &effect, bool growonly = false,
                          TypeExpr *bound = nullptr);
     bool ClassReadMayPointInto(VarDef *cls, VarDef *root, TypeExpr *bound,
                                bool inplace = false);
@@ -1422,9 +1422,13 @@ struct TypeCheck {
                    : ClassOf(t) != SC_FIXED;
     }
     Roots ProjectRoots(const Roots &parents, TypeExpr *t, int field);
-    bool DifferentComponents(VarDef *a, bool within_a, VarDef *b, bool within_b) {
-        return within_a && within_b && a && b && a->componentbase && b->componentbase &&
-               a->componentfield != b->componentfield && TypeEq(a->componentbase, b->componentbase);
+    // An unbounded shrink checks the target's own storage. A projected
+    // target stays in that field even when its owner is only bounded.
+    bool DifferentComponents(const RootAlt &view, const RootAlt &target, bool ownstorage = false) {
+        auto a = view.root, b = target.root;
+        return (view.exact || view.projected) && (ownstorage || target.exact || target.projected) &&
+               a && b && a->componentbase && b->componentbase && a->componentfield != b->componentfield &&
+               TypeEq(a->componentbase, b->componentbase);
     }
     bool ProjectedFrom(VarDef *root, VarDef *base) {
         for (auto r = root; r; r = r->componentowner) if (r == base) return true;
@@ -1433,6 +1437,9 @@ struct TypeCheck {
     int ClassParam(FnSpec *spec, VarDef *root, bool &view);
     Roots ProjectClass(VarDef *root, VarDef *base, const Roots &args, bool boundowner = false);
     Roots MapClass(FnSpec *spec, VarDef *root, const vector<Val> &args);
+    template<typename F> bool EachCallRoot(FnSpec *spec, const RootAlt &alt,
+                                           const vector<Val> &args, bool afterstores, F mapped);
+    Roots CallRoots(FnSpec *spec, const RootAlt &alt, const vector<Val> &args);
     VarDef *NewVar(string_view name, TypeExpr *type, Line l, bool isvar,
                    VarDef *previous = nullptr);
     VarDef *LookupVar(string_view name, string_view ns, Node *use = nullptr);
@@ -1948,8 +1955,8 @@ struct TypeCheck {
     bool ShrinkMayFree(VarDef *root, TypeExpr *bound, bool growonly, TypeExpr *of,
                        bool byteview);
     bool ShrinkMayMove(VarDef *root, TypeExpr *bound, TypeExpr *t);
-    void CheckHeldShrinks(Node *at, const string &op, VarDef *root,
-                          const string &what, bool growonly, TypeExpr *bound = nullptr);
+    void CheckHeldShrinks(Node *at, const string &op, const RootAlt &effect, const string &what,
+                          bool growonly, TypeExpr *bound);
 
     // ------------------------------------------------------------------
     // Values: the per-node dispatch plus the implicit-conversion rules.
@@ -2618,7 +2625,7 @@ struct TypeCheck {
     // where known, which a parameter's class vd does not say itself.
     // `viaclass`: judged here, recorded for the callers as a class's bound
     // (ShrinkTarget::viaclass).
-    void GrowOnlyShrinkAt(Node *c, const string &op, VarDef *vd, const string &what,
+    void GrowOnlyShrinkAt(Node *c, const string &op, const RootAlt &effect, const string &what,
                           TypeExpr *bound = nullptr, TypeExpr *arr = nullptr,
                           bool viaclass = false);
     // Kills (Kill): the part of a holder a checked location path names, a
@@ -2776,33 +2783,30 @@ struct TypeCheck {
         return s;
     }
 
-    void CheckShrinkHolders(Node *at, const string &op, VarDef *root, const string &what,
-                            TypeExpr *bound = nullptr);
+    void CheckShrinkHolders(Node *at, const string &op, const RootAlt &effect, const string &what,
+                            TypeExpr *bound);
     // Records an event on root for callers: globals and captured owners
     // remain external roots (`external` gets the specialization they are
     // external to), while a specialization's parameter roots map at calls
     // (`param` gets it and the parameter's index).
     template <typename P, typename X> void NoteRootEvent(VarDef *root, P param, X external);
-    void NoteShrink(VarDef *root, TypeExpr *bound = nullptr,
-                    ShrinkBalance balance = SB_UNBALANCED);
-    void ShrinkGrowShrink(Node *at, const string &op, VarDef *root, const string &what,
-                          TypeExpr *bound = nullptr, ShrinkBalance balance = SB_UNBALANCED);
+    void NoteShrink(const RootAlt &effect, TypeExpr *bound, ShrinkBalance balance);
+    void ShrinkGrowShrink(Node *at, const string &op, const RootAlt &effect, const string &what,
+                          TypeExpr *bound, ShrinkBalance balance);
     bool ResizesToMark(Node *recv, Node *len);
     bool SamePath(Node *a, Node *b);
     void CheckCursorBound(SliceExpr *se, TypeExpr *seqtype);
     // An array a shrink may free (§5.1, §5.2): the one in root's own storage,
     // or, where root cannot hold one, one its storage leads to through the
-    // references it holds (`bound`: root only bounds that array's lifetime).
+    // references it holds (an inexact root bounds that array's lifetime).
     // `viaclass`: only where the storage behind a parameter's class of the
     // activation leads, which the class's own target, a bound, records for
     // the call sites (`classbound`).
-    struct ShrinkTarget {
-        VarDef *root = nullptr;
-        bool bound = false;
+    struct ShrinkTarget : RootAlt {
         bool viaclass = false;
     };
     vector<ShrinkTarget> ShrinkTargets(const Roots &roots, TypeExpr *arr, bool slots = false,
-                                       bool classbound = false);
+                                       bool classbound = false, bool deferlinks = false);
     string TargetStr(const ShrinkTarget &t);
     void ShrinkThrough(Node *at, const string &verb, const string &recv, const Roots &roots,
                        TypeExpr *arr, ShrinkBalance balance = SB_UNBALANCED);
@@ -2838,8 +2842,14 @@ struct TypeCheck {
         auto vf = FrameOfScope(d);
         return frames[vf].spec == v->ownerspec && NamesFrame((int)frames.size() - 1, vf);
     }
-    bool CallersJudge(VarDef *r, VarDef *root);
-    void NoteLiveViews(Node *at, const string &prefix, VarDef *root, const string &what,
+    // Distinct parameter links can still hold the same owner. Resolve the
+    // pair together at the call, including when one side is the argument itself.
+    bool CallersResolveOwners(const RootAlt &a, const RootAlt &b) {
+        return a.ownerlink != b.ownerlink && (a.exact || a.ownerlink) && (b.exact || b.ownerlink) &&
+               IsClassRoot(a.root) && IsClassRoot(b.root);
+    }
+    bool CallersJudge(const RootAlt &live, const RootAlt &shrunk);
+    void NoteLiveViews(Node *at, const string &prefix, const RootAlt &shrunk, const string &what,
                        bool growonly, TypeExpr *bound);
     // A view still used after a shrink (NoteLiveViews), or one a callee's
     // pair leads to at a call (ApplyCalleeLiveShrinks): where it may point,

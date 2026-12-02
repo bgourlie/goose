@@ -519,17 +519,27 @@ struct RootAlt {
     // root struct. A caller can read the same field of its argument and then
     // project the component, if any, within that owner.
     VarDef *ownerlink = nullptr;
+    bool SameOrigin(const RootAlt &b) const { return root == b.root && ownerlink == b.ownerlink; }
+    // Only the location is part of a shrink effect. The body that read it
+    // owns the diagnostic source and the slot/class-read proofs.
+    RootAlt EffectRoot() const {
+        return { root, exact, nullptr, false, false, projected, ownerlink };
+    }
+    void Weaken() {
+        exact = classread = projected = false;
+        ownerlink = nullptr;
+    }
     bool operator==(const RootAlt &) const = default;
 };
 
-// Every place a value may point, one alternative per root. A value that may
-// be any of several -- an `if`'s branches, a variable's bindings, a
+// Every place a value may point, one alternative per root and owner link.
+// A value that may be any of several -- an `if`'s branches, a variable's bindings, a
 // function's returns, the candidates a read out of a container has (§9.5)
 // -- has all of theirs, so a rule asks each alternative where it may point
 // and whether it outlives a scope. Empty for a value with no provenance: a
 // null, or no reference at all, which every rule lets pass as static data
-// would. Two alternatives never share a root: adding one that does keeps the
-// weaker of the two.
+// would. Distinct links can be resolved separately at a call site, even
+// when the same class bounds both lifetimes.
 struct Roots {
     small_vector<RootAlt, 1> alts;
     // No places yet: a reference variable read before its binding in a pass
@@ -546,7 +556,7 @@ struct Roots {
     // or the discovery-only unknown bit. Keep those projections explicit.
     enum class Compare { All, Cycle, GlobalReach };
     bool Same(const Roots &o, Compare how = Compare::All) const {
-        if (alts.size() != o.alts.size() || (how != Compare::GlobalReach && unknown != o.unknown))
+        if (how != Compare::GlobalReach && (alts.size() != o.alts.size() || unknown != o.unknown))
             return false;
         auto key = [how](RootAlt a) {
             if (how == Compare::Cycle) a.from = nullptr;
@@ -556,12 +566,13 @@ struct Roots {
             }
             return a;
         };
-        for (auto &a : alts)
-            if (none_of(o.alts.begin(), o.alts.end(), [&](const RootAlt &b) {
-                    return key(a) == key(b);
-                }))
-                return false;
-        return true;
+        auto subset = [&](const Roots &x, const Roots &y) {
+            return x.All([&](const RootAlt &a) {
+                return y.Any([&](const RootAlt &b) { return key(a) == key(b); });
+            });
+        };
+        // Global reach ignores links, so distinct alternatives can coincide.
+        return subset(*this, o) && (how != Compare::GlobalReach || subset(o, *this));
     }
     bool operator==(const Roots &o) const { return Same(o); }
 
@@ -595,16 +606,15 @@ struct Roots {
     }
     // Whether the set changed: a new place, or one it had made weaker. An
     // alternative was read out of a container only where every value joined
-    // at its root was read out of that one (RootAlt::from).
+    // at its root and owner link was read out of that one (RootAlt::from).
     bool Add(const RootAlt &a) {
         for (auto &b : alts) {
-            if (b.root != a.root) continue;
+            if (!b.SameOrigin(a)) continue;
             auto before = b;
             b.exact = b.exact && a.exact;
             b.slotread = b.slotread && a.slotread;
             b.classread = b.classread && a.classread;
             b.projected = b.projected && a.projected;
-            if (b.ownerlink != a.ownerlink) b.ownerlink = nullptr;
             if (b.from != a.from) b.from = nullptr;
             return b != before;
         }
@@ -620,12 +630,16 @@ struct Roots {
     // Every alternative made a bound: the pointee is bounded by each root
     // rather than known to be held in it, or to be a view its storage held.
     void Weaken() {
-        for (auto &a : alts) {
-            a.exact = false;
-            a.classread = false;
-            a.projected = false;
-            a.ownerlink = nullptr;
+        if (alts.size() <= 1 || !Any([](const RootAlt &a) { return a.ownerlink; })) {
+            for (auto &a : alts) a.Weaken();
+            return;
         }
+        Roots bounds;
+        for (auto a : alts) {
+            a.Weaken();
+            bounds.Add(a);
+        }
+        alts = std::move(bounds.alts);
     }
     // Where a value was read out of (slotread, classread): nothing a
     // reference leads to keeps it, nor does a back edge's result, whose
@@ -2180,17 +2194,10 @@ struct StoreEvent {
 // argument's root; the other is too, or is a global or a variable or class
 // of a lexical parent.
 struct LiveShrink {
-    VarDef *shrunk = nullptr;
-    bool shrunkexact = true;
-    // The shrink stays within this root component even when a caller has
-    // yet to determine its owner (RootAlt::projected).
-    bool shrunkprojected = false;
-    // The type of the array shrunk where `shrunk` only bounds it, leading to
-    // it through the references its storage holds; null where it holds it.
+    RootAlt shrunk;
+    // The array type where the root only bounds it.
     TypeExpr *bound = nullptr;
-    VarDef *live = nullptr;      // The root of what is still used.
-    bool liveexact = true;
-    bool liveprojected = false;
+    RootAlt live;
     TypeExpr *pointee = nullptr; // What it points at; null: unknown.
     bool byteview = false;
     bool growonly = false;       // The shrink is §5.1's, else §5.2's.
@@ -2292,7 +2299,7 @@ struct FnRecord {
     // leads to, through the references it holds: the call counts each as a
     // shrink of any array of that type the root, or the argument's root,
     // bounds (TypeCheck::ShrinkTargets).
-    vector<BoundShrink<VarDef *>> shrinkexternalbounds;
+    vector<BoundShrink<RootAlt>> shrinkexternalbounds;
     vector<BoundShrink<int>> shrinkparambounds;
     // The body's shrinks, itself or through its callees, while something it
     // still uses may point into the shrunk array as only the call sites can

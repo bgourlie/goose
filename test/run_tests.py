@@ -2853,6 +2853,15 @@ def main():
             r.fail("line directives", str(e))
     r.show_task(line_directives)
 
+    def owner_provenance():
+        from owner_provenance import check_owner_provenance
+        try:
+            n = check_owner_provenance(exe, gendir)
+            r.ok(f"owner provenance: {n} return and shrink cases")
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+            r.fail("owner provenance", str(e))
+    r.show_task(owner_provenance)
+
     def diagnostics_json():
         from diagnostics_json import check_diagnostics_json
         try:

@@ -74,8 +74,15 @@ int main() {
     assert(Join(projected, bound) == bound);
     auto linked = One({ &root, false, nullptr, false, false, true, &source });
     auto other_link = One({ &root, false, nullptr, false, false, true, &other_source });
-    assert(Join(linked, other_link) == projected);
-    assert(Join(linked, projected) == projected);
+    auto links = Join(linked, other_link);
+    assert(links.alts.size() == 2);
+    assert(links == Join(other_link, linked));
+    assert(Join(links, linked) == links);
+    assert(Join(links, projected) == Join(linked, Join(projected, other_link)));
+    assert(links.Same(projected, Roots::Compare::GlobalReach));
+    assert(projected.Same(links, Roots::Compare::GlobalReach));
+    links.Weaken();
+    assert(links == bound);
     assert(!linked.Same(other_link, Roots::Compare::Cycle));
     assert(linked.Same(other_link, Roots::Compare::GlobalReach));
     linked.Weaken();

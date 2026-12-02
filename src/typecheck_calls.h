@@ -3081,9 +3081,7 @@ inline bool TypeCheck::SameRecord(const FnRecord &a, const FnRecord &b, const Fn
     if (a.liveshrinks.size() != b.liveshrinks.size()) return why("live shrinks");
     for (size_t i = 0; i < a.liveshrinks.size(); i++) {
         auto &p = a.liveshrinks[i], &q = b.liveshrinks[i];
-        if (p.shrunk != q.shrunk || p.shrunkexact != q.shrunkexact ||
-            p.shrunkprojected != q.shrunkprojected || p.live != q.live ||
-            p.liveexact != q.liveexact || p.liveprojected != q.liveprojected ||
+        if (p.shrunk != q.shrunk || p.live != q.live ||
             p.byteview != q.byteview || p.growonly != q.growonly ||
             p.contents != q.contents || p.inplace != q.inplace || !sametype(p.bound, q.bound) ||
             !sametype(p.pointee, q.pointee))
@@ -3662,37 +3660,11 @@ inline Val TypeCheck::RetAltVal(FnSpec *spec, const RootAlt &alt, vector<Val> &a
     if (!alt.root || alt.root->isglobal || alt.root->ownerspec) return m;
     auto v = m;
     auto first = true;
-    for (size_t p = 0; p < spec->params.size() && p < argvals.size(); p++) {
-        auto view = ProjectedFrom(alt.root, ViewClassOf(spec, p));
-        if (!ProjectedFrom(alt.root, spec->params[p]->ref.Root()) && !view) continue;
+    EachCallRoot(spec, alt, argvals, afterstores, [&](size_t p, bool view, const Roots &roots) {
         auto &a = argvals[p];
         auto x = m;
-        auto base = view ? ViewClassOf(spec, p) : spec->params[p]->ref.Root();
-        auto args = view ? a.held.AsRoots() : ClassArgRoots(spec->argtypes[p], a);
-        auto link = alt.ownerlink;
-        auto linked = link && link->componentowner == base && afterstores && !spec->inprogress;
-        Roots ar;
-        if (linked) {
-            // Stores made by the call have been replayed. Read the argument's
-            // link just as an inline field access would, including every owner
-            // the slot may have held.
-            LVal owner;
-            owner.type = GetStructInst(link->componentbase)->ftypes[link->componentfield];
-            owner.isslot = true;
-            owner.TakeAlts(ProjectRoots(args, link->componentbase, link->componentfield));
-            for (auto &slot : owner.alts)
-                if (slot.exact && slot.root && slot.root->type) NoteEnvRead(slot.root);
-            ReadBackLVal(owner);
-            ar = alt.projected ? ProjectRoots(owner, alt.root->componentbase, alt.root->componentfield)
-                               : owner.AsRoots();
-        } else {
-            ar = ProjectClass(alt.root, base, args, alt.projected && !alt.exact);
-        }
-        x.TakeAlts(linked || alt.exact || alt.projected ? ar : Bounds(ar));
+        x.TakeAlts(roots);
         for (auto &xa : x.alts) xa.slotread = alt.slotread && xa.slotread;
-        if (alt.classread)
-            for (size_t k = 0; k < x.alts.size(); k++)
-                x.alts[k].classread = ar.alts[k].exact && IsClassRoot(ar.alts[k].root);
         // The argument itself, or a view of it, where the result is no load
         // out of a slot.
         x.freshview = (view ? a.held.freshview : IsRefOrSlice(spec->argtypes[p]) && a.freshview) &&
@@ -3700,8 +3672,7 @@ inline Val TypeCheck::RetAltVal(FnSpec *spec, const RootAlt &alt, vector<Val> &a
         x.writable = view ? a.held.writable : a.writable;
         v = first ? x : MergeVals(v, true, x, true, at, true);
         first = false;
-        if (!spec->inprogress) break;
-    }
+    });
     return v;
 }
 

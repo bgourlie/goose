@@ -227,14 +227,16 @@ inline bool TypeCheck::Viewable(TypeExpr *t) {
 // `bound` where root only bounds it), a view the storage of a parameter's
 // class held leads where that storage's views do (ClassReadMayPointInto),
 // but for a `var`, as HeldRefsMayPointInto takes one.
-inline bool TypeCheck::RefMayPointInto(VarDef *v, VarDef *root, bool growonly, TypeExpr *bound) {
+inline bool TypeCheck::RefMayPointInto(VarDef *v, const RootAlt &effect, bool growonly, TypeExpr *bound) {
+    auto root = effect.root;
     if (v->refrootknown) {
         for (auto &a : v->ref.alts) {
-            if (DifferentComponents(a.root, a.exact || a.projected, root, !bound)) continue;
+            if (DifferentComponents(a, effect, !bound)) continue;
             if (growonly && a.classread && !v->isvar) {
                 if (ClassReadMayPointInto(a.root, root, bound)) return true;
                 continue;
             }
+            if (CallersResolveOwners(a, effect)) continue;
             if (a.root == root || (!a.exact && Depth(a.root) >= Depth(root))) return true;
         }
     }
@@ -375,7 +377,7 @@ inline bool TypeCheck::HeldRefsMayPointInto(VarDef *v, const Prov &p, TypeExpr *
         // included, so that says where it points, and, where its elements
         // hold references, where those may.
         if (r && !r->type && a.exact && slot) {
-            if (RefMayPointInto(slot, root) || (v && v->isvar && Depth(r) >= Depth(root)))
+            if (RefMayPointInto(slot, { root, false }) || (v && v->isvar && Depth(r) >= Depth(root)))
                 return true;
             if (growonly && HoldsPlainRef(sub->sub) &&
                 HeldRefsMayPointInto(slot, slot->ref, slot->type, root, bound, growonly))
@@ -387,7 +389,7 @@ inline bool TypeCheck::HeldRefsMayPointInto(VarDef *v, const Prov &p, TypeExpr *
             continue;
         }
         if (slot) {
-            if (RefMayPointInto(slot, root) || (v && v->isvar && Depth(slot) >= Depth(root)))
+            if (RefMayPointInto(slot, { root, false }) || (v && v->isvar && Depth(slot) >= Depth(root)))
                 return true;
             continue;
         }
@@ -665,6 +667,7 @@ inline Roots TypeCheck::ProjectRoots(const Roots &parents, TypeExpr *t, int fiel
         return r->type && TypeEq(ast.PlainOf(r->type), ast.PlainOf(t));
     };
     for (auto a : parents.alts) {
+        if (!a.root && a.exact) continue;  // Static data cannot contain a root struct.
         if (a.root && (IsClassRoot(a.root) || (a.exact && hasOwnerType(a.root)))) {
             out.Add(component(a));
         } else {
@@ -721,6 +724,66 @@ inline Roots TypeCheck::MapClass(FnSpec *spec, VarDef *root, const vector<Val> &
     auto base = view ? ViewClassOf(spec, p) : spec->params[p]->ref.Root();
     return ProjectClass(root, base, view ? args[p].held.AsRoots()
                                         : ClassArgRoots(spec->argtypes[p], args[p]));
+}
+
+// Translate one symbolic alternative. A linked field belongs to the parameter
+// that supplied its owner, even when another parameter names the projected
+// component itself. At a recursive back edge every matching argument counts.
+template<typename F> inline bool TypeCheck::EachCallRoot(FnSpec *spec, const RootAlt &alt,
+                                                         const vector<Val> &args, bool afterstores,
+                                                         F mapped) {
+    auto link = alt.ownerlink;
+    auto origin = link ? link->componentowner : alt.root;
+    if (!IsClassRoot(origin)) return false;
+    bool found = false;
+    for (size_t p = 0; p < spec->params.size() && p < args.size(); p++) {
+        auto view = ProjectedFrom(origin, ViewClassOf(spec, p));
+        auto base = view ? ViewClassOf(spec, p) : spec->params[p]->ref.Root();
+        if (!ProjectedFrom(origin, base)) continue;
+        auto parents = view ? args[p].held.AsRoots() : ClassArgRoots(spec->argtypes[p], args[p]);
+        Roots roots;
+        bool linked = link && afterstores && !spec->inprogress;
+        if (linked) {
+            LVal owner;
+            owner.type = GetStructInst(link->componentbase)->ftypes[link->componentfield];
+            owner.isslot = true;
+            owner.TakeAlts(ProjectRoots(parents, link->componentbase, link->componentfield));
+            for (auto &slot : owner.alts)
+                if (slot.exact && slot.root && slot.root->type) NoteEnvRead(slot.root);
+            ReadBackLVal(owner);
+            roots = alt.projected ? ProjectRoots(owner, alt.root->componentbase, alt.root->componentfield)
+                                  : owner.AsRoots();
+        } else {
+            roots = ProjectClass(alt.root, base, parents, alt.projected && !alt.exact);
+        }
+        bool bound = !linked && !alt.exact && !alt.projected;
+        if (bound || alt.classread) {
+            Roots translated;
+            translated.unknown = roots.unknown;
+            for (auto a : roots.alts) {
+                bool held = a.exact && IsClassRoot(a.root);
+                if (bound) {
+                    a.Weaken();
+                    a.from = nullptr;  // A callee load has its own source (Bounds).
+                }
+                if (alt.classread) a.classread = held;
+                translated.Add(a);
+            }
+            roots = std::move(translated);
+        }
+        mapped(p, view, roots);
+        found = true;
+        if (!spec->inprogress) break;
+    }
+    return found;
+}
+
+// Shrink effects are mapped after replaying stores, like returned views.
+inline Roots TypeCheck::CallRoots(FnSpec *spec, const RootAlt &alt, const vector<Val> &args) {
+    Roots out;
+    if (!EachCallRoot(spec, alt, args, true, [&](size_t, bool, const Roots &r) { out.Add(r); }))
+        out.Add(alt);
+    return out;
 }
 
 inline VarDef *TypeCheck::NewVar(string_view name, TypeExpr *type, Line l, bool isvar,

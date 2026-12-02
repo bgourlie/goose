@@ -1271,8 +1271,9 @@ inline bool TypeCheck::ShrinkMayMove(VarDef *root, TypeExpr *bound, TypeExpr *t)
 // Unnamed locations and views retained by an enclosing operation are live
 // just like named references: the values the statement evaluated before the
 // shrink and uses after it (HeldOperands).
-inline void TypeCheck::CheckHeldShrinks(Node *at, const string &op, VarDef *root,
-                                        const string &what, bool growonly, TypeExpr *bound) {
+inline void TypeCheck::CheckHeldShrinks(Node *at, const string &op, const RootAlt &effect,
+                                       const string &what, bool growonly, TypeExpr *bound) {
+    auto root = effect.root;
     HeldOperands([&](const Held &h) {
         auto &[node, v, location, render, elems, loop, reread, inplace] = h;
         // A variable of the loop's body is made after its sequence and gone
@@ -1299,6 +1300,8 @@ inline void TypeCheck::CheckHeldShrinks(Node *at, const string &op, VarDef *root
                         if (!growonly && !inplace && a.slotread) return false;
                         if ((growonly || inplace) && a.classread)
                             return ClassReadMayPointInto(a.root, root, bound, inplace);
+                        if (DifferentComponents(a, effect, !bound)) return false;
+                        if (CallersResolveOwners(a, effect)) return false;
                         return a.root == root || (!a.exact && Depth(a.root) >= Depth(root));
                     });
         // A reference to a slice also reaches where the slice points, and,
@@ -1519,9 +1522,10 @@ inline bool TypeCheck::CallMayWrite(FnSpec *spec, const vector<Val> &argvals, co
 // callers, and each caller's variables are scanned at its call, from that
 // record -- the first caller's too, though this body is checked inside its
 // check -- where the rest of the caller's statement is in view.
-inline void TypeCheck::GrowOnlyShrinkAt(Node *c, const string &op, VarDef *vd,
+inline void TypeCheck::GrowOnlyShrinkAt(Node *c, const string &op, const RootAlt &effect,
                                         const string &what, TypeExpr *bound, TypeExpr *arr,
                                         bool viaclass) {
+    auto vd = effect.root;
     struct ClassType {
         TypeCheck &tc;
         VarDef *cls;
@@ -1569,7 +1573,9 @@ inline void TypeCheck::GrowOnlyShrinkAt(Node *c, const string &op, VarDef *vd,
     // The elements freed: of the array itself, or for a bound, of an array
     // of its type. A parameter class's storage is not known here.
     auto arrtype = ShrunkType(vd, bound);
-    CheckHeldShrinks(c, op, vd, what, true, bound);
+    // A class candidate checked only in this frame records no live pairs.
+    auto target = viaclass ? RootAlt { vd, false } : effect;
+    CheckHeldShrinks(c, op, target, what, true, bound);
     ShrinkScanVars([&](VarDef *v) {
         // The array's own holder is scanned as any other where the fields
         // before its tail may hold references, which may point into the tail.
@@ -1588,7 +1594,7 @@ inline void TypeCheck::GrowOnlyShrinkAt(Node *c, const string &op, VarDef *vd,
             // survives this filter however unrelated its pointee looks.
             auto path = t->kind == TY_REF && ClassOf(t->ref->sub) == SC_RESIZABLE;
             auto into = !path && ShrinkMayFree(vd, bound, true, PointeeOf(t), v->ref.byteview) &&
-                        RefMayPointInto(v, vd, true, bound);
+                        RefMayPointInto(v, target, true, bound);
             // A reference to a slice or to a value holding references, the
             // path to an array included, also reaches what those point at,
             // and so does a slice of such values.
@@ -1662,8 +1668,8 @@ inline void TypeCheck::GrowOnlyShrinkAt(Node *c, const string &op, VarDef *vd,
     // What the other globals hold may yet be stored by functions not checked
     // so far: they are judged once every one has been.
     if (vd->isglobal) NoteGlobalShrink(c, cat("cannot ", op, " ", what), vd, bound);
-    NoteLiveViews(c, cat("cannot ", op, " ", what), vd, what, true, bound);
-    NoteShrink(vd, bound, SB_UNBALANCED);
+    NoteLiveViews(c, cat("cannot ", op, " ", what), effect, what, true, bound);
+    NoteShrink(effect, bound, SB_UNBALANCED);
     NoteShrinkOrder(vd, bound);
 }
 
@@ -2165,11 +2171,11 @@ inline void TypeCheck::ApplyCalleeStores(FnSpec *spec, vector<Val> &argvals, Nod
                                   TargetStr(t), ", which ", rname, " does not outlive (§9.2)"));
                 }
                 if (once(t.root, a.root))
-                    push(t.root, a, e.pointee, src, classread, e.byteview, e.reached, t.bound,
+                    push(t.root, a, e.pointee, src, classread, e.byteview, e.reached, !t.exact,
                          e.slot, e.sliceref);
             }
             if (e.slot && first)
-                slotstores.push_back({ t.root, t.bound, e,
+                slotstores.push_back({ t.root, !t.exact, e,
                                        cat(" through ", spec->sf->name, "'s parameter ", pname,
                                            widen ? ", which may name it" : "") });
         }
@@ -2851,9 +2857,10 @@ inline bool TypeCheck::IsGrowOnlyRootVar(VarDef *r) {
 // scope may refer into it. Such references are held only by variables
 // (they cannot be stored), so the scan is exact, up to a `var` reference
 // the same-depth rebinding rule could have retargeted into it.
-inline void TypeCheck::CheckShrinkHolders(Node *at, const string &op, VarDef *root,
+inline void TypeCheck::CheckShrinkHolders(Node *at, const string &op, const RootAlt &effect,
                                           const string &what, TypeExpr *bound) {
-    CheckHeldShrinks(at, op, root, what, false, bound);
+    auto root = effect.root;
+    CheckHeldShrinks(at, op, effect, what, false, bound);
     ShrinkScanVars([&](VarDef *v) {
         if (v == root || !v->type) return;
         if (!IsRefOrSlice(v->type)) return;
@@ -2870,7 +2877,8 @@ inline void TypeCheck::CheckShrinkHolders(Node *at, const string &op, VarDef *ro
         // can.
         auto into = ShrinkMayFree(root, bound, false, PointeeOf(v->type), v->ref.byteview) &&
                     (v->ref.Any([&](const RootAlt &a) {
-                         return !DifferentComponents(a.root, a.exact || a.projected, root, !bound) &&
+                         return (v->componentowner || !CallersResolveOwners(a, effect)) &&
+                                !DifferentComponents(a, effect, !bound) &&
                                 !a.slotread && (a.root == root ||
                                                 (!a.exact && Depth(a.root) >= Depth(root)));
                      }) ||
@@ -2928,7 +2936,7 @@ inline void TypeCheck::NoteRootEvent(VarDef *root, P param, X external) {
 // Records a shrink for callers (§5.2), a bound's with the type of the array
 // its storage leads to. An array stays balanced only while every shrink of
 // it is.
-inline void TypeCheck::NoteShrink(VarDef *root, TypeExpr *bound, ShrinkBalance balance) {
+inline void TypeCheck::NoteShrink(const RootAlt &effect, TypeExpr *bound, ShrinkBalance balance) {
     auto note = [&](auto &bounds, auto key) {
         for (auto &b : bounds)
             if (b.key == key && TypeEq(b.type, bound)) {
@@ -2941,13 +2949,13 @@ inline void TypeCheck::NoteShrink(VarDef *root, TypeExpr *bound, ShrinkBalance b
         auto [it, fresh] = entries.try_emplace(key, balance);
         if (!fresh) it->second = std::max(it->second, balance);
     };
-    NoteRootEvent(root,
+    NoteRootEvent(effect.root,
                   [&](FnSpec *s, int i) {
                       if (bound) note(s->record.shrinkparambounds, i);
                       else mark(s->record.shrinkparams, i);
                   },
                   [&](FnSpec *s, VarDef *r) {
-                      if (bound) note(s->record.shrinkexternalbounds, r);
+                      if (bound) note(s->record.shrinkexternalbounds, effect);
                       else mark(s->record.shrinkexternals, r);
                   });
 }
@@ -2999,13 +3007,13 @@ inline void TypeCheck::NoteShrinkOrder(VarDef *root, TypeExpr *bound) {
                   [&](FnSpec *s, VarDef *r) { note(s, -1, r); });
 }
 
-inline void TypeCheck::ShrinkGrowShrink(Node *at, const string &op, VarDef *root,
+inline void TypeCheck::ShrinkGrowShrink(Node *at, const string &op, const RootAlt &effect,
                                         const string &what, TypeExpr *bound,
                                         ShrinkBalance balance) {
-    if (!root) return;
-    CheckShrinkHolders(at, op, root, what, bound);
-    NoteLiveViews(at, cat("cannot ", op), root, what, false, bound);
-    NoteShrink(root, bound, balance);
+    if (!effect.root) return;
+    CheckShrinkHolders(at, op, effect, what, bound);
+    NoteLiveViews(at, cat("cannot ", op), effect, what, false, bound);
+    NoteShrink(effect, bound, balance);
 }
 
 // Whether `recv.resize(len)` is a balanced shrink (§5.2): len names a `let`
@@ -3093,22 +3101,29 @@ inline void TypeCheck::CheckCursorBound(SliceExpr *se, TypeExpr *seqtype) {
 // itself coming first.
 inline vector<TypeCheck::ShrinkTarget> TypeCheck::ShrinkTargets(const Roots &roots,
                                                                  TypeExpr *arr, bool slots,
-                                                                 bool classbound) {
+                                                                 bool classbound, bool deferlinks) {
     vector<ShrinkTarget> out;
-    auto add = [&](VarDef *r, bool bound, bool viaclass) {
-        for (auto &t : out)
-            if (t.root == r) {
-                t.bound = t.bound && bound;
-                t.viaclass = t.viaclass && viaclass;
-                return;
-            }
-        out.push_back({ r, bound, viaclass });
+    auto add = [&](const RootAlt &place, bool viaclass) {
+        for (auto &t : out) {
+            if (!t.SameOrigin(place)) continue;
+            t.exact = t.exact || place.exact;
+            t.projected = t.projected && place.projected;
+            t.viaclass = t.viaclass && viaclass;
+            return;
+        }
+        out.push_back({ place, viaclass });
     };
     auto own = classbound ? CurRealFrame().spec : nullptr;
     for (auto &a : roots.alts) {
         auto root = a.root;
         if (a.exact) {
-            if (root) add(root, false, false);
+            if (root) add(a.EffectRoot(), false);
+            continue;
+        }
+        // A direct link identifies the caller slot that supplies the owner.
+        // Defer its component to that caller, as for a reference parameter.
+        if (deferlinks && arr && a.ownerlink && a.projected) {
+            add(a.EffectRoot(), false);
             continue;
         }
         auto behind = own && IsClassRoot(root) && (!a.from || a.from == root) &&
@@ -3121,10 +3136,10 @@ inline vector<TypeCheck::ShrinkTarget> TypeCheck::ShrinkTargets(const Roots &roo
                 isbound = true;
                 for (auto &c : cands.alts) if (c.root == root && c.exact) isbound = false;
             }
-            add(root, isbound, false);
+            add({ root, !isbound }, false);
         }
         for (auto &c : cands.alts)
-            if (c.root && c.root != root) add(c.root, !c.exact, behind);
+            if (c.root && c.root != root) add({ c.root, c.exact }, behind);
     }
     return out;
 }
@@ -3132,7 +3147,7 @@ inline vector<TypeCheck::ShrinkTarget> TypeCheck::ShrinkTargets(const Roots &roo
 // One of those as a diagnostic names it: a bound by what it leads to, the
 // caller's storage for a parameter's class.
 inline string TypeCheck::TargetStr(const ShrinkTarget &t) {
-    if (!t.bound) return string(t.root->name);
+    if (t.exact) return string(t.root->name);
     if (!t.root->type) return cat("the caller's storage behind ", t.root->name);
     return cat("what ", t.root->name, "'s references lead to");
 }
@@ -3145,16 +3160,16 @@ inline void TypeCheck::ShrinkThrough(Node *at, const string &verb, const string 
                                      const Roots &roots, TypeExpr *arr, ShrinkBalance balance) {
     auto root = roots.Root();
     auto growonly = GrowOnlyTail(arr);
-    for (auto &t : ShrinkTargets(roots, arr, false, growonly)) {
-        auto bound = t.bound ? arr : nullptr;
+    for (auto &t : ShrinkTargets(roots, arr, false, growonly, true)) {
+        auto bound = t.exact ? nullptr : arr;
         if (growonly) {
             auto what = t.root == root ? string(t.root->name)
                                        : cat(t.root->name, " (which ", recv, " may point at)");
-            GrowOnlyShrinkAt(at, verb, t.root, what, bound, arr, t.viaclass);
+            GrowOnlyShrinkAt(at, verb, t, what, bound, arr, t.viaclass);
         } else {
             auto what = t.root == root ? recv : cat(t.root->name, ", which ", recv,
                                                     " may point at");
-            ShrinkGrowShrink(at, cat(verb, " ", recv), t.root, what, bound, balance);
+            ShrinkGrowShrink(at, cat(verb, " ", recv), t, what, bound, balance);
         }
         NoteShrinkEvent(at, t.root, bound, cat(verb, " ", recv), arr);
     }
@@ -3163,7 +3178,9 @@ inline void TypeCheck::ShrinkThrough(Node *at, const string &verb, const string 
 // Whether a view rooted at r, still used after a shrink of root, is one
 // only the callers can tell apart from the array: one of the two is a
 // parameter's class. The scans judge every other view.
-inline bool TypeCheck::CallersJudge(VarDef *r, VarDef *root) {
+inline bool TypeCheck::CallersJudge(const RootAlt &live, const RootAlt &shrunk) {
+    if (CallersResolveOwners(live, shrunk)) return true;
+    auto r = live.root, root = shrunk.root;
     return r && r != root && !IsTemp(r) && (IsClassRoot(r) || IsClassRoot(root));
 }
 
@@ -3174,8 +3191,9 @@ inline bool TypeCheck::CallersJudge(VarDef *r, VarDef *root) {
 // array the view points into. Kept for the call sites (NoteLiveShrink).
 // `prefix` names the shrink as the scans' errors do; `bound` is the type of
 // the array where root only bounds it.
-inline void TypeCheck::NoteLiveViews(Node *at, const string &prefix, VarDef *root,
+inline void TypeCheck::NoteLiveViews(Node *at, const string &prefix, const RootAlt &shrunk,
                                      const string &what, bool growonly, TypeExpr *bound) {
+    auto root = shrunk.root;
     auto current = CurRealFrame().spec;
     // Neither a class nor a view rooted outside the activation can be in an
     // array the activation owns, and every array a local of it only bounds
@@ -3248,15 +3266,14 @@ inline void TypeCheck::NoteLiveViews(Node *at, const string &prefix, VarDef *roo
         if (growonly && !pathslive && w.contents && !w.inplace && w.pointee && arrtype &&
             !CanHoldViewInto(w.pointee, arrtype))
             return false;
-        return (w.contents || CallersJudge(a.root, root)) &&
+        return (w.contents || CallersJudge(a, shrunk)) &&
                (growonly || w.reached || w.inplace || !a.slotread);
     };
     // Every place a view may point that the callers judge, as a pair each.
     auto note = [&](const LiveView &w, const string &name) {
         for (auto &a : w.p.alts) {
             if (!judges(w, a)) continue;
-            LiveShrink ls { .shrunk = root, .shrunkexact = !bound, .bound = bound,
-                            .live = a.root, .liveexact = a.exact, .liveprojected = a.projected,
+            LiveShrink ls { .shrunk = shrunk, .bound = bound, .live = a.EffectRoot(),
                             .pointee = w.pointee,
                             .byteview = w.p.byteview, .growonly = growonly, .name = name,
                             .contents = w.contents, .inplace = w.inplace };
@@ -3482,7 +3499,7 @@ template<typename F> void TypeCheck::EachHolderRoot(VarDef *holder, size_t from,
 // array is not the activation's own. False where nothing can tell the two
 // apart.
 inline bool TypeCheck::NoteLiveShrink(LiveShrink ls, FnSpec *current) {
-    auto s = ls.shrunk, l = ls.live;
+    auto s = ls.shrunk.root, l = ls.live.root;
     if (!s || !l || IsTemp(s) || IsTemp(l)) return true;
     auto outside = [&](VarDef *v) {
         return IsClassRoot(v) || (v->type && (v->isglobal || v->ownerspec != current));
@@ -3495,7 +3512,7 @@ inline bool TypeCheck::NoteLiveShrink(LiveShrink ls, FnSpec *current) {
         if (!current) return false;
         if (!outside(s)) return true;
     } else {
-        if (DifferentComponents(l, ls.liveexact || ls.liveprojected, s, ls.shrunkexact)) return true;
+        if (DifferentComponents(ls.live, ls.shrunk)) return true;
         // What a rendering walks in place goes with the storage it lies in,
         // a shrink of either kind relaying it out; its fixed-size parts, and
         // what they refer to, are judged as any view is.
@@ -3505,7 +3522,7 @@ inline bool TypeCheck::NoteLiveShrink(LiveShrink ls, FnSpec *current) {
         // A callee's shrink of a class, mapped onto an argument whose root
         // only bounds it: the array may be any of the shrink's kind in what
         // that root leads to (BoundReach).
-        if (!mayfree && !ls.shrunkexact && !ls.bound) {
+        if (!mayfree && !ls.shrunk.exact && !ls.bound) {
             vector<TypeExpr *> reach;
             BoundReach(s, reach);
             for (auto t : reach) {
@@ -3520,23 +3537,24 @@ inline bool TypeCheck::NoteLiveShrink(LiveShrink ls, FnSpec *current) {
         if (!mayfree) return true;
         // A view into storage that cannot hold an array of the bound's type
         // is not in the array freed.
-        if (ls.bound && l->type && ls.liveexact && !CanContain(LoadType(l->type), ls.bound))
+        if (ls.bound && l->type && ls.live.exact && !CanContain(LoadType(l->type), ls.bound))
             return true;
-        if (MayAliasRoots(l, ls.liveexact, s, ls.shrunkexact, current) == AL_NO) return true;
-        if (!current || s == l || (!IsClassRoot(s) && !IsClassRoot(l)) || !outside(s) ||
-            !outside(l))
+        if (MayAliasRoots(l, ls.live.exact, s, ls.shrunk.exact, current) == AL_NO) return true;
+        if (!current || (s == l && !CallersResolveOwners(ls.live, ls.shrunk)) ||
+            (!IsClassRoot(s) && !IsClassRoot(l)) || !outside(s) || !outside(l))
             return false;
     }
     for (auto &e : current->record.liveshrinks) {
-        if (e.shrunk != s || e.live != l || !e.bound != !ls.bound || e.contents != ls.contents ||
-            e.inplace != ls.inplace || e.growonly != ls.growonly)
+        if (!e.shrunk.SameOrigin(ls.shrunk) || !e.live.SameOrigin(ls.live) ||
+            !e.bound != !ls.bound || e.contents != ls.contents || e.inplace != ls.inplace ||
+            e.growonly != ls.growonly)
             continue;
         if (e.bound && !TypeEq(e.bound, ls.bound)) continue;
         if (e.contents && !TypeEq(e.pointee, ls.pointee)) continue;
-        e.shrunkexact = e.shrunkexact && ls.shrunkexact;
-        e.shrunkprojected = e.shrunkprojected && ls.shrunkprojected;
-        e.liveexact = e.liveexact && ls.liveexact;
-        e.liveprojected = e.liveprojected && ls.liveprojected;
+        e.shrunk.exact = e.shrunk.exact && ls.shrunk.exact;
+        e.shrunk.projected = e.shrunk.projected && ls.shrunk.projected;
+        e.live.exact = e.live.exact && ls.live.exact;
+        e.live.projected = e.live.projected && ls.live.projected;
         if (e.pointee && (!ls.pointee || !TypeEq(e.pointee, ls.pointee))) e.pointee = nullptr;
         e.byteview = e.byteview || ls.byteview;
         return true;
@@ -3558,35 +3576,11 @@ inline void TypeCheck::ApplyCalleeLiveShrinks(Node *at, FnSpec *spec, vector<Val
     auto record = RecordOf(spec);
     if (!record) return;   // A cycle's first round: no record yet.
     auto caller = CurRealFrame().spec;
-    // What each parameter's class stands for here, and each parameter's
-    // view, the slice its slot held; what the temporaries among the
-    // arguments hold.
-    vector<Roots> args, views;
     TempHolds temps;
-    args.reserve(argvals.size());
-    views.reserve(argvals.size());
-    for (size_t q = 0; q < spec->argtypes.size() && q < argvals.size(); q++) {
-        args.push_back(ClassArgRoots(spec->argtypes[q], argvals[q]));
-        views.push_back(ViewClassOf(spec, q) ? argvals[q].held.AsRoots() : Roots {});
+    for (auto &arg : argvals) {
         ReadBack held;
-        if (TempContents(argvals[q], held)) temps.push_back({ argvals[q].Root(), held.roots });
+        if (TempContents(arg, held)) temps.push_back({ arg.Root(), held.roots });
     }
-    // A class root of the callee, as seen from here: every place the
-    // argument may point, or for a view every place its slot's slice may.
-    auto mapped = [&](VarDef *r, bool exact, bool projected) -> Roots {
-        bool view = false;
-        auto p = ClassParam(spec, r, view);
-        if (p >= 0 && p < (int)args.size()) {
-            auto base = view ? ViewClassOf(spec, p) : spec->params[p]->ref.Root();
-            auto m = ProjectClass(r, base, view ? views[p] : args[p], projected && !exact);
-            if (!exact && !projected) m.Weaken();
-            return m;
-        }
-        Roots one;
-        one.Set(r, exact);
-        one.alts[0].projected = projected;
-        return one;
-    };
     // The storage a reference parameter's class stands for, where it is a
     // resizable value, which a shrink of the class shrinks: the type an
     // argument's root that only bounds it leads to (ApplyCalleeShrinks).
@@ -3605,31 +3599,28 @@ inline void TypeCheck::ApplyCalleeLiveShrinks(Node *at, FnSpec *spec, vector<Val
     for (size_t k = 0; k < record->liveshrinks.size(); k++) {
         auto orig = record->liveshrinks[k];
         auto livename = orig.name;
-        auto shrunk = mapped(orig.shrunk, orig.shrunkexact, orig.shrunkprojected);
-        auto live = mapped(orig.live, orig.liveexact, orig.liveprojected);
-        auto shrunkat = orig.shrunkexact && !orig.bound ? storage(orig.shrunk) : nullptr;
+        auto shrunk = CallRoots(spec, orig.shrunk, argvals);
+        auto live = CallRoots(spec, orig.live, argvals);
+        auto shrunkat = orig.shrunk.exact && !orig.bound ? storage(orig.shrunk.root) : nullptr;
         // What is still used is the argument passed for a parameter, itself:
         // one loaded out of a field, an element or a global points into no
         // grow-shrink array (§5.2), as the scans say of a slot read.
         auto liveparam = false;
         for (size_t p = 0; p < spec->params.size(); p++)
-            liveparam = liveparam || spec->params[p]->ref.Root() == orig.live;
+            liveparam = liveparam || spec->params[p]->ref.Root() == orig.live.root;
         auto slotsafe = liveparam && !orig.growonly && !orig.inplace && !orig.contents;
         for (auto &sa : shrunk.alts) {
             for (auto &la : live.alts) {
                 if (slotsafe && la.slotread) continue;
                 auto ls = orig;
-                ls.shrunk = sa.root;
-                ls.shrunkexact = sa.exact;
-                ls.shrunkprojected = sa.projected;
+                ls.shrunk = sa.EffectRoot();
                 if (!sa.exact && shrunkat) ls.bound = shrunkat;
-                ls.live = la.root;
-                ls.liveexact = la.exact;
-                ls.liveprojected = la.projected;
-                if (!ls.shrunk || !ls.live) continue;
+                ls.live = la.EffectRoot();
+                if (!ls.shrunk.root || !ls.live.root) continue;
                 // Passed on from the caller's parameter: that is what its
                 // callers see used.
-                if (ls.live != orig.live && IsClassRoot(ls.live)) ls.name = string(ls.live->name);
+                if (ls.live.root != orig.live.root && IsClassRoot(ls.live.root))
+                    ls.name = string(ls.live.root->name);
                 // What the storage the argument names holds, where the pair
                 // is about that: each view it leads to as the caller sees
                 // it, by its record of the storage (HeldViews), a class of
@@ -3656,9 +3647,7 @@ inline void TypeCheck::ApplyCalleeLiveShrinks(Node *at, FnSpec *spec, vector<Val
                                         [&](auto &t) { return t.first == la.root; })) {
                     auto x = ls;
                     x.contents = false;
-                    x.live = ls.shrunk;
-                    x.liveexact = false;
-                    x.liveprojected = false;
+                    x.live = { ls.shrunk.root, false };
                     x.pointee = nullptr;
                     each.push_back(x);
                 } else {
@@ -3670,13 +3659,11 @@ inline void TypeCheck::ApplyCalleeLiveShrinks(Node *at, FnSpec *spec, vector<Val
                     for (auto &w : vs) {
                         for (auto &b : w.p.alts) {
                             auto x = ls;
-                            x.live = b.root;
-                            x.liveexact = b.exact;
-                            x.liveprojected = b.projected;
+                            x.live = b.EffectRoot();
                             x.pointee = w.pointee;
                             x.byteview = w.p.byteview;
                             x.contents = w.contents;
-                            if (x.live) each.push_back(x);
+                            if (x.live.root) each.push_back(x);
                         }
                     }
                 }
@@ -3686,23 +3673,23 @@ inline void TypeCheck::ApplyCalleeLiveShrinks(Node *at, FnSpec *spec, vector<Val
                     // root, or where that only bounds the array, the view's
                     // own, or else the first array it bounds that the view
                     // may point into, of the bound's type where it has one.
-                    auto arr = x.shrunkexact || !x.liveexact ? x.shrunk : x.live;
-                    auto unnamed = x.bound && arr != x.live;
+                    auto arr = x.shrunk.exact || !x.live.exact ? x.shrunk.root : x.live.root;
+                    auto unnamed = x.bound && arr != x.live.root;
                     auto st = x.bound ? x.bound
-                                      : x.shrunk->type ? LoadType(x.shrunk->type) : nullptr;
-                    if (!x.shrunkexact && !x.liveexact && st) {
+                                      : x.shrunk.root->type ? LoadType(x.shrunk.root->type) : nullptr;
+                    if (!x.shrunk.exact && !x.live.exact && st) {
                         Roots one;
-                        one.Set(x.shrunk, false);
+                        one.Set(x.shrunk.root, false);
                         for (auto &t : ShrinkTargets(one, st)) {
-                            if (t.bound ||
-                                MayAliasRoots(x.live, false, t.root, true, caller) == AL_NO)
+                            if (!t.exact ||
+                                MayAliasRoots(x.live.root, false, t.root, true, caller) == AL_NO)
                                 continue;
                             arr = t.root;
                             unnamed = false;
                             break;
                         }
                     }
-                    auto what = unnamed ? cat("an array ", x.shrunk->name, " leads to")
+                    auto what = unnamed ? cat("an array ", x.shrunk.root->name, " leads to")
                                         : string(arr->name);
                     Error(at, cat("cannot call ", name, ": it ",
                                   x.bound || !shrunk.Exact() ? "may shrink " : "shrinks ",
@@ -3734,15 +3721,13 @@ inline void TypeCheck::ApplyCalleeShrinks(Node *at, FnSpec *spec, vector<Val> &a
     // §5.1 scan (variables and recorded stores), a grow-shrink one the §5.2
     // scan (variables only) and the pairs its callers judge (NoteLiveViews),
     // unless it is judged balanced.
-    struct Hit {
-        VarDef *root;
+    struct Hit : ShrinkTarget {
         TypeExpr *bound;
         TypeExpr *arr;   // Null where the record does not say.
         bool growonly;
         ShrinkBalance balance;
         const char *how;
         const FnRecord::ShrinkOrder *order;   // Null where the record does not say.
-        bool viaclass;
     };
     vector<Hit> hits;
     auto storesbase = storeevents.size();
@@ -3792,12 +3777,11 @@ inline void TypeCheck::ApplyCalleeShrinks(Node *at, FnSpec *spec, vector<Val> &a
                 callorder = { storesbase, &origins, h.order->before, &classorigins, classbase };
                 for (auto &[p, path] : h.order->kills) argkill(p, path);
             }
-            GrowOnlyShrinkAt(at, what, h.root, string(h.root->name), h.bound, h.arr,
-                             h.viaclass);
+            GrowOnlyShrinkAt(at, what, h, string(h.root->name), h.bound, h.arr, h.viaclass);
         } else if (judged == SB_UNBALANCED) {
-            ShrinkGrowShrink(at, op, h.root, string(h.root->name), h.bound);
+            ShrinkGrowShrink(at, op, h, string(h.root->name), h.bound, judged);
         } else {
-            NoteShrink(h.root, h.bound, judged);
+            NoteShrink(h, h.bound, judged);
         }
         NoteShrinkEvent(at, h.root, h.bound, op, h.arr);
     };
@@ -3809,11 +3793,11 @@ inline void TypeCheck::ApplyCalleeShrinks(Node *at, FnSpec *spec, vector<Val> &a
                       ShrinkBalance balance, const FnRecord::ShrinkOrder *order,
                       bool classbound = false) {
         auto growonly = arr ? GrowOnlyTail(arr) : IsGrowOnlyRootVar(roots.Root());
-        for (auto &t : ShrinkTargets(roots, arr, false, classbound && growonly))
-            hits.push_back({ t.root, t.bound ? arr : nullptr, arr, growonly,
+        for (auto &t : ShrinkTargets(roots, arr, false, classbound && growonly, true))
+            hits.push_back({ t, t.exact ? nullptr : arr, arr, growonly,
                              growonly ? SB_UNBALANCED : balance,
                              roots.Exact() && t.root == roots.Root() ? how : "may shrink",
-                             order, t.viaclass });
+                             order });
     };
     {
         struct Restore {
@@ -3947,9 +3931,8 @@ inline void TypeCheck::ApplyCalleeShrinks(Node *at, FnSpec *spec, vector<Val> &a
                orderof(-1, vd, nullptr));
     }
     for (auto &b : rec->shrinkexternalbounds) {
-        auto one = MapClass(spec, b.key, argvals);
-        one.Weaken();
-        shrink(one, b.type, "may shrink", b.balance, orderof(-1, b.key, b.type));
+        auto one = CallRoots(spec, b.key, argvals);
+        shrink(one, b.type, "may shrink", b.balance, orderof(-1, b.key.root, b.type));
     }
     // A balanced shrink frees nothing a view of the array taken before
     // the call points into, unless the call may also shrink that array

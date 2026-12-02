@@ -1230,13 +1230,13 @@ inline bool TypeCheck::FitsAt(Val &v, TypeExpr *dt) {
                     // looser copy.
                     if (!Is<StructLit>(fitnode) && !Is<ArrayLit>(fitnode))
                         RecordStore(d.root, roots, v.byteview, nullptr, v.holderfrom, reached,
-                                    d.bound);
+                                    !d.exact);
                 } else {
                     RecordStore(d.root, roots, v.byteview, PointeeOf(t), nullptr, reached,
-                                d.bound, curdst.slot,
+                                !d.exact, curdst.slot,
                                 t->kind == TY_REF && PointeeOf(t)->kind == TY_SLICE);
                     if (curdst.slot)
-                        StoreIntoSlot(fitnode, d.root, d.bound, dt, v,
+                        StoreIntoSlot(fitnode, d.root, !d.exact, dt, v,
                                       curdst.roots.Exact()
                                           ? " through a reference"
                                           : " through a reference that may name it");
@@ -3160,6 +3160,14 @@ inline TypeCheck::LitDeep TypeCheck::CheckInits(StructLit *sl, vector<Field> &fi
         if (fields[i].ispad) continue;
         auto fi = ordered[i];
         fi.name = fields[i].name;
+        // A null owner link is a known empty slot. With no store on record
+        // a read would have to consider every owner in scope (§9.5).
+        if (selft->kind == TY_STRUCT && selft->struc->st->isroot &&
+            IsOptional(ftypes[i]) && ClassOf(ftypes[i]->ref->sub) == SC_ROOT) {
+            auto init = fi.val ? fi.val : fields[i].defaultval;
+            if (!init || Is<NullLit>(init))
+                AddContents(rootowner->components[i], { nullptr, true }, false, nullptr);
+        }
         if (!fi.val) {
             if (fields[i].defaultval) {
                 fi.val = fields[i].defaultval->Clone(ast);
