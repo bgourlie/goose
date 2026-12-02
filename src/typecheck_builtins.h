@@ -3578,7 +3578,7 @@ inline void TypeCheck::ApplyCalleeLiveShrinks(Node *at, FnSpec *spec, vector<Val
         auto p = ClassParam(spec, r, view);
         if (p >= 0 && p < (int)args.size()) {
             auto base = view ? ViewClassOf(spec, p) : spec->params[p]->ref.Root();
-            auto m = ProjectClass(r, base, view ? views[p] : args[p]);
+            auto m = ProjectClass(r, base, view ? views[p] : args[p], projected && !exact);
             if (!exact && !projected) m.Weaken();
             return m;
         }

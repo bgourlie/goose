@@ -651,13 +651,22 @@ inline VarDef *TypeCheck::RootComponent(VarDef *owner, TypeExpr *t, int field) {
 inline Roots TypeCheck::ProjectRoots(const Roots &parents, TypeExpr *t, int field) {
     Roots out;
     out.unknown = parents.unknown;
+    auto component = [&](RootAlt a) {
+        // Following a stored owner reference leaves the component that held
+        // it. Only the enclosing class bounds the new owner (ReadBackRoot).
+        if (!a.exact && IsClassRoot(a.root))
+            while (a.root->componentowner) a.root = a.root->componentowner;
+        a.root = RootComponent(a.root, t, field);
+        a.projected = true;
+        a.slotread = a.classread = false;
+        return a;
+    };
+    auto hasOwnerType = [&](VarDef *r) {
+        return r->type && TypeEq(ast.PlainOf(r->type), ast.PlainOf(t));
+    };
     for (auto a : parents.alts) {
-        if (a.root && (IsClassRoot(a.root) ||
-                      (a.root->type && TypeEq(ast.PlainOf(a.root->type), ast.PlainOf(t))))) {
-            a.root = RootComponent(a.root, t, field);
-            a.projected = true;
-            a.slotread = a.classread = false;
-            out.Add(a);
+        if (a.root && (IsClassRoot(a.root) || (a.exact && hasOwnerType(a.root)))) {
+            out.Add(component(a));
         } else {
             // A loaded owner reference may only have a lifetime bound. Enumerate
             // the owners it can reach; never invent an exact owner from that bound.
@@ -672,14 +681,7 @@ inline Roots TypeCheck::ProjectRoots(const Roots &parents, TypeExpr *t, int fiel
                     if (!b.exact) projected.Add(b);
                     continue;
                 }
-                if (b.root == a.root) continue;
-                if (IsClassRoot(b.root) || (b.root->type &&
-                    TypeEq(ast.PlainOf(b.root->type), ast.PlainOf(t)))) {
-                    b.root = RootComponent(b.root, t, field);
-                    b.projected = true;
-                    b.slotread = b.classread = false;
-                    projected.Add(b);
-                }
+                if (IsClassRoot(b.root) || hasOwnerType(b.root)) projected.Add(component(b));
             }
             if (projected.None()) projected.Add({ a.root, false, a.from, a.slotread, a.classread });
             out.Add(projected);
@@ -698,7 +700,14 @@ inline int TypeCheck::ClassParam(FnSpec *spec, VarDef *root, bool &view) {
     return -1;
 }
 
-inline Roots TypeCheck::ProjectClass(VarDef *root, VarDef *base, const Roots &args) {
+inline Roots TypeCheck::ProjectClass(VarDef *root, VarDef *base, const Roots &args, bool boundowner) {
+    // A projected component of an inexact owner identifies the field. Its
+    // owner can be any instance the argument bounds, including one reached
+    // through a stored reference to another owner of the same type.
+    if (boundowner) {
+        assert(root && root->componentbase);
+        return ProjectRoots(Bounds(args), root->componentbase, root->componentfield);
+    }
     if (root == base) return args;
     assert(root && root->componentowner);
     return ProjectRoots(ProjectClass(root->componentowner, base, args),

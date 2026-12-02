@@ -1431,7 +1431,7 @@ struct TypeCheck {
         return false;
     }
     int ClassParam(FnSpec *spec, VarDef *root, bool &view);
-    Roots ProjectClass(VarDef *root, VarDef *base, const Roots &args);
+    Roots ProjectClass(VarDef *root, VarDef *base, const Roots &args, bool boundowner = false);
     Roots MapClass(FnSpec *spec, VarDef *root, const vector<Val> &args);
     VarDef *NewVar(string_view name, TypeExpr *type, Line l, bool isvar,
                    VarDef *previous = nullptr);
