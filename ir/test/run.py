@@ -164,6 +164,7 @@ WITHOUT = [
       for n, what in ((1001, (4, "not covered: a.goose:1: types nested this deeply\n")), (1000, (0, "")))),
     ("fn f() { }\nfn main() {\n    f;\n}", 4, "not covered: a.goose:3: a function value\n"),
     ("var n = 1;\nfn main() {\n    print(n);\n}", 4, "not covered: a.goose:3: a global variable\n"),
+    ("fn main() {\n    fn leave() { return 1 from main; }\n    leave();\n}", 4, "not covered: a.goose:1: a result of main\n"),
 ]
 
 # Program, output, and what it ends with if it fails.
@@ -172,6 +173,7 @@ WRONG = [
     ("fn f(n: i64) -> i64[>..], i64[>..] { return [1, 2], block { return [3], "
      "[if n == 0 { break [4]; } else { 5 }, if n == 1 { return [6], [7]; } else { 8 }]; }; } "
      "for n in 3 { let a, b = f(n); print(a, b); }", "[1, 2][4]\n[6][7]\n[3][5, 8]\n"),
+    ("fn f() -> i64[>..] { block { defer print(1); return [2, { break; }]; } return [9]; } print(f());", "1\n[9]\n"),
     # A variable changes after it was returned.
     ("fn f() -> i64[>..], i64 { var xs: i64[>..] = [1, 2]; return xs, block { xs[0] = 9; 4 }; } let a, b = f(); print(a, b);", "[1, 2]4\n"),
     # An array operation where an array that grows is assigned, or a slice is wanted.
@@ -193,12 +195,32 @@ WRONG = [
     ("var a = [1, 2]; var s = a[..]; let t = a[1..]; for x in (if a.len > 1 { s } else { t }) { print(x); s = t[..0]; }", "1\n2\n"),
     # An index that is not checked, where all that is needed is a length.
     ("var rows: i64[2][>..] = []; let i = 3; print(rows[i].len);", "", 1, "goose runtime error: index 3 out of bounds (length 0) (a.goose:1)\n"),
+    # What was being assigned to is empty once an exit has given that up, also for a defer in the function that it leaves.
+    ("fn fail(n: i64) -> i64 { if n > 1 { return [9, 9] from build; } n }\n"
+     "fn fill(xs: i64[>..]&, n: i64) { defer print(xs); xs = [1, 2, 3, fail(n)]; }\n"
+     "fn build(n: i64) -> i64[>..] { var out: i64[>..] = [10, 20]; fill(out, n); return out; }\n"
+     "for n in 1..3 { print(build(n)); }", "[1, 2, 3, 1]\n[1, 2, 3, 1]\n[]\n[9, 9]\n"),
+    # What is appended to grows in a function that is called for it.
+    ("var q: i64[>..] = [1, 2]; fn g() -> i64[>..] { q.push(9); return [5, 6]; } q.append(block { g() }); print(q);", "[1, 2, 9, 5, 6]\n"),
+    ("var a: i64[>..] = [1]; a.append(block { defer a.push(2); copy(a) }); print(a);", "[1, 2, 1]\n"),
+    # A recursive call within what is built for another.
+    ("fn use(a: i64[>..]) { print(a); } recursive fn f(n: i64) { use(if n > 0 { f(n - 1); [1] } else { [2] }); } f(1);", "[2]\n[1]\n"),
+    # What a view shows has been removed by a defer.
+    ("fn use<F>() { print(F()[1]); } var a: i64[>..] = [1, 2]; use() { defer { a.pop(); a.push(8); } a[..] }", "",
+     2, "mistake: in main.use, a.goose:1: %v#5 = load %v#3[1:i64 < %v#4] !1: the element that it refers to has been removed\n"),
+    # What only a passed block uses is removed for another argument.
+    ("fn ap<F>(a: i64) -> i64 { return F(); } var v: i64[>..] = [1]; let s = v[..]; print(ap(v.pop()) { s[0] });", "",
+     2, "mistake: in main.ap, a.goose:1: %v#3 = load %v[0:i64 < %v#2] !1: the element that it refers to has been removed\n"),
+    # A reference in an array leads to what a defer changes,
+    ("fn show<F>() { print(F()); } var g: i64[>..] = [3]; let b: i64[>..]&[1] = [g]; show() { defer g.push(4); b };", "[[3, 4]]\n"),
+    # and so does one that a function gives.
+    ("var a: i64[>..] = [1]; fn get() -> i64[>..]& { a } print(get() == ({ defer a[0] = 9; copy(a) }));", "false\n"),
     # A slice whose bounds are not checked,
     ("var a: i64[>..] = [1, 2, 3]; var k = 0; let s = a[^1..k]; print(s.len);", "",
      1, "goose runtime error: slice bounds out of range (a.goose:1)\n"),
     ("var a = [1, 2]; var i = 3; let r .= i; print(a[i..].len);", "", 1, "goose runtime error: slice bounds out of range (a.goose:1)\n"),
     # and one of an array that has ended.
-    ("var a = [1, 2]; let s = (a + a)[..]; print(s);", "", 2, "mistake: in main, a.goose:1: "),
+    ("var a = [1, 2]; let s = (a + a)[..]; print(s);", "", 2, "mistake: in main, a.goose:1: store @s, %v#4 !1: the storage that it refers to has ended\n"),
 ]
 
 
@@ -268,6 +290,12 @@ def main():
         got = out + err + (f"exit code {code}\n" if code else "")
         return differ(path.with_suffix(".out").read_text(encoding="utf-8").splitlines(), got.splitlines())
 
+    def made(path):
+        # By its name alone, which is in the messages.
+        code, out, err = ir("run", *STDLIB, path.name, cwd=path.parent)
+        got = out + err + (f"exit code {code}\n" if code else "")
+        return differ(path.with_suffix(".out").read_text(encoding="utf-8").splitlines(), got.splitlines())
+
     def run(text):
         return ir("run", "-", text=runs.HEAD + (text if text.startswith("fn ") else f"fn main() {{ {text} }}") + runs.OTHERS)
 
@@ -318,6 +346,7 @@ def main():
     jobs += [(text, verify, (text, where, message)) for text, where, message in TYPES + FLOW]
     jobs += [(text, verify, (text,)) for text in RIGHT]
     jobs += [("run " + p.name, outputs, (p,)) for p in programs]
+    jobs += [("translate and run " + p.name, made, (p,)) for p in sorted((HERE / "programs").glob("*.goose"))]
     jobs += [(text, ends, (text, out, end)) for text, out, end in runs.RESULTS]
     jobs += [(text, stops, (text, code, message)) for text, code, message in runs.ENDS]
     jobs += [(text, mistaken, (text, where, message)) for text, where, message in runs.MISTAKES]

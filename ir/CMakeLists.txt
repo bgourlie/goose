@@ -12,7 +12,7 @@ foreach(prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS LINK_OPTION
     set_property(TARGET goose-ir PROPERTY ${prop} "$<TARGET_PROPERTY:goose,${prop}>")
 endforeach()
 set_property(TARGET goose-ir PROPERTY C_STANDARD 11)
-add_dependencies(goose-ir tcc_runtime)
+add_dependencies(goose-ir goose_version tcc_runtime)
 
 add_executable(goose-ir-shape test/shape.cpp)
 if(MSVC)

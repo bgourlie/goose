@@ -32,11 +32,11 @@ constants and `print`. Among what does not fit yet are the default value of a
 slice, `str` and `format`, and `check_length`, which depends on the size of the
 stacks.
 
-The translator covers less than that: integers and booleans, both kinds of
-arrays, references and slices, locals and captured variables, control flow,
-calls, text constants, `print`, `assert`, `abort` and `exit`. A program with
-anything else is given up as a whole, with what was in the way after
-`not covered: `.
+The translator covers all of that, with blocks that are passed to functions,
+`assert`, `abort` and `exit`. A program with anything else is given up as a
+whole, with what was in the way after `not covered: `. What a program neither
+uses nor needs to run is left out, whatever it is: a function that is never
+called, or a `1.5` as a statement.
 
 ## A module
 
@@ -381,7 +381,7 @@ its two results and then leaves the outer one, whose `[1]` goes with it.
 | `defer { … }` | Runs the block when the block that the `defer` is in is left. No exit may leave it, `return … from` in a function it calls included. (One that goes no further than a function called there does not leave it. Goose has a rule against that too, but HIR has no need of one.) It may end the program. |
 | `abort "text"`, `abort %s` | The text of an abort may be a slice of `u8`. |
 | `exit %c` | Ends the program with that code. |
-| `unreachable` | Ends a block whose end is not reached. It is needed right after a call that never returns, and after an operation whose blocks are all left by exits, or end in an `unreachable` themselves. It may not be reached: but for the call, the text has to show that. |
+| `unreachable` | Ends a block whose end is not reached. It is needed right after a call that never returns, and after an operation whose blocks are all left by exits, or end in an `unreachable` themselves, unless that is a `defer`, which only runs later. It may not be reached: but for the call, the text has to show that. |
 
 `produce`, `break`, `continue`, `abort`, `exit`, `unreachable` and the returns
 **end their block**: nothing follows them. A function's body ends in one of
@@ -472,7 +472,11 @@ What Goose has and HIR does not, in the terms above.
 | an index or bound of another type | `wrap i64`, never `conv`: a `u64` too large becomes negative, and fails the check as it should. |
 | `if a { … } else if b { … } …` | A `block` with an `if` for each, which ends in a `break` out of it. One in the other, a long chain would be nested too deeply. |
 | the elements of an `append`ed literal | All are evaluated before the first `write`, since they may push to the array. |
-| `xs.append(block { … })` | The value is built in a local, and copied when the block has been left. Until then `xs` can change, also in a function that is called or a `defer`. |
+| `defer { … }` | A `defer` in the block that stands for the one that it is written in. Unlike other statements, it gets no `scope` of its own, where it would run at once. Its temporaries are inside it. |
+| `return v from f` | `return from` the instance of `f` that the checker found. It has regions for `f`'s results, as a `return` has for the function's own. In `f` itself it is a plain `return`. |
+| `F(x)`, where `F` is a block that was passed to the function | A `scope` with the parameters as locals or values, and in it what the block does. The arguments' temporaries are those of the statement around it. What gives the block its value is the value, in the type that it has in the block. If another integer type is wanted, `wrap` makes it that. |
+| a `return` without `from` in such a block | `return from` the function that the block is written in. |
+| `xs.append(block { … })` | An array is built in a local, and copied when the block has been left. Until then `xs` can change, also in a function that is called or a `defer`. A slice is a value, and what it shows is copied then. |
 | `return block { … }` | Each value has its `build result` in the block. But if there is another `return` in it, with a `break` in that which has a value, then it is built in a local: in there, `build result` is that other `return`'s. |
 | a result `i64[2]` of a call, where an `i64[>..]` is wanted | The value goes to a local, and is copied from there. |
 | `default<T>()` | A zero or `false`; of an array, a `count` that writes the default of its elements. |

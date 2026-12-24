@@ -84,11 +84,28 @@ fn captures(n: i64) -> i64 {
     return total;
 }
 
+fn each<F>(xs: i64[:]) { for x in xs { F(x); } }
+
+fn leaving(xs: i64[>..]&) -> i64[>..], i64 {
+    defer xs.push(9);
+    var k = 0;
+    fn out(v: i64) { defer k = 0; return [v], k from leaving; }
+    each(xs) { x =>
+        defer k += x;
+        if x == 3 { return [k; 2], x; }
+        if x > 5 { out(x); }
+    }
+    xs.append({ defer xs[0] = 1; [k] });
+    let view: i64[:] = { defer k = 1; xs[1..] };
+    return view, { defer k = 2; k };
+}
+
 fn main() {
     print(values(3, 4), arms(7), arrays(1, [8, 9]));
     loops(2);
     var x = 1; var xs: i64[>..] = [2, 3];
     references(x, xs, [4, 5, 6]);
     print(captures(x));
+    let ys, k = leaving(xs);
     never();
 }
