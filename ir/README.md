@@ -106,9 +106,12 @@ is reported after `stopped: `, with exit code 3, and says nothing about the HIR.
 **Types** are written as in Goose: `bool`, `i8` to `u64`, `T[4]`, `T[>..]`,
 `T[:]`, `T&`. There is no `const`, which the checker has already enforced, and
 there are no references to references. Goose's `T[>..<]` is a `T[>..]` too:
-where which of them may shrink, the checker has enforced as well. A value has any type but `T[>..]`, which
-is only ever storage or being built. Immediates carry their type: `1:i64`,
-`true`. Indices, bounds and lengths are `i64`.
+which of them may shrink, and where, the checker has enforced as well. A value
+has any type but `T[>..]`, which is only ever storage or being built. Immediates
+carry their type: `1:i64`, `true`. Indices, bounds and lengths are `i64`.
+
+A type that is or holds a reference or a slice can have [roots](#roots) after
+it.
 
 **A value** can be used after its definition, up to the end of the block that
 the definition is in. If that is the block of a `build`, `print` or `scope`,
@@ -177,6 +180,72 @@ even where the array has grown in the meantime. Such a pass has to leave
 something in the check's place while it is tested, since the access may come
 later than the check, or never. For an array of a fixed size, the claim is that
 number itself.
+
+## Roots
+
+Where a reference or slice may lead is said after the type, for storage, for
+parameters and for results:
+
+```
+fn pick(%a: i64& in #1 exact, %b: i64& in #2 exact, %first: bool) -> i64& in #1 | in #2 !4 {
+
+fn gather(%r: i64& in #1) with own @found: i64&[>..] in #1 | in #2 given in #2 {
+
+local @s: i64[:] in @a | in @b
+```
+
+| Root | What it leads to |
+|---|---|
+| `in @x` | `@x`, or something in it. |
+| `in #1` | The storage that class 1 stands for, or something in it. |
+| `outlives @x`, `outlives #1` | Something in storage that ends no earlier than that. |
+| `static` | Text. All text counts as one storage here. |
+| `nowhere` | It could hold references or slices, but has none in it. |
+
+One of the roots has to be true, for each of the references or slices if it is an
+array. Without any, nothing is claimed. A place is there only once, and
+`nowhere` only by itself. `in @x of f`, `outlives #1 of f` and so on mean the
+storage, or the class, of another function that is running, whichever of its
+calls that is.
+
+A **class** has a number, from 1, and stands for storage of the caller's. Which,
+is said by the parameters that have it as their only root. In a call
+`pick(%x, %y, true)`, class 1 is what `%x` leads into, and class 2 what `%y`
+does. If two parameters are `in #1`, they lead into the same storage. An array of
+references can lead into several, and is then `outlives #1`: the class is the one
+that ends first. If such an array is empty, there may be no storage at all.
+
+An array that is handed over as the function's own can get more roots from what
+the function puts into it. So it has those of all that is ever in it, as any
+storage has, and after `given` those of what is in it when the function begins.
+Only the latter say what a class is.
+
+Roots are what the checker found out, and a pass may rely on them. Like the
+length in an index, **a root is a claim**. The verifier sees to it that there is
+what it names, and for `in @x` that `@x` can have in it what the type refers to.
+The interpreter compares it with where the reference leads: when it goes into the
+storage, by a `store`, `push` or `build`, also through a reference; when a
+function is called, for its parameters and what is in the storage that it is
+handed; and when it returns, for its results. Storage that is captured keeps the
+roots that it has in its own function. So whatever the function that captures it
+says about it is only looked at when that is called.
+
+Two different classes can be the same storage, unless more is known. What every
+caller knows of a parameter comes after its root:
+
+* `exact`: which storage it leads to. In each call the checker had a root that
+  was `in`, and no bound. Nothing checks this by itself.
+* `distinct`: that too, and it is not the storage of any other class that has a
+  `distinct` parameter.
+
+These come after `in #n`, of a parameter that is not an array.
+
+What is computed on the way has no roots: the checker does not keep what it
+knows about intermediate expressions. Much of it follows, though. `ref @x` leads
+into `@x`, a loaded reference to where the roots of its storage say, and a call's
+result to where those of the function's result say, with what the arguments lead
+into for the classes. The variable of a loop has none either unless it is in
+storage: it leads to where what the loop goes over does.
 
 ## Operations
 
@@ -436,11 +505,13 @@ What Goose has and HIR does not, in the terms above.
 [expansions.hir](test/programs/expansions.hir) and
 [refs.hir](test/programs/refs.hir) have an example of each, and
 [forms.hir](test/goose/forms.hir) is what the translator makes of
-[forms.goose](test/goose/forms.goose).
+[forms.goose](test/goose/forms.goose), and [roots.hir](test/goose/roots.hir) shows
+where references may lead.
 
 | Goose | HIR |
 |---|---|
 | a local variable | Storage, also for a `let`. A parameter or the binder of a loop is a value, unless it is a `var`, has elements itself, is captured or is referred to: then its value is stored in a local first. |
+| where a variable, parameter or result may lead | Its roots as the checker has them (`VarDef::ref` or `contents`, `FnSpec::roots`, `record.retroots`). There are none if one of them has no name here: a temporary, or what a slice shows that a parameter refers to. Nor are there if the checker does not know them all, or only that they last as long as the program does. A place that is too small for what the type refers to is left out. It is there when the checker took all that it could be. `distinct` is only for references to a `T[>..]`, since the checker works it out for no others. |
 | a captured variable | Storage that the function has after `with`: what it names, and what the functions that it calls need, apart from its own variables. |
 | `r`, a reference, where its value is wanted | The reference, if it is in storage, is loaded, and then what it leads to. |
 | `r = v`, `r .= x`, `r .== s` | A `store` through the reference that was in `r` before `v` was evaluated, one of a reference in `r`, and an `eq` of two references. |

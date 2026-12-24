@@ -1,0 +1,606 @@
+module debug
+file 0 "roots.goose"
+
+fn main() !39 {
+    local @a: i64[>..] !40
+    build init @a as $a !40 {
+        write $a, 1:i64 !40
+    }
+    local @b: i64[>..] !40
+    build init @b as $b !40 {
+        write $b, 2:i64 !40
+    }
+    %v = ref @a !41
+    %v#2 = ref @b !41
+    call both(%v, %v#2, 5:i64) !41
+    %v#3 = ref @b !41
+    %v#4 = ref @a !41
+    call both(%v#3, %v#4, 6:i64) !41
+    print as $l !42 {
+        render $l, @a !42
+        render $l, " " !42
+        render $l, @b !42
+    }
+    %v#5 = len @a !43
+    check.bounds 0:i64, %v#5 !43
+    %v#6 = ref @a[0:i64 < %v#5] !43
+    %v#7 = len @b !43
+    check.bounds 0:i64, %v#7 !43
+    %v#8 = ref @b[0:i64 < %v#7] !43
+    %v#9 = call pick(%v#6, %v#8, false) !43
+    local @p: i64& in @a | in @b !43
+    store @p, %v#9 !43
+    %v#10 = load @p !43
+    store %v#10.*, 9:i64 !43
+    %v#11 = len @a !44
+    %v#12 = slice @a, 0:i64, %v#11, %v#11 !44
+    local @s: i64[:] in @a | in @b !44
+    store @s, %v#12 !44
+    print as $l#2 !44 {
+        %v#13 = load @s !44
+        %v#14 = call after(%v#13, 2:i64) !44
+        render $l#2, %v#14 !44
+    }
+    %v#15 = len @b !44
+    check.slice 1:i64, %v#15, %v#15 !44
+    %v#16 = slice @b, 1:i64, %v#15, %v#15 !44
+    store @s, %v#16 !44
+    print as $l#3 !44 {
+        %v#17 = load @s !44
+        render $l#3, %v#17 !44
+        %v#18 = load @s !44
+        %v#19 = call after(%v#18, 1:i64) !44
+        render $l#3, %v#19 !44
+    }
+    %v#20 = len @a !45
+    check.bounds 1:i64, %v#20 !45
+    %v#21 = ref @a[1:i64 < %v#20] !45
+    local @r: i64& in @a | in @b !45
+    store @r, %v#21 !45
+    local @held: i64&[3] in @a | in @b !45
+    build init @held as $held !45 {
+        %v#22 = len @a !45
+        check.bounds 0:i64, %v#22 !45
+        %v#23 = ref @a[0:i64 < %v#22] !45
+        write $held, %v#23 !45
+        %v#24 = len @b !45
+        check.bounds 0:i64, %v#24 !45
+        %v#25 = ref @b[0:i64 < %v#24] !45
+        write $held, %v#25 !45
+        %v#26 = load @r !45
+        write $held, %v#26 !45
+    }
+    %v#27 = load @held !46
+    %v#28 = call largest(%v#27) !46
+    local @most: i64& outlives @a | outlives @b !46
+    store @most, %v#28 !46
+    %v#29 = load @most !46
+    %v#30 = load %v#29.* !46
+    %v#31 = add %v#30, 100:i64 !46
+    store %v#29.*, %v#31 !46
+    %v#32 = len @b !46
+    check.bounds 1:i64, %v#32 !46
+    %v#33 = ref @b[1:i64 < %v#32] !46
+    store @r, %v#33 !46
+    %v#34 = load @r !46
+    store %v#34.*, 0:i64 !46
+    print as $l#4 !47 {
+        render $l#4, @a !47
+        render $l#4, " " !47
+        render $l#4, @b !47
+    }
+    local @none: i64&[>..] nowhere !48
+    build init @none as $none !48 {
+    }
+    print as $l#5 !48 {
+        %v#35 = len @none !48
+        render $l#5, %v#35 !48
+        %v#36 = len @none !48
+        %v#37 = call word(%v#36) !48
+        render $l#5, %v#37 !48
+        %v#38 = call word(1:i64) !48
+        render $l#5, %v#38 !48
+    }
+    %v#39 = len @b !54
+    check.bounds 0:i64, %v#39 !54
+    %v#40 = ref @b[0:i64 < %v#39] !54
+    %v#41 = call main.nested(%v#40) with @r, @a !54
+    local @q: i64& in @a | in @b !54
+    store @q, %v#41 !54
+    %v#42 = load @q !54
+    %v#43 = load %v#42.* !54
+    %v#44 = add %v#43, 1:i64 !54
+    store %v#42.*, %v#44 !54
+    %v#45 = len @a !54
+    check.bounds 0:i64, %v#45 !54
+    %v#46 = ref @a[0:i64 < %v#45] !54
+    %v#47 = call main.nested#2(%v#46) with @r, @a !54
+    local @k: i64& in @a | in @b !54
+    store @k, %v#47 !54
+    %v#48 = load @k !54
+    %v#49 = load %v#48.* !54
+    %v#50 = add %v#49, 2:i64 !54
+    store %v#48.*, %v#50 !54
+    local @found: i64&[>..] in @b !55
+    build init @found as $found !55 {
+        %v#51 = ref @b !55
+        %v#52 = call gather(%v#51, 3:i64) into $found !55
+    }
+    local @n: i64 !55
+    store @n, %v#52 !55
+    %v#53 = len @found !55
+    check.bounds 0:i64, %v#53 !55
+    %v#54 = load @found[0:i64 < %v#53] !55
+    store %v#54.*, 77:i64 !55
+    print as $l#6 !56 {
+        render $l#6, @a !56
+        render $l#6, " " !56
+        render $l#6, @b !56
+        render $l#6, " " !56
+        render $l#6, @found !56
+        %v#55 = load @n !56
+        render $l#6, %v#55 !56
+        %v#56 = load @r !56
+        %v#57 = load %v#56.* !56
+        render $l#6, %v#57 !56
+    }
+    call guessed() !57
+    local @n#2: i64 !58
+    store @n#2, 1:i64 !58
+    local @m: i64 !58
+    store @m, 2:i64 !58
+    %v#58 = load @n#2 !58
+    %v#59 = load @m !58
+    %v#60 = gt %v#58, %v#59 !58
+    if %v#60 !58 {
+        print as $l#7 !58 {
+            %v#61 = call deeper(0:i64) !58
+            %v#62 = load %v#61.* !58
+            render $l#7, %v#62 !58
+        }
+    }
+    local @g: i64&[>..] in @n#2 !59
+    build init @g as $g !59 {
+        %v#63 = ref @n#2 !59
+        write $g, %v#63 !59
+    }
+    local @k#2: i64&[>..] in @m !59
+    build init @k#2 as $k_2 !59 {
+        %v#64 = ref @m !59
+        write $k_2, %v#64 !59
+    }
+    scope !59 {
+        local @tmp: i64&[>..] !59
+        local @tmp#2: i64&[>..] !59
+        build init @tmp as $tmp !59 {
+            copy $tmp, @g !59
+        }
+        build init @tmp#2 as $tmp_2 !59 {
+            copy $tmp_2, @k#2 !59
+        }
+        call exchange() with @tmp, @tmp#2 !59
+    }
+    local @c: i64[>..] !60
+    build init @c as $c !60 {
+        write $c, 1:i64 !60
+    }
+    local @d: i64[>..] !60
+    build init @d as $d !60 {
+        write $d, 2:i64 !60
+    }
+    %v#65 = ref @d !60
+    local @one_of: i64[>..]& in @d | in @c !60
+    store @one_of, %v#65 !60
+    %v#66 = len @c !60
+    %v#67 = eq %v#66, 1:i64 !60
+    if %v#67 !60 {
+        %v#68 = ref @c !60
+        store @one_of, %v#68 !60
+    }
+    %v#69 = load @one_of !60
+    %v#70 = ref @c !60
+    call apart(%v#69, %v#70) !60
+    local @v: i64[2] !61
+    build init @v as $v !61 {
+        write $v, 1:i64 !61
+        write $v, 2:i64 !61
+    }
+    local @w: i64[1] !61
+    build init @w as $w !61 {
+        write $w, 3:i64 !61
+    }
+    %v#71 = slice @v, 0:i64, 2:i64, 2:i64 !61
+    local @view: i64[:] in @v !61
+    store @view, %v#71 !61
+    print as $l#8 !61 {
+        %v#72 = ref @view !61
+        %v#73 = slice @w, 0:i64, 1:i64, 1:i64 !61
+        %v#74 = call either(%v#72, %v#73, true) !61
+        render $l#8, %v#74 !61
+    }
+    local @one: i64&[2] in @c !62
+    build init @one as $one !62 {
+        %v#75 = len @c !62
+        check.bounds 0:i64, %v#75 !62
+        %v#76 = ref @c[0:i64 < %v#75] !62
+        write $one, %v#76 !62
+        %v#77 = len @c !62
+        check.bounds 1:i64, %v#77 !62
+        %v#78 = ref @c[1:i64 < %v#77] !62
+        write $one, %v#78 !62
+    }
+    print as $l#9 !62 {
+        %v#79 = load @one !62
+        %v#80 = call sum(%v#79) !62
+        render $l#9, %v#80 !62
+    }
+    scope !62 {
+        local @e: i64 !62
+        store @e, 4:i64 !62
+        local @two: i64&[2] in @c | in @e !62
+        build init @two as $two !62 {
+            %v#81 = len @c !62
+            check.bounds 0:i64, %v#81 !62
+            %v#82 = ref @c[0:i64 < %v#81] !62
+            write $two, %v#82 !62
+            %v#83 = ref @e !62
+            write $two, %v#83 !62
+        }
+        print as $l#10 !62 {
+            %v#84 = load @two !62
+            %v#85 = call sum#2(%v#84) !62
+            render $l#10, %v#85 !62
+        }
+    }
+    %v#86 = ref @c !63
+    %v#87 = ref @d !63
+    %v#88, %v#89 = call ends(%v#86, %v#87) !63
+    %v#90 = load %v#88.* !63
+    %v#91 = load %v#89.* !63
+    local @x: i64 !63
+    store @x, %v#90 !63
+    local @y: i64 !63
+    store @y, %v#91 !63
+    print as $l#11 !63 {
+        %v#92 = load @x !63
+        render $l#11, %v#92 !63
+        %v#93 = load @y !63
+        render $l#11, %v#93 !63
+    }
+    local @empty: i64&[>..] nowhere !64
+    build init @empty as $empty !64 {
+    }
+    scope !64 {
+        local @tmp#3: i64&[>..] !64
+        build init @tmp#3 as $tmp_3 !64 {
+            copy $tmp_3, @empty !64
+        }
+        %v#94 = ref @x !64
+        call filled(%v#94) with @tmp#3 !64
+    }
+    local @some: i64&[>..] in @y !64
+    build init @some as $some !64 {
+        %v#95 = ref @y !64
+        write $some, %v#95 !64
+    }
+    scope !64 {
+        local @tmp#4: i64&[>..] !64
+        build init @tmp#4 as $tmp_4 !64 {
+            copy $tmp_4, @some !64
+        }
+        %v#96 = ref @x !64
+        call filled#2(%v#96) with @tmp#4 !64
+    }
+    %v#97 = ref @c !66
+    local @now: i64[>..]& in @c | in @d !66
+    store @now, %v#97 !66
+    call main.show() with @now !66
+    %v#98 = ref @d !66
+    store @now, %v#98 !66
+    call main.show#2() with @now !66
+    return !39
+}
+
+fn both(%xs: i64[>..]& in #1 distinct, %ys: i64[>..]& in #2 distinct, %n: i64) !4 {
+    push %xs.*, %n !4
+    %v = len %xs.* !4
+    push %ys.*, %v !4
+    %v#2 = len %ys.* !4
+    push %xs.*, %v#2 !4
+    return !4
+}
+
+fn pick(%a: i64& in #1 exact, %b: i64& in #2 exact, %first: bool) -> i64& in #1 | in #2 !5 {
+    %v = if %first -> i64& !5 {
+        produce %a !5
+    } else {
+        produce %b !5
+    }
+    return %v !5
+}
+
+fn after(%s: i64[:] in #1, %n: i64) -> i64[:] in #1 !12 {
+    %v = eq %n, 0:i64 !13
+    if %v !13 {
+        return %s !13
+    }
+    %v#2 = len %s !14
+    check.slice 1:i64, %v#2, %v#2 !14
+    %v#3 = slice %s, 1:i64, %v#2, %v#2 !14
+    %v#4 = sub %n, 1:i64 !14
+    %v#5 = call after(%v#3, %v#4) !14
+    return %v#5 !14
+}
+
+fn largest(%rows: i64&[3] outlives #1) -> i64& outlives #1 !7 {
+    local @rows: i64&[3] outlives #1 !7
+    store @rows, %rows !7
+    check.bounds 0:i64, 3:i64 !8
+    %v = load @rows[0:i64 < 3:i64] !8
+    local @best: i64& outlives #1 !8
+    store @best, %v !8
+    for %r in @rows !9 {
+        %v#2 = load %r.* !9
+        %v#3 = load @best !9
+        %v#4 = load %v#3.* !9
+        %v#5 = gt %v#2, %v#4 !9
+        if %v#5 !9 {
+            store @best, %r !9
+        }
+    }
+    %v#6 = load @best !10
+    return %v#6 !10
+}
+
+fn word(%n: i64) -> u8[:] static !6 {
+    %v = gt %n, 0:i64 !6
+    if %v !6 {
+        %v#2 = text "some" !6
+        return %v#2 !6
+    }
+    %v#3 = text "none" !6
+    return %v#3 !6
+}
+
+fn main.nested(%x: i64& in #1 exact) with @r: i64& in @a | in @b of main, @a: i64[>..] -> i64& in @a | in @b of main | in #1 !49 {
+    store @r, %x !50
+    %v = load %x.* !51
+    %v#2 = gt %v, 5:i64 !51
+    if %v#2 !51 {
+        %v#3 = load @r !51
+        return %v#3 !51
+    }
+    %v#4 = len @a !52
+    check.bounds 0:i64, %v#4 !52
+    %v#5 = ref @a[0:i64 < %v#4] !52
+    return %v#5 !52
+}
+
+fn main.nested#2(%x: i64& in #1 exact) with @r: i64& in @a | in @b of main, @a: i64[>..] -> i64& in @a | in @b of main | in #1 !49 {
+    store @r, %x !50
+    %v = load %x.* !51
+    %v#2 = gt %v, 5:i64 !51
+    if %v#2 !51 {
+        %v#3 = load @r !51
+        return %v#3 !51
+    }
+    %v#4 = len @a !52
+    check.bounds 0:i64, %v#4 !52
+    %v#5 = ref @a[0:i64 < %v#4] !52
+    return %v#5 !52
+}
+
+fn gather(%from: i64[>..]& in #1 distinct, %big: i64) -> i64&[>..] in #1, i64 !16 {
+    local @found: i64&[>..] in #1 !17
+    build init @found as $found !17 {
+    }
+    for ref %x in %from.* !18 {
+        %v = load %x.* !18
+        %v#2 = ge %v, %big !18
+        if %v#2 !18 {
+            push @found, %x !18
+        }
+    }
+    return !19 {
+        build result 0 as $r !19 {
+            copy $r, @found !19
+        }
+        %v#3 = len %from.* !19
+        produce %v#3 !19
+    }
+}
+
+fn guessed() !22 {
+    local @n: i64 !22
+    store @n, 1:i64 !22
+    local @none: i64[:][>..] nowhere !22
+    build init @none as $none !22 {
+    }
+    for %s in @none !22 {
+        local @t: i64[:] !22
+        store @t, %s !22
+        print as $l !22 {
+            %v = load @t !22
+            render $l, %v !22
+        }
+        %v#2 = load @n !22
+        %v#3 = add %v#2, 1:i64 !22
+        store @n, %v#3 !22
+    }
+    print as $l#2 !22 {
+        %v#4 = load @n !22
+        render $l#2, %v#4 !22
+    }
+    return !22
+}
+
+fn deeper(%n: i64) -> i64& !24 {
+    %v = add %n, 1:i64 !24
+    %v#2 = call deeper(%v) !24
+    local @r: i64& !24
+    store @r, %v#2 !24
+    %v#3 = load @r !24
+    return %v#3 !24
+}
+
+fn exchange() with own @p: i64&[>..] in #1 | in #2 given in #1, own @q: i64&[>..] in #2 | in #1 given in #2 !26 {
+    %v = len @p !26
+    check.bounds 0:i64, %v !26
+    %v#2 = load @p[0:i64 < %v] !26
+    local @t: i64& in #1 !26
+    store @t, %v#2 !26
+    %v#3 = len @q !26
+    check.bounds 0:i64, %v#3 !26
+    %v#4 = load @q[0:i64 < %v#3] !26
+    push @p, %v#4 !26
+    %v#5 = load @t !26
+    push @q, %v#5 !26
+    print as $l !26 {
+        render $l, @p !26
+        render $l, " " !26
+        render $l, @q !26
+    }
+    return !26
+}
+
+fn apart(%p: i64[>..]& in #1, %q: i64[>..]& in #2 distinct) !30 {
+    call grown(%p, %q) !30
+    return !30
+}
+
+fn either(%s: i64[:]& in #1 exact, %p: i64[:] in #2 exact, %first: bool) -> i64 !32 {
+    %v#6 = if %first -> i64& !32 {
+        %v = load %s.* !32
+        %v#2 = len %v !32
+        check.bounds 0:i64, %v#2 !32
+        %v#3 = ref %v[0:i64 < %v#2] !32
+        produce %v#3 !32
+    } else {
+        %v#4 = len %p !32
+        check.bounds 0:i64, %v#4 !32
+        %v#5 = ref %p[0:i64 < %v#4] !32
+        produce %v#5 !32
+    }
+    local @r: i64& !32
+    store @r, %v#6 !32
+    %v#7 = load @r !32
+    %v#8 = load %v#7.* !32
+    return %v#8 !32
+}
+
+fn sum(%h: i64&[2] in #1) -> i64 !36 {
+    local @h: i64&[2] in #1 !36
+    store @h, %h !36
+    check.bounds 0:i64, 2:i64 !36
+    %v = load @h[0:i64 < 2:i64] !36
+    local @r: i64& in #1 !36
+    store @r, %v !36
+    check.bounds 1:i64, 2:i64 !36
+    %v#2 = load @h[1:i64 < 2:i64] !36
+    local @s: i64& in #1 !36
+    store @s, %v#2 !36
+    %v#3 = load @r !36
+    %v#4 = load %v#3.* !36
+    %v#5 = load @s !36
+    %v#6 = load %v#5.* !36
+    %v#7 = add %v#4, %v#6 !36
+    return %v#7 !36
+}
+
+fn sum#2(%h: i64&[2] outlives #1) -> i64 !36 {
+    local @h: i64&[2] outlives #1 !36
+    store @h, %h !36
+    check.bounds 0:i64, 2:i64 !36
+    %v = load @h[0:i64 < 2:i64] !36
+    local @r: i64& outlives #1 !36
+    store @r, %v !36
+    check.bounds 1:i64, 2:i64 !36
+    %v#2 = load @h[1:i64 < 2:i64] !36
+    local @s: i64& outlives #1 !36
+    store @s, %v#2 !36
+    %v#3 = load @r !36
+    %v#4 = load %v#3.* !36
+    %v#5 = load @s !36
+    %v#6 = load %v#5.* !36
+    %v#7 = add %v#4, %v#6 !36
+    return %v#7 !36
+}
+
+fn ends(%xs: i64[>..]& in #1 distinct, %ys: i64[>..]& in #2 distinct) -> i64& in #1, i64& in #2 !37 {
+    %v = len %xs.* !37
+    check.bounds 0:i64, %v !37
+    %v#2 = ref %xs.*[0:i64 < %v] !37
+    %v#3 = len %ys.* !37
+    %v#4 = len %ys.* !37
+    %v#5 = sub %v#4, 1:i64 !37
+    check.bounds %v#5, %v#3 !37
+    %v#6 = ref %ys.*[%v#5 < %v#3] !37
+    return %v#2, %v#6 !37
+}
+
+fn filled(%c: i64& in #1 exact) with own @p: i64&[>..] !34 {
+    push @p, %c !34
+    %v = len @p !34
+    %v#2 = len @p !34
+    %v#3 = sub %v#2, 1:i64 !34
+    check.bounds %v#3, %v !34
+    %v#4 = load @p[%v#3 < %v] !34
+    local @r: i64& !34
+    store @r, %v#4 !34
+    print as $l !34 {
+        %v#5 = load @r !34
+        %v#6 = load %v#5.* !34
+        render $l, %v#6 !34
+        render $l, @p !34
+    }
+    return !34
+}
+
+fn filled#2(%c: i64& in #2 exact) with own @p: i64&[>..] in #1 | in #2 given in #1 !34 {
+    push @p, %c !34
+    %v = len @p !34
+    %v#2 = len @p !34
+    %v#3 = sub %v#2, 1:i64 !34
+    check.bounds %v#3, %v !34
+    %v#4 = load @p[%v#3 < %v] !34
+    local @r: i64& in #1 | in #2 !34
+    store @r, %v#4 !34
+    print as $l !34 {
+        %v#5 = load @r !34
+        %v#6 = load %v#5.* !34
+        render $l, %v#6 !34
+        render $l, @p !34
+    }
+    return !34
+}
+
+fn main.show() with @now: i64[>..]& in @c of main | in @d of main !66 {
+    %v = load @now !66
+    local @at: i64[>..]& in @c of main !66
+    store @at, %v !66
+    print as $l !66 {
+        %v#2 = load @at !66
+        render $l, %v#2.* !66
+    }
+    return !66
+}
+
+fn main.show#2() with @now: i64[>..]& in @c of main | in @d of main !66 {
+    %v = load @now !66
+    local @at: i64[>..]& in @c of main | in @d of main !66
+    store @at, %v !66
+    print as $l !66 {
+        %v#2 = load @at !66
+        render $l, %v#2.* !66
+    }
+    return !66
+}
+
+fn grown(%p: i64[>..]& in #1 exact, %q: i64[>..]& in #2 distinct) !29 {
+    push %p.*, 1:i64 !29
+    print as $l !29 {
+        render $l, %p.* !29
+        render $l, %q.* !29
+    }
+    return !29
+}

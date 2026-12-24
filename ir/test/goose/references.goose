@@ -387,8 +387,38 @@ fn chain() {
     first(9); print(x, " ", y, " ", z);
 }
 
+// ---- Where parameters lead: to the same, to something else, or to either ----
+
+fn push2(xs: i64[>..]&, ys: i64[>..]&) { xs.push(xs.len); ys.push(ys.len * 10); print(xs, " ", ys); }
+fn join(xs: i64[:], ys: i64[:]) -> i64 { let both = [xs, ys]; return both[0][0] + both[1][0]; }
+fn total(refs: i64&[2]) -> i64 { let mine = refs; let r .= mine[1]; return mine[0] + r; }
+fn through(refs: i64[>..]&[2], xs: i64[>..]&) { let r .= refs[0]; let s .= refs[1]; r.push(1); s.push(2); xs.push(3); print(xs); }
+recursive fn down(xs: i64[>..]&, ys: i64[>..]&, n: i64) { if n > 0 { down(xs, ys, n - 1); } xs.push(n); ys.push(xs.len); }
+// What an array has in it when it comes, and what is put there.
+fn exchange(var p: i64&[>..], var q: i64&[>..]) { let t .= p[0]; p.push(q[0]); q.push(t); print(p, " ", q); }
+fn bigger(xs: i64[:], ys: i64[:]) -> i64[:] { return if xs.len > ys.len { xs } else { ys }; }
+fn leading() {
+    var a: i64[>..] = [1, 2]; var b: i64[>..] = [3];
+    for n in 0..2 {
+        // Either of the two, one of which goes there as well.
+        var r .= a; if n == 1 { r .= b; }
+        push2(a, r); push2(r, b); push2(r, r); push2(a, b);
+        print(join(a[..], a[1..]), join(a[1..], r[..]), join(b[..], b[..]));
+        down(a, r, 3);
+    }
+    let e: i64&[2] = [a[0], b[0]]; let f: i64&[2] = [a[1], a[1]]; print(total(e), total(f));
+    { var c: i64[>..] = [7]; let h: i64[>..]&[2] = [a, c]; through(h, b); let k: i64[>..]&[2] = [c, c]; through(k, a); print(c); }
+    print(a, b);
+    let g: i64&[>..] = [a[0]]; let k: i64&[>..] = [b[0], a[1]]; exchange(copy(g), copy(k)); exchange(copy(g), copy(g));
+    // Nothing is known of what leads nowhere yet: n is not a place for a slice.
+    var n = 1; var none: i64[:][>..] = []; for s in none { let t = s; print(t); n++; } print(n);
+    // The same array as a parameter and as a captured variable.
+    fn within(x: i64[:], y: i64&) -> i64 { let z .= y; return bigger(x, a[1..]).len + z + a[0]; }
+    print(within(a[..], a[0]));
+}
+
 fn main() {
-    once(); chain();
+    once(); chain(); leading();
     again();
     handed();
     follow(); arrays(); held();

@@ -9,7 +9,7 @@ of them. types.hir holds what `print --types` gives for it, with a value of
 each origin. Text laid out in other ways is read as well, and text that is not
 HIR gives the message and line expected.
 
-Verifier: it finds nothing in programs/, and what wrong.py says in the programs
+Verifier: it finds nothing in these programs, and what wrong.py says in the programs
 there. goose-ir-shape, which must lie beside goose-ir, tests it on what cannot
 be written as text.
 
@@ -19,8 +19,8 @@ small programs with what they print and how they end. And goose-ir-shape runs
 what the verifier lets through, and expects the same from it when it has been
 printed and read.
 
-Translation: forms.hir is the HIR of goose/forms.goose, and what is refused or
-not covered is said to be. What the translation does is compare.py's to test,
+Translation: forms.hir and roots.hir in goose/ are the HIR of the programs beside
+them, and what is refused or not covered is said to be. What the translation does is compare.py's to test,
 but for WRONG: programs that goose itself gets wrong, as far as we know, with
 what they should print."""
 import argparse
@@ -60,6 +60,11 @@ LAYOUTS = [
      HEAD + "fn f(%a: i64" + "[:]" * 500 + ") { " + "scope { " * 499 + "}" * 499 + " }",
      HEAD + "\nfn f(%a: i64" + "[:]" * 500 + ") {\n" + "".join("    " * min(i, 40) + "scope {\n" for i in range(1, 500)) +
      "".join("    " * min(i, 40) + "}\n" for i in range(499, -1, -1))),
+    ("roots",
+     HEAD + "fn f(%a:i64&in #1 exact,%b:u8[:]static|in #2 of g|outlives@x of g)with own@h:i64&[>..]in #1|outlives #3 given outlives #3,@r:i64&nowhere"
+     "->i64&in #1,i64,i64[:]in@r of g|static{unreachable}fn g()with@x:u8,@r:i64[3]{unreachable}",
+     HEAD + "\nfn f(%a: i64& in #1 exact, %b: u8[:] static | in #2 of g | outlives @x of g) with own @h: i64&[>..] in #1 | outlives #3 given outlives #3, "
+     "@r: i64& nowhere -> i64& in #1, i64, i64[:] in @r of g | static {\n    unreachable\n}\n\nfn g() with @x: u8, @r: i64[3] {\n    unreachable\n}\n"),
     ("an operation after a return",
      HEAD + "fn f(%a: i64) -> i64, i64 { return %b, %c = call f(%a) return from f, %a, %a %d = add %b, %c }",
      HEAD + "\nfn f(%a: i64) -> i64, i64 {\n    return\n    %b, %c = call f(%a)\n    return from f, %a, %a\n"
@@ -89,6 +94,14 @@ ERRORS = [
     ("fn f(%a: i08) { return }", 3, "unknown type i08"),
     ("fn f(%a: f64) { return }", 3, "unknown type f64"),
     ("fn f(%a: i64&&) { return }", 3, "there are no references to references"),
+    ("fn f() { local @a: i64& in @b }", 3, "there is no @b in f"),
+    ("fn f() { local @a: i64& static |\n in }", 4, "expected storage or a class, found }"),
+    ("fn f() { local @a: i64& static | on @a }", 3, "expected static, in or outlives, found on"),
+    ("fn f() { local @a: i64& static | nowhere }", 3, "expected static, in or outlives, found nowhere"),
+    ("fn f(%a: i64& in #0) { return }", 3, "classes are numbered from 1"),
+    ("fn f(%a: i64& in #a) { return }", 3, "expected a class, found a"),
+    ("fn f() {\n local @a: i64& in @b of g\n return }", 4, "there is no function g"),
+    ("fn f() {\n local @a: i64& in @b of g\n return }\nfn g() { return }", 4, "there is no @b in g"),
     ("fn f(%a: i64[>..][2]) { return }", 3, "i64[>..] cannot be an element"),
     *((f"fn f() {{ return {n}:{t} }}", 3, f"{n} does not fit in {t}") for bits in (8, 16, 32, 64) for n, t in
       ((1 << bits, f"u{bits}"), (-1, f"u{bits}"), (1 << bits - 1, f"i{bits}"), (-(1 << bits - 1) - 1, f"i{bits}"))),
@@ -191,6 +204,21 @@ WRONG = [
     ("var c = [[1, 2], [3, 4]]; var d = [[5, 6], [7, 8]]; var t = c[..]; for x in t[0] { print(x); t = d[..]; }", "1\n6\n"),
     ("var c: i64[2][>..] = [[1, 2], [3, 4]]; var d: i64[2][>..] = [[5, 6]]; var r .= c; let i = c.len - 1;\n"
      "for x in r[i] { print(x); r .= d; }", "3\n", 1, "goose runtime error: index 1 out of bounds (length 1) (a.goose:2)\n"),
+    # The same by reference, where what leads to the element is not known to lead into the other array.
+    ("var a = [1, 2]; var b = [3, 4]; var s = a[..]; var r .= a[0]; for &x in s { r .= x; s = b[..]; } print(r);", "",
+     2, "mistake: in main, a.goose:1: store @r, %x !1: what goes into @r leads into @b, which its roots do not say\n"),
+    # Two parameters that are one array, which the compiler takes for two.
+    ("fn third(p: i64[>..]&, q: i64[>..]&) { p.push(1); q.push(2); p.push(3); print(p, \" \", q.len); }\n"
+     "fn second(h: i64[>..]&[1], q: i64[>..]&) { third(h[0], q); }\n"
+     "var a: i64[>..] = [0]; fn nested(x: i64[>..]&) { let h: i64[>..]&[1] = [x]; second(h, a); } nested(a); print(a);", "",
+     2, "mistake: in main.second, a.goose:2: call main.third(%v, %q) !2: %p and %q are not distinct: both lead into @a\n"),
+    # A defer, which the compiler checks with what r leads to where it is written, and leaves out the check of q[i].
+    ("var a: i64[>..] = [1, 2, 3]; var b: i64[>..] = [4, 5, 6]; var r .= a;\n"
+     "defer { let q .= r; let i = q.len - 1; if i >= 0 { b.clear(); b.push(0); print(q[i]); } }\nr .= b;", "",
+     2, "mistake: in main, a.goose:2: store @q, %v#2 !2: what goes into @q leads into @b, which its roots do not say\n"),
+    # A nested function, of which the same is said for each call, though what it reads has changed.
+    ("let a = [1]; let b = [2]; var s = a[..]; var r: i64[:]& = s; fn n() { let t = r; print(t); } n(); r = b[..]; n();", "[1]\n",
+     2, "mistake: in main.n, a.goose:1: store @t, %v#2 !1: what goes into @t leads into @b, which its roots do not say\n"),
     # A `for` over the value of an `if`, which is a copy.
     ("var a = [1, 2]; var s = a[..]; let t = a[1..]; for x in (if a.len > 1 { s } else { t }) { print(x); s = t[..0]; }", "1\n2\n"),
     # An index that is not checked, where all that is needed is a length.
@@ -337,23 +365,25 @@ def main():
         r = subprocess.run([shapes, *args], capture_output=True, text=True, timeout=60)
         return None if r.returncode == 0 else f"exit code {r.returncode}: {r.stdout}{r.stderr}"
 
-    programs = sorted((HERE / "programs").glob("*.hir"))
-    jobs = [(p.name, program, (p,)) for p in programs]
+    # Written by hand, and what the translator makes.
+    programs, translations = (sorted((HERE / folder).glob("*.hir")) for folder in ("programs", "goose"))
+    jobs = [(p.name, program, (p,)) for p in programs + translations]
     jobs.append(("types.hir", types, (HERE / "types.hir",)))
     jobs += [(name, layout, (text, want)) for name, text, want in LAYOUTS]
     jobs += [(message or "an empty module", error, (text, line, message)) for text, line, message in ERRORS]
-    jobs += [("verify " + p.name, verified, (p,)) for p in programs]
+    jobs += [("verify " + p.name, verified, (p,)) for p in programs + translations]
     jobs += [(text, verify, (text, where, message)) for text, where, message in TYPES + FLOW]
     jobs += [(text, verify, (text,)) for text in RIGHT]
     jobs += [("run " + p.name, outputs, (p,)) for p in programs]
     jobs += [("translate and run " + p.name, made, (p,)) for p in sorted((HERE / "programs").glob("*.goose"))]
     jobs += [(text, ends, (text, out, end)) for text, out, end in runs.RESULTS]
     jobs += [(text, stops, (text, code, message)) for text, code, message in runs.ENDS]
-    jobs += [(text, mistaken, (text, where, message)) for text, where, message in runs.MISTAKES]
-    jobs += [("translate " + p.name, translated, (p,)) for p in [HERE / "goose" / "forms.goose"]]
+    jobs += [(text, mistaken, (text, where, message)) for text, where, message in runs.MISTAKES + runs.FALSE]
+    jobs += [(text, ends, (text, "", None)) for text in runs.CLAIMS]
+    jobs += [("translate for " + p.name, translated, (p.with_suffix(".goose"),)) for p in translations]
     jobs += [(text, without, (text, code, message)) for text, code, message in WITHOUT]
     jobs += [(wrong[0], right, wrong) for wrong in WRONG]
-    jobs += [("modules damaged in known ways", shape, ()), ("modules damaged at random", shape, ("300", *programs))]
+    jobs += [("modules damaged in known ways", shape, ()), ("modules damaged at random", shape, ("300", *programs, *translations))]
     with ThreadPoolExecutor() as pool:
         results = list(pool.map(lambda j: j[1](*j[2]), jobs))
     failed = 0

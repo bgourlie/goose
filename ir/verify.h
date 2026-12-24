@@ -150,6 +150,79 @@ struct Shape : Checks {
                 Bad(cat("it is handed ", StorageName(l), " as its own, which is ", An(f->storage[l].type), " and no T[>..]"));
         }
         for (auto t : f->results) if (!ValidType(t)) Bad("a result without a type");
+        if (f->resultroots.size() != f->results.size()) Bad("not as many roots of results as results");
+    }
+
+    // ---- Roots ----
+
+    // Of each function, how often its values and storage are defined.
+    struct Found { vector<Entry> values, storage; };
+    vector<Found> found;
+
+    // Whether one of the function's parameters says what the class is.
+    static bool HasClass(const Function &fn, int cls) {
+        auto Says = [&](const Roots &roots) { return NamesClass(roots) && roots[0].cls == cls; };
+        for (auto v : fn.params) if (Says(fn.values[v].roots)) return true;
+        for (auto l : fn.with) if (Says(fn.storage[l].given)) return true;
+        return false;
+    }
+
+    // `outside`: of what there is before the function begins, or after it.
+    void Check(const Roots &roots, TypeId t, const string &what, bool outside) {
+        if (roots.empty()) return;
+        while (m.types[t].kind == T_FIXED || m.types[t].kind == T_GROW) t = m.types[t].sub;
+        if (m.types[t].kind != T_REF && m.types[t].kind != T_SLICE) { Bad(cat(what, " has roots, but leads nowhere")); return; }
+        set<tuple<int, int, int>> places;
+        for (auto &r : roots) {
+            if (r.how > Root::NOWHERE) { Bad(cat(what, " has a root of no kind")); continue; }
+            // It is of no use to say `in @x | outlives @x`.
+            if (!places.insert({ r.storage, r.cls, r.function }).second) Bad(cat(what, " has a root twice"));
+            if (r.how == Root::NOWHERE && roots.size() > 1) Bad(cat(what, " leads nowhere, but has other roots"));
+            if (r.how == Root::STATIC || r.how == Root::NOWHERE) {
+                if (r != Root { r.how }) Bad(cat(what, " has a root with more than it needs"));
+                continue;
+            }
+            if (r.function != -1 && (!InRange(m.functions, r.function) || &m.functions[r.function] == f)) {
+                Bad(cat(what, " has a root in ", InRange(m.functions, r.function) ? "this function, named as another" : "no function"));
+                continue;
+            }
+            auto owns = r.function < 0 ? (size_t)(f - m.functions.data()) : (size_t)r.function;
+            auto &owner = m.functions[owns];
+            if (r.cls) {
+                if (r.cls < 0) Bad(cat(what, " has a root in class #", r.cls, ", which cannot be"));
+                else if (r.storage != -1) Bad(cat(what, " has a root that is two"));
+                else if (!HasClass(owner, r.cls)) Bad(cat(what, " has a root in class #", r.cls, ", which no parameter of ", owner.name, " names"));
+            } else if (!InRange(owner.storage, r.storage) || !found[owns].storage[r.storage].defs) {
+                Bad(cat(what, " has a root that is no storage"));
+            } else if (outside && r.function < 0 && owner.storage[r.storage].kind != L_CAPTURED) {
+                Bad(cat(what, " has a root in @", owner.storage[r.storage].name, ", which is there only while ", owner.name, " runs"));
+            } else if (r.how == Root::IN && !m.HasRoom(owner.storage[r.storage].type, t)) {
+                Bad(cat(what, " cannot lead into @", owner.storage[r.storage].name, ", which is ", An(owner.storage[r.storage].type)));
+            }
+        }
+    }
+
+    // Once all functions are known to be right otherwise.
+    void Claims(const Function &fn) {
+        f = &fn;
+        auto &[values, storage] = found[f - m.functions.data()];
+        for (size_t i = 0; i < f->values.size(); i++) {
+            auto &v = f->values[i];
+            if (!values[i].defs || (v.roots.empty() && !v.known)) continue;
+            if (find(f->params.begin(), f->params.end(), (int)i) == f->params.end()) Bad(cat("%", v.name, " has roots, but is no parameter"));
+            else Check(v.roots, v.type, "%" + v.name, true);
+            if (!v.known) continue;
+            if (v.known > Value::DISTINCT || !NamesClass(v.roots) || v.roots[0].how != Root::IN || m.types[v.type].kind == T_FIXED)
+                Bad(cat("%", v.name, " is exact or distinct, but does not lead into a class"));
+        }
+        for (size_t i = 0; i < f->storage.size(); i++) {
+            if (!storage[i].defs) continue;
+            auto &s = f->storage[i];
+            Check(s.roots, s.type, "@" + s.name, s.kind == L_CAPTURED);
+            if (s.kind == L_OWNED) Check(s.given, s.type, "@" + s.name, true);
+            else if (!s.given.empty()) Bad(cat("@", s.name, " says what it was given, but is not handed over"));
+        }
+        for (size_t i = 0; i < f->results.size(); i++) Check(f->resultroots[i], f->results[i], cat("result ", i), true);
     }
 
     // An entry that is neither defined nor used is what a pass has left behind,
@@ -185,6 +258,7 @@ struct Shape : Checks {
         Names(storage, fn.storage, '@');
         Names(sinks, fn.sinks, '$');
         Names(labels, fn.labels, ':');
+        found.push_back({ values, storage });
     }
 
     void DefineValue(int v) {
@@ -1263,6 +1337,8 @@ inline vector<Problem> Verify(Module &m) {
         return problems.empty();
     };
     if (!Part(shape)) return problems;
+    for (auto &fn : m.functions) shape.Claims(fn);
+    if (!problems.empty()) return problems;
     auto from = ReturnsFrom(m);
     if (Part(Types { { m, problems }, from }) && Part(Scopes { { m, problems } })) Part(Flow { { m, problems }, from });
     return problems;

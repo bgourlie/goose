@@ -3,6 +3,9 @@ what it prints, and how it ends (None: it returns from main)."""
 
 HEAD = 'module debug\nfile 0 "a.goose"\nfile 1 "lib.goose" library\n'
 
+# Two arrays, @a and @b, with one element each.
+AB = "local @a: i64[>..] build init @a as $a { write $a, 1:i64 } local @b: i64[>..] build init @b as $b { write $b, 2:i64 } "
+
 # In every program, after its own functions.
 OTHERS = """
 fn list(%n: i64) -> i64[>..] { return { build result 0 as $r { count %i = 0:i64, %n { write $r, %i } } } }
@@ -199,7 +202,135 @@ RESULTS = [
     ("fn main() { local @x: i64 call f() with @x !3 " + show("@x") + "return } fn f() with @y: i64 { store @y, 4:i64 return }", "4\n", None),
 ]
 
-# What the operation at fault is, and what is said of it.
+XY = "local @x: i64 store @x, 1:i64 local @y: i64 store @y, 2:i64 %x = ref @x %y = ref @y "
+REFS = "local @h: i64&[>..] build init @h as $h { "    # And what is in it.
+
+# Claims about where a reference or slice leads that are right.
+CLAIMS = [
+    # Several roots, a bound, text, and storage of which only a part is meant.
+    AB + "local @r: i64& in @a | in @b %x = ref @a[0:i64 < 1:i64] store @r, %x %y = ref @b[0:i64 < 1:i64] store @r, %y return",
+    AB + "local @r: i64& outlives @b %x = ref @a[0:i64 < 1:i64] store @r, %x return",
+    AB + "local @s: i64[:] in @b %x = slice @b, 0:i64, 1:i64, 1:i64 store @s, %x local @r: i64& in @b %y = ref %x[0:i64 < 1:i64] store @r, %y return",
+    'local @s: u8[:] static | in @b %s = text "ab" store @s, %s local @b: u8[1] build init @b as $b { write $b, 7:u8 } '
+    "%t = slice @b, 0:i64, 1:i64, 1:i64 store @s, %t return",
+    # What has ended may not be read, but a claim about it can still be right.
+    "local @r: i64& in @x local @x: i64 store @x, 1:i64 %x = ref @x store @r, %x return",
+    # Something that lasts longer than what it is said to outlive, and as long.
+    "local @x: i64 store @x, 1:i64 local @y: i64 store @y, 1:i64 local @r: i64& outlives @y %x = ref @x store @r, %x %y = ref @y store @r, %y "
+    "scope { local @z: i64 local @q: i64& outlives @z store @q, %x } return",
+    # What has no elements leads nowhere, and an array that is not stored yet neither.
+    "local @r: i64&[>..] nowhere build init @r as $r { } local @q: i64&[2] nowhere return",
+    # Classes: the same storage, or not, and a bound for what holds references.
+    "fn main() { " + AB + "%a = ref @a %b = ref @b call f(%a, %a, %b) !3 return } "
+    "fn f(%p: i64[>..]& in #1 distinct, %q: i64[>..]& in #1 distinct, %r: i64[>..]& in #2 distinct) { return }",
+    "fn main() { " + AB + "%a = ref @a call f(%a, %a) !3 return } "
+    "fn f(%p: i64[>..]& in #1 exact, %q: i64[>..]& in #2 distinct) { return }",
+    "fn main() { local @x: i64 store @x, 1:i64 scope { local @y: i64 store @y, 2:i64 local @h: i64&[2] in @x | in @y "
+    "build init @h as $h { %x = ref @x write $h, %x %y = ref @y write $h, %y } %h = load @h call f(%h) !3 } return } "
+    "fn f(%h: i64&[2] outlives #1) { local @h: i64&[2] outlives #1 store @h, %h %r = load @h[1:i64 < 2:i64] local @r: i64& outlives #1 store @r, %r return }",
+    'fn main() { %a = text "a" %b = text "b" call f(%a, %b) !3 return } fn f(%p: u8[:] in #1, %q: u8[:] in #1) { return }',
+    # The other function's storage can be that of any of its calls.
+    "fn main() { local @o: i64 store @o, 0:i64 %o = ref @o call f(%o, true) !3 return } fn f(%p: i64& in #1, %more: bool) { local @x: i64 store @x, 1:i64 "
+    "if %more { %x = ref @x call f(%x, false) !4 } else { call g(%p) !5 } return } fn g(%p: i64& in @x of f) { return }",
+    # What an array was given, and what comes to be in it.
+    "fn main() { local @x: i64 store @x, 1:i64 local @y: i64 store @y, 2:i64 %x = ref @x %y = ref @y local @a: i64&[>..] build init @a as $a { write $a, %x } "
+    "local @b: i64&[>..] build init @b as $b { write $b, %y } call f() with @a, @b !3 return } "
+    "fn f() with own @a: i64&[>..] in #1 | in #2 given in #1, own @b: i64&[>..] in #1 | in #2 given in #2 { "
+    "%a = load @a[0:i64 < 1:i64] local @r: i64& in #1 store @r, %a %b = load @b[0:i64 < 1:i64] push @a, %b push @b, %a return }",
+    # Text outlives also what is not there, since the array was empty.
+    'fn main() { local @a: u8[:][>..] build init @a as $a { } call f() with @a !3 return } '
+    'fn f() with own @a: u8[:][>..] outlives #1 given outlives #1 { %t = text "ab" push @a, %t return }',
+    # Storage that is not there now, has ended before what is there ends.
+    "local @r: i64& outlives @x scope { local @x: i64 store @x, 1:i64 } local @z: i64 scope { local @y: i64 store @y, 2:i64 %y = ref @y store @r, %y } return",
+    # Each result has its own.
+    "fn main() { " + XY + "%a, %b = call f(%x, %y) !3 return } fn f(%p: i64& in #1, %q: i64& in #2) -> i64& in #1, i64& in #2 { return %p, %q }",
+    # A class has to do with what says what it is, and not with others that may lead there.
+    "fn main() { " + XY + REFS + "write $h, %x } call f(%y) with @h !3 return } "
+    "fn f(%q: i64& in #2) with own @h: i64&[>..] outlives #1 | in #2 given outlives #1 { push @h, %q return }",
+    'fn main() { local @b: u8[1] build init @b as $b { write $b, 7:u8 } %t = text "ab" %s = slice @b, 0:i64, 1:i64, 1:i64 call f(%t, %s) !3 return } '
+    "fn f(%a: u8[:] in #1 | static, %b: u8[:] in #1) { return }",
+    # What is handed over has the roots, the classes and the end that it has in the function.
+    "fn main() { " + XY + REFS + "} call f(%x) with @h !3 return } fn f(%p: i64& in #1) with own @h: i64&[>..] in #1 { push @h, %p return }",
+    "fn main() { local @h: i64[>..] build init @h as $h { } call f() with @h !3 return } "
+    "fn f() with own @h: i64[>..] { local @y: i64 store @y, 1:i64 local @r: i64& outlives @h %y = ref @y store @r, %y return }",
+    # An array without contents leads nowhere, also in a call.
+    "fn main() { local @x: i64 local @h: i64&[2] call f() with @h, @x !3 return } fn f() with @h: i64&[2] in @x, @x: i64 { return }",
+    # A function's storage, for one that called it.
+    "fn main() { local @r: i64& in @x of f call f() with @r !3 return } fn f() with @r: i64& { local @x: i64 store @x, 1:i64 %x = ref @x store @r, %x return }",
+    # A number is only that.
+    "fn main() { " + AB + "%a = ref @a call f(%a) !3 return } fn f(%p: i64[>..]& in #2147483647 distinct) { return }",
+    # A call within the function, with other storage in the same class.
+    "fn main() { " + AB + "%a = ref @a[0:i64 < 1:i64] %b = ref @b[0:i64 < 1:i64] %c = call f(%a, %b, true) !3 return } "
+    "fn f(%p: i64& in #1, %q: i64& in #2, %more: bool) -> i64& in #1 { local @p: i64& in #1 store @p, %p "
+    "if %more { %r = call f(%q, %p, false) !4 local @r: i64& in #2 store @r, %r } return %p }",
+    # Storage of another function, which may be active more than once.
+    "fn main() { local @x: i64 store @x, 1:i64 call f() with @x !3 return } "
+    "fn f() with @x: i64 { local @r: i64& in @x %x = ref @x store @r, %x %y = call g() with @x !4 return } "
+    "fn g() with @x: i64 -> i64& in @x of main | in #1 of h { %x = ref @x return %x } fn h(%p: i64& in #1) { return }",
+]
+
+# The same, wrong: what fails, and why.
+FALSE = [
+    (AB + "local @r: i64& in @b %x = ref @a[0:i64 < 1:i64] store @r, %x return", "store @r, %x", "what goes into @r leads into @a, which its roots do not say"),
+    (AB + "local @s: i64[:] static %x = slice @a, 0:i64, 1:i64, 1:i64 store @s, %x return", "store @s, %x",
+     "what goes into @s leads into @a, which its roots do not say"),
+    ('local @b: u8[1] local @s: u8[:] in @b %s = text "ab" store @s, %s return', "store @s, %s", "what goes into @s leads into text, which its roots do not say"),
+    ("local @x: i64 store @x, 1:i64 local @r: i64& outlives @x scope { local @y: i64 store @y, 1:i64 %y = ref @y store @r, %y } return", "store @r, %y",
+     "what goes into @r leads into @y, which its roots do not say"),
+    # In a part of storage, in an array when it is built or pushed to, and through a reference.
+    (AB + "local @r: i64&[1] in @b %x = ref @a[0:i64 < 1:i64] store @r[0:i64 < 1:i64], %x return", "store @r[0:i64 < 1:i64], %x",
+     "what goes into @r leads into @a, which its roots do not say"),
+    (AB + "local @r: i64&[>..] in @b build init @r as $r { %x = ref @a[0:i64 < 1:i64] write $r, %x } return", "build init @r as $r",
+     "what goes into @r leads into @a, which its roots do not say"),
+    (AB + "local @r: i64&[>..] nowhere build init @r as $r { } %x = ref @a[0:i64 < 1:i64] push @r, %x return", "push @r, %x",
+     "what goes into @r leads into @a, which its roots do not say"),
+    (AB + "local @s: i64[:] in @b %s = slice @b, 0:i64, 1:i64, 1:i64 store @s, %s %r = ref @s %t = slice @a, 0:i64, 1:i64, 1:i64 store %r.*, %t return",
+     "store %r.*, %t", "what goes into @s leads into @a, which its roots do not say"),
+    # In each element, and also of a fixed-size array that is built.
+    (XY + "local @h: i64&[2] in @x build init @h as $h { write $h, %x write $h, %y } return", "build init @h as $h", "what goes into @h leads into @y, which its roots do not say"),
+    (XY + "local @h: i64&[>..] in @x build init @h as $h { write $h, %x write $h, %y } return", "build init @h as $h", "what goes into @h leads into @y, which its roots do not say"),
+    # Classes.
+    ("fn main() { " + AB + "%a = ref @a %b = ref @b call f(%a, %b, %a) !3 return } "
+     "fn f(%p: i64[>..]& in #1 distinct, %q: i64[>..]& in #2 distinct, %r: i64[>..]& in #3 distinct) { return }",
+     "call f(%a, %b, %a) !3", "%p and %r are not distinct: both lead into @a"),
+    ("fn main() { " + AB + "%a = ref @a %b = ref @b call f(%a, %b) !3 return } fn f(%p: i64[>..]& in #1, %q: i64[>..]& in #1) { return }",
+     "call f(%a, %b) !3", "class #1 is both @a and @b"),
+    ("fn main() { " + AB + "%a = ref @a call f(%a, %a) !3 return } fn f(%p: i64[>..]& in #1 distinct, %q: i64[>..]& in #2 distinct) { return }",
+     "call f(%a, %a) !3", "%p and %q are not distinct: both lead into @a"),
+    ("fn main() { " + AB + "%a = ref @a[0:i64 < 1:i64] %b = ref @b[0:i64 < 1:i64] call f(%a, %b) !3 return } "
+     "fn f(%p: i64& in #1, %q: i64& in #2) { local @r: i64& in #1 store @r, %q return }", "store @r, %q", "what goes into @r leads into @b, which its roots do not say"),
+    ("fn main() { " + AB + "%a = ref @a[0:i64 < 1:i64] call f(%a) !3 return } fn f(%p: i64& static) { return }",
+     "call f(%a) !3", "%p leads into @a, which its roots do not say"),
+    ("fn main() { local @x: i64 store @x, 1:i64 scope { local @y: i64 store @y, 2:i64 %x = ref @x %y = ref @y local @h: i64&[1] build init @h as $h { write $h, %y } "
+     "%h = load @h call f(%x, %h) !3 } return } fn f(%p: i64& in #1, %h: i64&[1] outlives #1) { return }",
+     "call f(%x, %h) !3", "%h leads into @y, which its roots do not say"),
+    # What is handed over has something in it already.
+    ("fn main() { " + AB + "local @r: i64&[>..] build init @r as $r { %x = ref @a[0:i64 < 1:i64] write $r, %x } call f() with @r !3 return } "
+     "fn f() with @r: i64&[>..] nowhere { return }", "call f() with @r !3", "@r leads into @a, which its roots do not say"),
+    ("fn main() { " + AB + "local @r: i64&[>..] build init @r as $r { %x = ref @a[0:i64 < 1:i64] write $r, %x %y = ref @b[0:i64 < 1:i64] write $r, %y } "
+     "call f() with @r !3 return } fn f() with own @r: i64&[>..] given in #1 { return }", "call f() with @r !3", "class #1 is both @a and @b"),
+    ("fn main() { " + AB + "local @r: i64&[>..] build init @r as $r { %x = ref @a[0:i64 < 1:i64] write $r, %x } "
+     "%y = ref @b[0:i64 < 1:i64] call f(%y) with @r !3 return } fn f(%y: i64& in #2) with own @r: i64&[>..] in #2 given in #1 { return }",
+     "call f(%y) with @r !3", "@r leads into @a, which its roots do not say"),
+    ("fn main() { " + XY + REFS + "} call f(%x, %y) with @h !3 return } fn f(%p: i64& in #1, %q: i64& in #2) with own @h: i64&[>..] in #1 { push @h, %q return }",
+     "push @h, %q", "what goes into @h leads into @y, which its roots do not say"),
+    # Another storage of the function that is meant.
+    ("fn main() { " + XY + "%r = call g() with @y !3 return } fn g() with @y: i64 -> i64& in @x of main { %y = ref @y return %y }", "return %y",
+     "result 0 leads into @y, which its roots do not say"),
+    # The storage was used again, and is another one now.
+    ("scope { local @old: i64 store @old, 1:i64 } local @new: i64 store @new, 2:i64 local @r: i64& in @old %x = ref @new store @r, %x return",
+     "store @r, %x", "what goes into @r leads into @new, which its roots do not say"),
+    # Results, as a value and as an array that is built, and from another function.
+    ("fn main() { " + AB + "%a = ref @a[0:i64 < 1:i64] %b = ref @b[0:i64 < 1:i64] %c = call f(%a, %b) !3 return } "
+     "fn f(%p: i64& in #1, %q: i64& in #2) -> i64& in #1 { return %q }", "return %q", "result 0 leads into @b, which its roots do not say"),
+    ("fn main() { " + AB + "%a = ref @a[0:i64 < 1:i64] local @r: i64&[>..] build init @r as $r { %n = call f(%a) into $r !3 } return } "
+     "fn f(%p: i64& in #1) -> i64, i64&[>..] nowhere { return { build result 1 as $r { write $r, %p } produce 1:i64 } }", "return",
+     "result 1 leads into @a, which its roots do not say"),
+    ("fn main() { " + AB + "%a = ref @a[0:i64 < 1:i64] %r = call f(%a) with @b !3 return } "
+     "fn f(%p: i64& in #1) with @b: i64[>..] -> i64& in #1 { call g() with @b !4 unreachable } "
+     "fn g() with @b: i64[>..] { %b = ref @b[0:i64 < 1:i64] return from f, %b }", "return from f, %b", "result 0 leads into @b, which its roots do not say"),
+]
+
 MISTAKES = [
     (A + "%v = load @a[3:i64 < 3:i64] return", "%v = load @a[3:i64 < 3:i64]", "it claims that 3 is an index below 3"),
     (A + "%v = load @a[-1:i64 < 3:i64] return", "%v = load @a[-1:i64 < 3:i64]", "it claims that -1 is an index below 3"),

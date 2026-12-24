@@ -56,6 +56,9 @@ struct Interpreter {
         int assigning = 0;      // how many of those are a `build assign`,
         int behind = 0;         // and how many a `build append` that has begun to write.
         int assigned = 0;       // How often a `build assign` of it has ended.
+        const Roots *roots = nullptr;   // Those of what it holds,
+        size_t frame = 0;       // in the frame with this index.
+        size_t depth = 0;       // How many blocks were active when it began, that which it ends with included. 0: it never ends.
     };
 
     // Goes up whenever storage begins or elements are added. So a reference can
@@ -95,6 +98,7 @@ struct Interpreter {
         Cells values;
         vector<Object *> storage;
         vector<Building *> sinks;
+        vector<pair<int, Object *>> classes;    // What the parameters of each class lead into.
     };
 
     // An exit on its way: what it gives, and the block that it leaves last.
@@ -134,7 +138,9 @@ struct Interpreter {
     struct Stop { Outcome outcome; };
 
     [[noreturn]] void Mistake(const string &message) {
-        Problem p { fr->f->name, op ? op->id : -1, op ? op->pos : fr->f->pos, op ? OpText(m, *fr->f, *op) : "", message };
+        // A call is its caller's, also when its own frame is there.
+        auto &f = *(op && op == fr->call ? frames[nframes - 2] : *fr).f;
+        Problem p { f.name, op ? op->id : -1, op ? op->pos : f.pos, op ? OpText(m, f, *op) : "", message };
         throw Stop { { Outcome::MISTAKE, 0, ProblemText(m, p) } };
     }
 
@@ -255,6 +261,87 @@ struct Interpreter {
         return at;
     }
 
+    // ---- Roots ----
+
+    // All text is taken for one storage.
+    static bool Same(const Object *a, const Object *b) { return a == b || (a->text && b->text); }
+
+    // Where one of a frame's roots is.
+    static Object *Rooted(const Root &r, const Frame &f) {
+        if (!r.cls) return f.storage[r.storage];
+        for (auto &[cls, o] : f.classes) if (cls == r.cls) return o;
+        return nullptr;
+    }
+
+    // Whether a reference or slice leads to where one of a frame's roots says.
+    bool Leads(const Cell &c, const Root &r, const Frame &f) const {
+        if (r.how == Root::STATIC || r.how == Root::NOWHERE) return r.how == Root::STATIC && c.to->text;
+        auto o = Rooted(r, f);
+        // Storage that is not there now does not end later than what is. A class
+        // that nothing leads into has none, but text outlives any.
+        if (!o) return r.how == Root::OUTLIVES && (!r.cls || c.to->text);
+        return r.how == Root::IN ? Same(c.to, o) : c.to->depth <= o->depth;
+    }
+
+    // Each of the `n` cells that is a reference or slice has to lead to one of the
+    // roots. Those are the ones of a function whose frame has the index given.
+    // `what` and `name` say of what: they are only joined for a mistake.
+    void Check(const Roots &roots, size_t frame, const Cell *cells, size_t n, const char *what, const string &name) {
+        for (size_t i = 0; i < n && !roots.empty(); i++) {
+            auto &c = cells[i];
+            if (!c.to || c.to == &never) continue;
+            auto Fine = [&](const Root &r) {
+                if (r.function < 0) return Leads(c, r, frames[frame]);
+                // Which call of the other function is meant, is not known.
+                for (auto j = nframes; j-- > 0;)
+                    if (frames[j].f == &m.functions[r.function] && Leads(c, r, frames[j])) return true;
+                return false;
+            };
+            if (none_of(roots.begin(), roots.end(), Fine)) Mistake(cat(what, name, " leads into ", c.to->name, ", which its roots do not say"));
+        }
+    }
+    void Check(const Object &o, const Cells &cells) {
+        if (o.roots) Check(*o.roots, o.frame, cells.data(), cells.size(), "what goes into ", o.name);
+    }
+
+    // Finds what the classes of a call's parameters are, and whether the roots of
+    // these are right. A parameter with a class for its only root says what that
+    // is. A class that only bounds parameters is what ends first of all that they
+    // lead to.
+    void Classes() {
+        auto &f = *fr->f;
+        auto Each = [&](auto &&Do) {
+            for (auto v : f.params) Do(f.values[v].roots, Slot(v), (size_t)sizes[f.values[v].type], "%", f.values[v].name);
+            for (auto l : f.with) Do(f.storage[l].given, fr->storage[l]->cells.data(), fr->storage[l]->cells.size(), "@", f.storage[l].name);
+        };
+        auto &classes = fr->classes;
+        classes.clear();
+        for (auto sure : { true, false }) {
+            auto known = classes.size();
+            Each([&](const Roots &roots, const Cell *cells, size_t n, const char *, const string &) {
+                if (!NamesClass(roots) || (roots[0].how == Root::IN) != sure) return;
+                size_t at = 0;
+                while (at < classes.size() && classes[at].first != roots[0].cls) at++;
+                if (at < known) return;
+                for (size_t i = 0; i < n; i++) {
+                    if (!cells[i].to || cells[i].to == &never) continue;
+                    if (at == classes.size()) classes.push_back({ roots[0].cls, cells[i].to });
+                    auto &o = classes[at].second;
+                    if (sure && !Same(o, cells[i].to)) Mistake(cat("class #", roots[0].cls, " is both ", o->name, " and ", cells[i].to->name));
+                    if (cells[i].to->depth > o->depth) o = cells[i].to;
+                }
+            });
+        }
+        auto Fits = [&](const Roots &roots, const Cell *cells, size_t n, const char *sigil, const string &name) { Check(roots, nframes - 1, cells, n, sigil, name); };
+        Each(Fits);
+        for (auto l : f.with) Fits(f.storage[l].roots, fr->storage[l]->cells.data(), fr->storage[l]->cells.size(), "@", f.storage[l].name);
+        for (auto v : f.params) for (auto w : f.params) {
+            auto &a = f.values[v], &b = f.values[w];
+            if (a.known != Value::DISTINCT || b.known != Value::DISTINCT || a.roots[0].cls >= b.roots[0].cls) continue;
+            if (Slot(v)->to != &never && Same(Slot(v)->to, Slot(w)->to)) Mistake(cat("%", a.name, " and %", b.name, " are not distinct: both lead into ", Slot(v)->to->name));
+        }
+    }
+
     // ---- Storage ----
 
     Object *Begin(const Storage &storage) {
@@ -265,6 +352,9 @@ struct Interpreter {
         o->type = storage.type;
         o->there = true;
         o->born = ++now;
+        o->roots = &storage.roots;
+        o->frame = nframes - 1;
+        o->depth = nactive;
         if (sizes[o->type] >= LARGE) Limit(cat(o->name, " is too large"));
         if (Ty(o->type).kind == T_FIXED) {
             o->cells.assign((size_t)sizes[o->type], { 0, 0, &never });
@@ -287,6 +377,7 @@ struct Interpreter {
 
     // Adds elements to a T[>..].
     void Add(Object &o, const Cells &cells) {
+        Check(o, cells);
         Extend(o.cells, cells.data(), cells.size());
         o.added.resize(o.cells.size() / sizes[Ty(o.type).sub], ++now);
     }
@@ -506,10 +597,14 @@ struct Interpreter {
             if (f.storage[f.with[i]].kind != L_OWNED) continue;
             if (s.open) Mistake(cat(s.name, " is handed over in a region that builds in it"));
             s.born = ++now;
+            s.roots = &f.storage[f.with[i]].roots;
+            s.frame = nframes;
+            s.depth = nactive + 1;
         }
         Push(f, &o);
         for (size_t i = 0; i < values.size(); i++) Set(f.params[i], values[i].data());
         for (size_t i = 0; i < storage.size(); i++) fr->storage[f.with[i]] = storage[i];
+        Classes();
         Enter(f.body, nullptr);
     }
 
@@ -567,6 +662,14 @@ struct Interpreter {
         auto i = nframes - 1;
         if (o.kind == OP_RETURN_FROM) {
             while (frames[i].f != &m.functions[o.callee]) i--;
+        }
+        auto &f = *frames[i].f;
+        auto value = values.data();
+        for (size_t j = 0; j < f.results.size(); j++) {
+            auto built = Ty(f.results[j]).kind == T_GROW;
+            auto n = built ? results[j].size() : (size_t)sizes[f.results[j]];
+            Check(f.resultroots[j], i, built ? results[j].data() : value, n, "result ", to_string(j));
+            if (!built) value += n;
         }
         Leave(OP_RETURN, frames[i].body, std::move(values), std::move(results));
     }
@@ -636,6 +739,7 @@ struct Interpreter {
             if (t.kind == T_FIXED) {
                 if ((int64_t)b.cells.size() != sizes[to.type])
                     Mistake(cat("it builds ", (int64_t)b.cells.size() / sizes[t.sub], " elements, not ", t.count));
+                Check(to, b.cells);
                 to.cells = b.cells;
                 return;
             }
@@ -653,7 +757,7 @@ struct Interpreter {
         auto through = exit && exit->to < here;
         op = a.op;
         if (through && op) Close(*op, a.building);
-        for (auto id : a.locals) End(fr->storage[id]);
+        for (auto id : a.locals) { End(fr->storage[id]); fr->storage[id] = nullptr; }
         a.locals.clear();
         if (!through && op && Loops(*op) && (!exit || exit->kind == OP_CONTINUE)) { Round(a); return; }
         nactive--;
@@ -717,6 +821,7 @@ struct Interpreter {
                     p.o->filled = true;
                     p.o->cells.resize(value.size());
                 }
+                Check(*p.o, value);
                 copy(value.begin(), value.end(), At(p));
                 break;
             }

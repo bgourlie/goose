@@ -30,6 +30,32 @@ TYPES = [
         "shrink 1:i64, 1:i64", "assert true")),
     ('abort "x"', 'abort "x"', "it needs a position"),
     ("fn main() { call none() return } fn none() { return }", "call none()", "it needs a position"),
+    # Roots: of what leads somewhere, into what it can lead to, each once.
+    ("local @x: i64 local @y: i64 in @x return", "", "@y has roots, but leads nowhere"),
+    ("local @x: i32 local @r: i64& in @x return", "", "@r cannot lead into @x, which is an i32"),
+    ("local @x: i64[2] local @r: i64[2][:] in @x return", "", "@r cannot lead into @x, which is an i64[2]"),
+    ("local @x: i64 local @r: i64[:] in @x return", "", "@r cannot lead into @x, which is an i64"),
+    ("local @x: i64 local @r: i64& in @x | outlives @x return", "", "@r has a root twice"),
+    ("local @r: i64& static | static return", "", "@r has a root twice"),
+    ("local @r: i64& in #1 return", "", "@r has a root in class #1, which no parameter of f names"),
+    ("fn f(%a: i64& in #2) { local @r: i64& in #1 return }", "", "@r has a root in class #1, which no parameter of f names"),
+    ("fn f() { local @r: i64& in @z of h return } fn h() { local @z: i32 return }", "", "@r cannot lead into @z, which is an i32"),
+    ("fn f() with @r: i64& in @x { local @x: i64 return }", "", "@r has a root in @x, which is there only while f runs"),
+    ("fn f() with @r: i64& in #1 { return }", "", "@r has a root in class #1, which no parameter of f names"),
+    ("fn f(%p: i64& in #1 of g) { local @r: i64& in #1 return } fn g(%q: i64& in #1) { return }", "", "@r has a root in class #1, which no parameter of f names"),
+    ("fn f(%p: i64& in #1 of g exact) { return } fn g(%q: i64& in #1) { return }", "", "%p is exact or distinct, but does not lead into a class"),
+    ("fn f() with own @a: i64&[>..] in #1 { return }", "", "@a has a root in class #1, which no parameter of f names"),
+    ("fn f(%a: i64& in #1 | static) { return }", "", "%a has a root in class #1, which no parameter of f names"),
+    ("fn f() with own @a: i64&[>..] given in @x { local @x: i64 return }", "", "@a has a root in @x, which is there only while f runs"),
+    ("fn f(%a: i64& in #1) { local @r: i64& in #1 of one return }", "", "@r has a root in class #1, which no parameter of one names"),
+    ("fn f() { local @x: i64 local @r: i64& in @x of f return }", "", "@r has a root in this function, named as another"),
+    ("fn f() -> i64& in @x { local @x: i64 loop { } unreachable }", "", "result 0 has a root in @x, which is there only while f runs"),
+    ("fn f(%a: i64& in @x) { local @x: i64 return }", "", "%a has a root in @x, which is there only while f runs"),
+    ("fn f() with own @xs: i64[>..] -> i64& in @xs { loop { } unreachable }", "", "result 0 has a root in @xs, which is there only while f runs"),
+    ("fn f(%a: i64& in #1 | static exact, %b: i64& in #1) { return }", "", "%a is exact or distinct, but does not lead into a class"),
+    ("fn f(%a: i64& exact) { return }", "", "%a is exact or distinct, but does not lead into a class"),
+    ("fn f(%a: i64& outlives #1 distinct) { return }", "", "%a is exact or distinct, but does not lead into a class"),
+    ("fn f(%a: i64&[2] in #1 exact) { return }", "", "%a is exact or distinct, but does not lead into a class"),
     # Places.
     ("local @r: i64& %v = load @r.* return", "%v = load @r.*", "finding the place reads an i64&: load it first"),
     ("local @s: i64[:] %v = load @s[0:i64 < 1:i64] return", "%v = load @s[0:i64 < 1:i64]",
@@ -285,6 +311,13 @@ FLOW = [
 ]
 
 RIGHT = [
+    # Roots of every kind, and what they may lead into.
+    "fn f(%a: i64& in #1 exact, %b: i64[>..]& in #2 distinct, %c: i64&[2] outlives #1) with @x: i64[2][>..], own @y: i64&[>..] outlives #2 | in @x given in #3 "
+    "-> i64& in #1 | in @x, i64[:] in @x | static { local @r: i64[2]& in @x | in @z of g local @s: i64[2][:] in @x local @z: i64&[2][>..] nowhere loop { } unreachable } "
+    "fn g() { local @z: i64[2] return }",
+    # A bound needs no room, and an array that is handed over can say what a class is.
+    "local @n: i64 local @r: i64[2]& outlives @n return",
+    "fn f() with own @h: i64&[>..] given outlives #1 { local @r: i64& outlives #1 return }",
     # As deep as it may be.
     "scope { " * 999 + "}" * 999 + " return",
     # A `return from` that goes to main, or that main's calls find.

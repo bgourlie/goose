@@ -100,6 +100,18 @@ struct Printer {
         else QuotedText(s, get<Text>(o).s);
     }
 
+    void Print(const Roots &roots) {
+        for (size_t i = 0; i < roots.size(); i++) {
+            auto &r = roots[i];
+            s += i ? " | " : " ";
+            if (r.how == Root::STATIC || r.how == Root::NOWHERE) { s += r.how == Root::STATIC ? "static" : "nowhere"; continue; }
+            s += r.how == Root::IN ? "in " : "outlives ";
+            auto owner = r.function < 0 ? f : Has(m.functions, r.function) ? &m.functions[r.function] : nullptr;
+            if (r.cls) Append(s, "#", r.cls); else Append(s, "@", owner && Has(owner->storage, r.storage) ? owner->storage[r.storage].name : "?");
+            if (r.function >= 0) { s += " of "; Callee(r.function); }
+        }
+    }
+
     void Position(int pos) {
         if (pos < 0) return;
         s += " !";
@@ -196,7 +208,7 @@ struct Printer {
                 Operands(op);
                 auto l = op.args.empty() ? nullptr : get_if<StorageRef>(&op.args[0]);
                 s += ": ";
-                TypeText(s, m, l && Has(f->storage, l->id) ? f->storage[l->id].type : NOTYPE);
+                Stored(l ? l->id : -1);
                 break;
             }
             case OP_CALL:
@@ -253,6 +265,14 @@ struct Printer {
         s += '\n';
     }
 
+    void Stored(int l) {
+        TypeText(s, m, Has(f->storage, l) ? f->storage[l].type : NOTYPE);
+        if (!Has(f->storage, l)) return;
+        Print(f->storage[l].roots);
+        if (!f->storage[l].given.empty()) s += " given";
+        Print(f->storage[l].given);
+    }
+
     void Print(const Function &fn) {
         f = &fn;
         Append(s, "fn ", fn.name, "(");
@@ -262,6 +282,9 @@ struct Printer {
             Name('%', v);
             s += ": ";
             TypeText(s, m, Has(fn.values, v) ? fn.values[v].type : NOTYPE);
+            if (!Has(fn.values, v)) continue;
+            Print(fn.values[v].roots);
+            if (auto k = fn.values[v].known) s += k == Value::EXACT ? " exact" : " distinct";
         }
         s += ')';
         for (size_t i = 0; i < fn.with.size(); i++) {
@@ -270,11 +293,12 @@ struct Printer {
             if (Has(fn.storage, l) && fn.storage[l].kind == L_OWNED) s += "own ";
             Name('@', l);
             s += ": ";
-            TypeText(s, m, Has(fn.storage, l) ? fn.storage[l].type : NOTYPE);
+            Stored(l);
         }
         for (size_t i = 0; i < fn.results.size(); i++) {
             s += i ? ", " : " -> ";
             TypeText(s, m, fn.results[i]);
+            if (i < fn.resultroots.size()) Print(fn.resultroots[i]);
         }
         Position(fn.pos);
         Body(fn.body, 0);
@@ -331,6 +355,10 @@ struct Reader {
     size_t at = 0;
     Function *f = nullptr;
     unordered_map<string, int> values, storage, sinks, labels;
+    // A root that names what may come later: which one of those in `where`, for the
+    // value, storage or result with the index, in the function with the index.
+    struct Named { int function; enum Where { VALUE, STORAGE, GIVEN, RESULT } where; int index; size_t nth; string name, of; int line; };
+    vector<Named> named;
 
     [[noreturn]] void Fail(const string &message, int line = 0) {
         throw ReadError { line ? line : Cur().line, message };
@@ -367,7 +395,7 @@ struct Reader {
             } else if (c == '"') {
                 toks.push_back({ K_TEXT, QuotedAt(i, Bad), line });
             } else {
-                static const char *puncts[] = { "->", ".*", ">..", "{", "}", "(", ")", "[", "]", ",", "=", ":", "!", "&", "<" };
+                static const char *puncts[] = { "->", ".*", ">..", "{", "}", "(", ")", "[", "]", ",", "=", ":", "!", "&", "<", "|", "#" };
                 auto found = false;
                 for (auto p : puncts)
                     if (src.substr(i).starts_with(p)) {
@@ -594,13 +622,49 @@ struct Reader {
         if (m.types[t].kind == T_GROW) Fail(cat(TypeText(m, t), " cannot be a value"), name.line);
         return Define(values, f->values, "%", Value { name.s, t }, name.line);
     }
+    int Class() {
+        Expect("#");
+        auto n = (int)Number("a class", INT_MAX);
+        if (!n) Fail("classes are numbered from 1", toks[at - 1].line);
+        return n;
+    }
+    // For the value, storage or result that comes next.
+    Roots ReadRoots(Named::Where where, size_t index) {
+        Roots roots;
+        if (Take("nowhere")) return { Root { Root::NOWHERE } };
+        for (auto more = Is("static") || Is("in") || Is("outlives"); more; more = Take("|")) {
+            auto &r = roots.emplace_back();
+            if (Take("static")) continue;
+            if (Take("outlives")) r.how = Root::OUTLIVES;
+            else if (Take("in")) r.how = Root::IN;
+            else Expected("static, in or outlives");
+            Named n { (int)(f - m.functions.data()), where, (int)index, roots.size() - 1, "", "", Cur().line };
+            if (Is("#")) r.cls = Class(); else n.name = Name(K_STORAGE, "storage or a class");
+            if (Take("of")) n.of = Name(K_NAME, "a function's name");
+            if (!r.cls || !n.of.empty()) named.push_back(n);
+        }
+        return roots;
+    }
+    void Resolve(const Named &n) {
+        auto &fn = m.functions[n.function];
+        auto &r = (n.where == Named::VALUE ? fn.values[n.index].roots : n.where == Named::STORAGE ? fn.storage[n.index].roots :
+                    n.where == Named::GIVEN ? fn.storage[n.index].given : fn.resultroots[n.index])[n.nth];
+        if (!n.of.empty() && (r.function = m.FindFunction(n.of)) < 0) Fail(cat("there is no function ", n.of), n.line);
+        if (r.cls) return;
+        auto &owner = r.function < 0 ? fn : m.functions[r.function];
+        for (size_t i = 0; i < owner.storage.size(); i++) if (owner.storage[i].name == n.name) r.storage = (int)i;
+        if (r.storage < 0) Fail(cat("there is no @", n.name, " in ", owner.name), n.line);
+    }
+
     int DefineStorage(StorageKind kind) {
         auto &name = Cur();
         if (name.kind != K_STORAGE) Expected("storage");
         at++;
         Expect(":");
         auto t = ReadType();
-        return Define(storage, f->storage, "@", Storage { name.s, t, kind }, name.line);
+        auto roots = ReadRoots(Named::STORAGE, f->storage.size());
+        auto given = kind == L_OWNED && Take("given") ? ReadRoots(Named::GIVEN, f->storage.size()) : Roots {};
+        return Define(storage, f->storage, "@", Storage { name.s, t, kind, std::move(roots), std::move(given) }, name.line);
     }
 
     // ---- Operations ----
@@ -863,7 +927,7 @@ struct Reader {
         values.clear();
         storage.clear();
         fn.name = Name(K_NAME, "a function's name");
-        if (m.FindFunction(fn.name) >= 0) Fail(cat("function ", fn.name, " is already defined"), toks[at - 1].line);
+        if (m.FindFunction(fn.name) != (int)m.functions.size() - 1) Fail(cat("function ", fn.name, " is already defined"), toks[at - 1].line);
         Expect("(");
         if (!Take(")")) {
             do {
@@ -872,6 +936,9 @@ struct Reader {
                 at++;
                 Expect(":");
                 fn.params.push_back(DefineValue(name, ReadType()));
+                auto &v = fn.values.back();
+                v.roots = ReadRoots(Named::VALUE, fn.values.size() - 1);
+                v.known = Take("exact") ? Value::EXACT : Take("distinct") ? Value::DISTINCT : Value::NOTHING;
             } while (Take(","));
             Expect(")");
         }
@@ -881,7 +948,12 @@ struct Reader {
                 fn.with.push_back(DefineStorage(own ? L_OWNED : L_CAPTURED));
             } while (Take(","));
         }
-        if (Take("->")) do fn.results.push_back(ReadType()); while (Take(","));
+        if (Take("->")) {
+            do {
+                fn.results.push_back(ReadType());
+                fn.resultroots.push_back(ReadRoots(Named::RESULT, fn.resultroots.size()));
+            } while (Take(","));
+        }
         fn.pos = ReadPos();
     }
 
@@ -914,11 +986,9 @@ struct Reader {
         while (Cur().kind != K_END) {
             begun = at;
             Expect("fn");
-            Function fn;
-            Signature(fn);
+            Signature(m.functions.emplace_back());
             bodies.push_back(at);
             SkipBody();
-            m.functions.push_back(std::move(fn));
         }
         for (size_t i = 0; i < bodies.size(); i++) {
             at = bodies[i];
@@ -931,6 +1001,7 @@ struct Reader {
             for (auto l : f->with) storage[f->storage[l].name] = l;
             f->body = ReadBlock();
         }
+        for (auto &n : named) Resolve(n);
         return std::move(m);
     }
 };

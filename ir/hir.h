@@ -215,13 +215,43 @@ struct Op {
 
 // ---- Functions and modules --------------------------------------------------
 
-struct Value { string name; TypeId type = NOTYPE; };
+// One of the places that a reference or slice may lead to: text, some storage, or
+// what lasts at least as long as that storage. Which storage, is said by its
+// index, or by the class of the parameters that all lead into it. Several are
+// those that it may be, and none at all say nothing. NOWHERE, alone, is for what
+// holds references or slices, but has none in it.
+struct Root {
+    enum How : uint8_t { STATIC, IN, OUTLIVES, NOWHERE } how = STATIC;
+    int storage = -1;           // Function::storage, or
+    int cls = 0;                // a class, from 1.
+    int function = -1;          // Whose it is: Module::functions, or -1 for this function's.
+    bool operator==(const Root &) const = default;
+};
+using Roots = vector<Root>;
+
+// Whether a parameter that has these roots says what a class is: the one that is
+// its only root.
+inline bool NamesClass(const Roots &roots) { return roots.size() == 1 && roots[0].cls && roots[0].function < 0; }
+
+// `roots`, `known`: only of a parameter. Known is what is so in every call, if the
+// value leads into a class. EXACT: the caller has a root for it that is `in`, not
+// only a bound. DISTINCT: that too, and another class with a DISTINCT parameter is
+// other storage.
+struct Value {
+    string name;
+    TypeId type = NOTYPE;
+    Roots roots;
+    enum Known : uint8_t { NOTHING, EXACT, DISTINCT } known = NOTHING;
+};
 
 // Where storage comes from. A nested function's captured variables and arrays
 // passed by value are storage that the caller hands over; an owned one is the
 // function's alone.
 enum StorageKind : uint8_t { L_LOCAL, L_CAPTURED, L_OWNED };
-struct Storage { string name; TypeId type = NOTYPE; StorageKind kind = L_LOCAL; };
+
+// `given`: only of an owned one. The roots of what is in it when the function
+// begins, while `roots` are those of all that is ever in it.
+struct Storage { string name; TypeId type = NOTYPE; StorageKind kind = L_LOCAL; Roots roots, given; };
 
 // What a region writes to: the elements of an array of the type given, or text.
 struct Sink { string name; TypeId type = NOTYPE; };
@@ -232,6 +262,7 @@ struct Function {
     vector<int> params;         // Values.
     vector<int> with;           // Storage it is handed.
     vector<TypeId> results;
+    vector<Roots> resultroots;  // Of each result.
     vector<Value> values;
     vector<Storage> storage;
     vector<Sink> sinks;
@@ -274,6 +305,16 @@ struct Module {
     TypeId Grow(TypeId sub) { return Intern({ T_GROW, false, 0, sub }); }
     TypeId Slice(TypeId sub) { return Intern({ T_SLICE, false, 0, sub }); }
     TypeId Ref(TypeId sub) { return Intern({ T_REF, false, 0, sub }); }
+
+    // Whether storage of type t can have what a reference or slice of type `to` leads to in it.
+    bool HasRoom(TypeId t, TypeId to) const {
+        auto elements = types[to].kind == T_SLICE;
+        for (to = types[to].sub;; t = types[t].sub) {
+            auto array = types[t].kind == T_FIXED || types[t].kind == T_GROW;
+            if (elements ? array && types[t].sub == to : t == to) return true;
+            if (!array) return false;
+        }
+    }
 
     // The low bits of `v` as an immediate: sign-extended from the type's width
     // for a signed type, zero-extended for others.

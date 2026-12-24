@@ -109,6 +109,23 @@ static const Damage damages[] = {
             f.body.ops.push_back(std::move(scope));
         }
     } },
+    // Roots.
+    { "%a has a root of no kind", [](auto &, auto &f) { f.values[f.params[0]].roots = { { (Root::How)4 } }; } },
+    { "%a has a root that is no storage", [](auto &, auto &f) { f.values[f.params[0]].roots = { { Root::IN } }; } },
+    { "%a has a root that is no storage", [](auto &, auto &f) { f.values[f.params[0]].roots = { { Root::OUTLIVES, 99 } }; } },
+    { "%a has a root that is no storage", [](auto &m, auto &f) { f.storage.push_back({ "gone", m.I64() }); f.values[f.params[0]].roots = { { Root::IN, (int)f.storage.size() - 1 } }; } },
+    { "@x says what it was given, but is not handed over", [](auto &, auto &f) { f.storage[0].given = { Root {} }; } },
+    { "%a has a root that is two", [](auto &, auto &f) { f.values[f.params[0]].roots = { { Root::IN, 0, 1 } }; } },
+    { "%a has a root in class #-1, which cannot be", [](auto &, auto &f) { f.values[f.params[0]].roots = { { Root::IN, -1, -1 } }; } },
+    { "%a has a root in no function", [](auto &, auto &f) { f.values[f.params[0]].roots = { { Root::IN, 0, 0, 7 } }; } },
+    { "%a has a root in this function, named as another", [](auto &, auto &f) { f.values[f.params[0]].roots = { { Root::IN, 0, 0, 1 } }; } },
+    { "%a has a root with more than it needs", [](auto &, auto &f) { f.values[f.params[0]].roots = { { Root::STATIC, 0 } }; } },
+    { "%a leads nowhere, but has other roots", [](auto &, auto &f) { f.values[f.params[0]].roots = { { Root::NOWHERE }, { Root::STATIC } }; } },
+    { "%d has roots, but is no parameter", [](auto &, auto &f) { f.values[TheLoad(f).results[0]].roots = { Root {} }; } },
+    { "%d has roots, but is no parameter", [](auto &, auto &f) { f.values[TheLoad(f).results[0]].known = Value::EXACT; } },
+    { "%a is exact or distinct, but", [](auto &, auto &f) { f.values[f.params[0]] = { "a", f.values[f.params[0]].type, { { Root::IN, -1, 1 } }, (Value::Known)3 }; } },
+    { "not as many roots of results as results", [](auto &m, auto &) { m.functions[0].resultroots.pop_back(); } },
+    { "result 1 has roots, but leads nowhere", [](auto &m, auto &) { m.functions[0].resultroots[1] = { Root {} }; } },
     // What is defined, and its names.
     { "nothing defines %e", [](auto &, auto &f) { At(f, FOR).blocks[0].binders[0] = At(f, FOR).blocks[0].binders[1]; } },
     { "%a has no type", [](auto &, auto &f) { f.values[f.params[0]].type = 99; } },
@@ -243,10 +260,11 @@ static int Known() {
     Interpreter in { endless, [](const string &) {} };
     in.steps = 1000;
     if (auto end = in.Run(); end.how != Outcome::STOPPED) { failed++; printf("FAIL an endless loop is not stopped\n"); }
-    // Values that a pass has left behind may have a type that there is not.
+    // Values and storage that a pass has left behind may have a type, and roots, that there are not.
     auto left = ReadModule("module debug fn main() { return }");
-    left.functions[0].values.push_back({ "old", 9999 });
-    if (auto end = Interpreter { left, [](const string &) {} }.Run(); end.how != Outcome::ENDED) { failed++; printf("FAIL a value left behind\n"); }
+    left.functions[0].values.push_back({ "old", 9999, { { Root::IN, 99 } }, Value::EXACT });
+    left.functions[0].storage.push_back({ "old", 9999, L_LOCAL, { { Root::IN, 99 } }, { { Root::IN, 99 } } });
+    if (auto end = Interpreter { left, [](const string &) {} }.Run(); !Said(left).empty() || end.how != Outcome::ENDED) { failed++; printf("FAIL a value left behind\n"); }
     printf("%d passed, %d failed\n", (int)size(damages) + 2 - failed, failed);
     return failed ? 1 : 0;
 }
@@ -286,6 +304,15 @@ struct Random {
         }
     }
 
+    // Often one that can be right.
+    Root AnyRoot(const Module &m, const Function &f) {
+        Root r { (Root::How)Below(4) };
+        if (r.how == Root::STATIC || r.how == Root::NOWHERE) return r;
+        if (!Below(3)) r.function = Index(m.functions.size());
+        if (Below(2)) r.cls = Below(3) + 1; else r.storage = Index(f.storage.size());
+        return r;
+    }
+
     void Damage(Module &m) {
         auto &f = m.functions[Below(m.functions.size())];
         vector<Block *> blocks;
@@ -298,7 +325,7 @@ struct Random {
             if (o.args.empty()) o.args.push_back(Any(m, f));
             return o.args[Below(o.args.size())];
         };
-        switch (Below(28)) {
+        switch (Below(32)) {
             case 0:  o.kind = (OpKind)Below(OP_COUNT_ + 1); break;
             case 1:  Arg() = Any(m, f); break;
             case 2:  o.args.push_back(Any(m, f)); break;
@@ -317,7 +344,7 @@ struct Random {
             case 15: o.results.push_back(Index(f.values.size())); break;
             case 16: if (!f.values.empty()) f.values[Below(f.values.size())].type = Index(m.types.size()); break;
             case 17: if (!f.storage.empty()) f.storage[Below(f.storage.size())] = { "s", Index(m.types.size()), (StorageKind)Below(3) }; break;
-            case 18: f.results.push_back(Index(m.types.size())); break;
+            case 18: f.results.push_back(Index(m.types.size())); if (Below(4)) f.resultroots.emplace_back(); break;
             case 19: f.params.push_back(Index(f.values.size())); break;
             case 20: f.with.push_back(Index(f.storage.size())); break;
             case 21: m.types[Below(m.types.size())] = { (TypeKind)Below(7), Below(2) != 0, 8, Index(m.types.size()), Below(3) }; break;
@@ -334,6 +361,14 @@ struct Random {
                 *into[Below(into.size())] = std::move(moved);
                 break;
             }
+            case 28:
+                if (auto v = f.params.empty() ? -1 : f.params[Below(f.params.size())]; v >= 0 && v < (int)f.values.size()) {
+                    f.values[v].roots = { AnyRoot(m, f) };
+                    f.values[v].known = (Value::Known)Below(3);
+                }
+                break;
+            case 29: if (!f.storage.empty()) (Below(2) ? f.storage[Below(f.storage.size())].roots : f.storage[Below(f.storage.size())].given).push_back(AnyRoot(m, f)); break;
+            case 30: if (!f.resultroots.empty()) f.resultroots[Below(f.resultroots.size())].push_back(AnyRoot(m, f)); break;
             default: o.id = Index((size_t)f.nextop); break;
         }
     }

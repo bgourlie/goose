@@ -409,9 +409,16 @@ Every reference and place keeps what the checker inferred about where it can
 point. The IR gives each piece of storage a stable identity, and roots refer
 to those identities.
 
-* The full record is kept, not just a set of owners. `RootAlt` and `Prov`
-  separate the owner itself from a mere bound on its lifetime (`exact`), and
-  record what was read out of a container, a component or a byte view.
+* A root is more than an owner. `RootAlt` separates the owner itself from a mere
+  bound on its lifetime (`exact`). HIR has [both](../../ir/README.md#roots), for
+  variables, parameters and results. That is what BCE, codegen and the inliner
+  read today.
+* The checker knows more than that. `RootAlt` and `Prov` record what was read out
+  of a container, a component or a byte view, and `FnSpec` has which array a
+  slice behind a parameter shows (`views`), what a captured variable leads to in
+  one specialization (`envreads`), and whether a result holds just what an
+  argument held (`heldparam`). That comes with the first pass or feature that
+  needs it. Until then, HIR says less, and never something else.
 * Each transformation says what it does to roots. Inlining replaces a
   parameter's class with the argument's roots. Today that class is kept, and
   BCE has to assume such storage may be anything reachable.
@@ -427,7 +434,12 @@ reaches, under the spec's rules for that kind of storage
 
 Different roots do not by themselves prove that two references are to different
 arrays. `RefTopsOk` also needs `RootArg::exact` and `RootArg::concrete`, which
-are settled over all call sites, so those travel with the roots.
+are settled over all call sites, so those travel with the roots, as `exact` and
+`distinct`.
+
+The interpreter's comparison is worth having: there are four programs that fail
+it because the checker's own roots are wrong, and two of them are compiled
+wrongly for that reason (`WRONG` in [run.py](../../ir/test/run.py)).
 
 ### 4.7 Effects
 
@@ -718,10 +730,11 @@ identity of every piece of storage, and so can report a reference used after
 its storage is gone. The sanitizer test runs cannot: a released part of a data
 stack stays mapped, and the runtime does not mark it for AddressSanitizer.
 
-It cannot simply compare where a reference points with its roots. An inexact
-root only bounds a lifetime, and some old references may deliberately read a
-reused slot ([spec §9.4](../goose_spec.md#94-type-safe-reuse-and-stale-references)).
-It has to apply the spec's rules for each kind of storage.
+It compares where a reference points with its roots, but not all of them name one
+place. An inexact root only bounds a lifetime, and some old references may
+deliberately read a reused slot
+([spec §9.4](../goose_spec.md#94-type-safe-reuse-and-stale-references)). It has
+to apply the spec's rules for each kind of storage.
 
 **C, by way of MIR.** One function at a time, into the same C file as
 functions printed by today's generator. This is possible because signatures
@@ -742,8 +755,8 @@ that `goose` itself does not change ([10.1](#101-where-the-code-lives)).
   variables, references and slices, fixed-size arrays, grow-only arrays of
   fixed-size elements (returning them included), whole assignment, `defer`,
   `return … from`, and `print` of these with constant strings.
-* Roots are those already on the tree. Roots on temporaries come later, with
-  the first pass that needs them.
+* Roots are those already on the tree: of variables, parameters and results.
+  Roots on temporaries come later, with the first pass that needs them.
 * The text form can be read back in. Tests with deliberately wrong IR need it.
 * A program that needs anything else is skipped, and the reason counted, so
   coverage is visible.

@@ -94,6 +94,7 @@ private:
     unordered_set<const VarDef *> located;      // That a function captures, or that there is a reference made to.
     unordered_map<int, int> files;  // Index in Ast::sources to that in Module::files.
     unordered_map<const VarDef *, Val> constants;
+    unordered_map<const VarDef *, Root> owners;     // The storage of each variable that has any, and each class of parameters.
 
     enum { VALUES, STORAGE, SINKS, LABELS };
 
@@ -310,14 +311,19 @@ private:
         homes.clear();
         for (auto &n : names) n.clear();
         vector<pair<VarDef *, Val>> values;
-        for (auto p : sp->params) {
+        for (size_t i = 0; i < sp->params.size(); i++) {
+            auto p = sp->params[i];
             auto t = TypeOf(p->type, p->line);
+            auto [roots, known] = Given(i, t);
             if (IsKind(t, T_GROW)) {
                 fn.with.push_back(NewStorage(p->name, t, L_OWNED));
+                fn.storage.back().given = roots;
                 homes[p] = { fn.with.back(), {} };
             } else {
                 values.push_back({ p, NewValue(p->name, t) });
                 fn.params.push_back(values.back().second.id);
+                fn.values.back().roots = roots;
+                fn.values.back().known = known;
             }
         }
         for (auto vd : captured[sp]) {
@@ -336,7 +342,71 @@ private:
             End(OP_RETURN, {}, sp->sf->line);
         });
         if (DepthOf(fn.body) > MAXDEPTH) throw NotCovered { "blocks nested this deeply", sp->sf->line };
+        Claims();
         m.functions[index] = std::move(fn);
+    }
+
+    // ---- Roots -------------------------------------------------------------------
+
+    // Those of a parameter when the function begins. All that are in one class lead
+    // into the same storage. For what holds references, the class can be a bound.
+    pair<Roots, hir::Value::Known> Given(size_t i, TypeId t) {
+        auto &ra = spec->roots[i];
+        if (ra.unknown || !Leads(t) || (!ra.cls && !ra.exact)) return {};
+        if (!ra.cls) return { { Root {} }, hir::Value::NOTHING };
+        owners[spec->classroots[ra.cls]] = { Root::IN, -1, ra.cls, indices[spec] };
+        if (IsArray(t)) return { { { ra.heldexact ? Root::IN : Root::OUTLIVES, -1, ra.cls } }, hir::Value::NOTHING };
+        // The checker settles whether they are distinct only for references to a T[>..].
+        auto distinct = ra.concrete && IsKind(t, T_REF) && IsKind(Behind(t), T_GROW);
+        return { { { Root::IN, -1, ra.cls } }, !ra.exact ? hir::Value::NOTHING : distinct ? hir::Value::DISTINCT : hir::Value::EXACT };
+    }
+
+    // Whether it is or holds references or slices.
+    bool Leads(TypeId t) const {
+        while (IsArray(t)) t = m.types[t].sub;
+        return IsKind(t, T_REF) || IsKind(t, T_SLICE);
+    }
+
+    // What the checker knows, or nothing if that includes a place without a name
+    // in HIR, such as a temporary. What it took for possible only for want of
+    // anything better may be too small to lead to: an i64, for an i64[:].
+    Roots RootsOf(const goose::Roots &from, TypeId t) {
+        Roots roots;
+        if (from.unknown || !Leads(t)) return {};
+        // For a reference or slice, these are the places so far, and not all.
+        if (from.alts.empty()) return IsArray(t) ? Roots { Root { Root::NOWHERE } } : Roots {};
+        auto to = t;
+        while (IsArray(to)) to = m.types[to].sub;
+        for (auto &a : from.alts) {
+            Root r;
+            if (!a.root && !a.exact) return {};
+            if (a.root) {
+                auto h = homes.find(a.root);
+                auto o = owners.find(a.root);
+                if (h != homes.end() && h->second.storage >= 0) r.storage = h->second.storage;
+                else if (o != owners.end()) r = o->second;
+                else return {};
+                r.how = a.exact ? Root::IN : Root::OUTLIVES;
+                if (r.function == indices[spec]) r.function = -1;
+                auto &owner = r.function < 0 ? fn : m.functions[r.function];
+                if (r.how == Root::IN && !r.cls && !m.HasRoom(owner.storage[r.storage].type, to)) continue;
+            }
+            if (find(roots.begin(), roots.end(), r) == roots.end()) roots.push_back(r);
+        }
+        return roots;
+    }
+
+    // Once the function is made, and so are the variables that others lead to.
+    void Claims() {
+        for (auto &[vd, h] : homes) {
+            if (h.storage < 0) continue;
+            auto &s = fn.storage[h.storage];
+            if (s.kind != L_CAPTURED) owners[vd] = { Root::IN, h.storage, 0, indices[spec] };
+            if (!IsRefOrSlice(vd->type)) s.roots = RootsOf(vd->contents, s.type);
+            else if (vd->refrootknown) s.roots = RootsOf(vd->ref, s.type);
+        }
+        auto &given = spec->record.retroots;
+        for (size_t i = 0; i < fn.results.size(); i++) fn.resultroots.push_back(i < given.size() && given[i].set ? RootsOf(given[i].alts, fn.results[i]) : Roots {});
     }
 
     // Finds what each function captures: the variables of the functions around it
