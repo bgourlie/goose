@@ -92,6 +92,10 @@ and the reference describe what was built; these say why.
   original scope and conventions.
 * [Compiler analyses](design/analysis_inventory.md): an inventory of the
   checker's analyses and options for simplifying them.
+* [Intermediate representation](design/ir.md): two levels between the
+  checked program and C, one in Goose's own operations and one with memory
+  decisions spelled out, as a shared base for analyses, optimization, an
+  interpreter and code generation; a proposal.
 * [Column arrays](design/soa.md): a struct-of-arrays storage proposal, not
   implemented.
 * [WebAssembly](design/wasm.md): running without address-space reservation,

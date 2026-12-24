@@ -1,0 +1,934 @@
+# An intermediate representation: HIR and MIR
+
+<details>
+<summary>Table of contents</summary>
+
+- [0. Summary](#0-summary)
+- [1. The goal](#1-the-goal)
+- [2. The problem](#2-the-problem)
+- [3. Two levels](#3-two-levels)
+- [4. HIR](#4-hir)
+  - [4.1 Where it starts](#41-where-it-starts)
+  - [4.2 Control flow and values](#42-control-flow-and-values)
+  - [4.3 Places, and when they are read](#43-places-and-when-they-are-read)
+  - [4.4 Destinations](#44-destinations)
+  - [4.5 Growth is three things](#45-growth-is-three-things)
+  - [4.6 Roots](#46-roots)
+  - [4.7 Effects](#47-effects)
+  - [4.8 Exact operations, stable identities](#48-exact-operations-stable-identities)
+  - [4.9 Storage and references](#49-storage-and-references)
+  - [4.10 Around the functions](#410-around-the-functions)
+- [5. MIR](#5-mir)
+  - [5.1 What it spells out](#51-what-it-spells-out)
+  - [5.2 Coroutines](#52-coroutines)
+  - [5.3 Printing C](#53-printing-c)
+- [6. A worked example](#6-a-worked-example)
+- [7. The verifiers](#7-the-verifiers)
+- [8. What stays in the type checker](#8-what-stays-in-the-type-checker)
+- [9. The first users](#9-the-first-users)
+- [10. Order of work](#10-order-of-work)
+- [11. How to tell whether it works](#11-how-to-tell-whether-it-works)
+- [12. Costs and risks](#12-costs-and-risks)
+- [13. Alternatives](#13-alternatives)
+- [14. What other compilers do](#14-what-other-compilers-do)
+- [15. Open questions](#15-open-questions)
+- [Appendix A: draft operations](#appendix-a-draft-operations)
+- [Appendix B: folding temporaries into C](#appendix-b-folding-temporaries-into-c)
+
+</details>
+
+This is a proposal, written in December 2026. Nothing in it is implemented.
+The IR syntax is a placeholder, chosen to be readable here.
+
+## 0. Summary
+
+Goose goes from a checked syntax tree straight to C. This note proposes two
+levels in between:
+
+* **HIR** holds a program in Goose's own operations: push to this array, build
+  into this destination, run this at scope exit. It is built right after type
+  checking, before the optimizer.
+* **MIR** holds the same program with every memory decision spelled out: which
+  data stack, when its top moves, what each exit releases. C is printed from
+  MIR.
+
+The two are the ends of a chain of small lowering steps, each of which can be
+checked and run by itself.
+
+The purpose is a foundation for several future uses, not any one of them. The
+generated C should not get noticeably slower, but making it faster is not the
+aim.
+
+Work starts with a narrow set of features: HIR with a text form, a verifier
+and an interpreter. C through MIR follows for the same features, one function
+at a time beside today's generator. Then one real optimization moves to HIR.
+Everything else waits until those three show that the foundation holds.
+
+## 1. The goal
+
+The IR should give several parts of the compiler one shared account of what a
+Goose program does, so that each new part does not have to work it out again
+from the syntax tree.
+
+Uses it should leave room for, none of them privileged:
+
+* analyses that need evaluation order, storage and effects to be explicit;
+* optimization, and bounds-check elimination (BCE);
+* an interpreter, and other tools for testing the compiler;
+* simpler C generation;
+* other targets, such as WebAssembly ([wasm.md](wasm.md)).
+
+Each design choice below is judged by which of these it keeps open and which
+it makes expensive.
+
+Not goals:
+
+* **Faster programs.** Speed is a limit to stay within.
+* **Moving the lifetime checks.** They stay where they are
+  ([section 8](#8-what-stays-in-the-type-checker)).
+* **Machine code.** A native backend would want a third level with registers
+  and basic blocks. It is out of scope, and nothing here should depend on it
+  or rule it out.
+
+## 2. The problem
+
+The compiler already knows a great deal about how a program uses memory. The
+checker models operand order and values still in use, BCE models when a
+receiver is read, and codegen decides stacks, cached tops and releases. What
+is missing is one form in which the results can be seen, checked and shared.
+
+* **Many decisions exist only while C is printed.** Stack assignment, top
+  caching and what each exit restores are state inside `CodeGen`. Coroutines
+  showed the cost: caches that must not survive a `yield` had to be found and
+  turned off one at a time, and "each was found by a wrong program, not by a
+  rule" ([coroutines.md, 10.3](coroutines.md#103-where-the-build-differs)).
+* **Some passes work on C text.** `ExpandTopMarkers` reads labels and `goto`s
+  back out of the generated C to place loads and stores of stack tops.
+  `HoistAggregateDecls` moves declarations as text. `MergeSpecs` compares
+  functions by their C. These are correct today: the analysis inventory
+  looked at the first and left it, as "isolated and correct"
+  ([analysis_inventory.md](analysis_inventory.md), Status, item 7).
+* **Analyses rebuild what they need.** BCE makes its own versions of variables
+  and its own joins (`Phi`, `Meet`). The lane lowering for `simd for`
+  reconstructs conditional assignments. The optimizer uses a syntactic test
+  (`OptViewed`) to tell a temporary copy from the storage it was copied from.
+
+Each of these works today. The cost falls on the next feature or tool, which
+has to learn the same rules again.
+
+## 3. Two levels
+
+```
+parse, resolve, type check
+        |
+       HIR   Goose operations     interpreter, analyses, optimizer, BCE
+        |
+       MIR   memory decisions     stack rules, top caching, lanes
+        |
+        C    (later perhaps others)
+```
+
+| | HIR | MIR |
+|---|---|---|
+| A push | `push %out, %x` | store at the top, move the top, add one to the count |
+| Data stacks | named by what owns them | numbered |
+| `defer` | attached to its scope | written out at every exit |
+| An exit during construction | implied by the open destination | explicit resets |
+| `simd for` | one operation | lane and mask operations, and a scalar tail |
+| Fields and elements | typed paths | typed paths |
+
+Why not one level: a push that is one operation is easy to reason about and
+hard to check for stack use. A push that is three memory operations is the
+reverse. Both views are wanted, by different users.
+
+**The two are ends of one chain.** They share one set of operations and one set
+of data structures, and the way from HIR to MIR is a series of small steps.
+Each removes one kind of operation:
+
+1. write `defer` bodies out at every exit;
+2. turn destinations into stack operations, and exits during construction into
+   resets;
+3. outline `par for` bodies, and turn `simd for` into lanes;
+4. number the stacks;
+5. optionally, cache stack tops and hoist views.
+
+The order is a first guess. HIR is the contract before the first step, and MIR
+is the contract after the last required one.
+
+* **Each step can be checked by itself.** The verifier and the interpreter
+  run before and after it, so a mistake points at one step. A single large
+  translation could only be checked at its end.
+* **Other mixes are possible.** BCE would like `defer` bodies written out and
+  pushes still whole. Today it applies a deferred body's effects once where it
+  is written and again where its block ends.
+
+The danger is an IR whose meaning depends on which steps have run. So an
+operation means the same thing wherever it is legal, each step states which
+operations it accepts and which it removes, and no field is reinterpreted
+along the way.
+
+## 4. HIR
+
+### 4.1 Where it starts
+
+HIR is built **after type checking and before `Optimizer`**, for the
+specializations a program reaches and for global initializers.
+
+Starting later, after the optimizer and BCE, would be easier for C generation
+but would close off much of the goal. By then constants are folded and dead
+branches removed, even at `-O0`, and at higher levels calls are inlined as
+well. An interpreter could not find optimizer mistakes, and neither the
+optimizer nor BCE could ever work on HIR.
+
+Three consequences:
+
+* **The checker will have to hand over more, though not at first.** What it
+  knows about variables and parameters is kept on the tree (`VarDef::ref`,
+  `FnSpec::roots`). What it knows about intermediate expressions is not:
+  `TypeCheck::nodevals` is private to the checker and is gone when
+  `TypeCheckProgram` returns. Codegen manages without it, and so can the first
+  HIR. When a pass needs roots on temporaries, keeping `nodevals` may be most
+  of the work, once it is known that entries from earlier checking rounds are
+  always replaced.
+* **It should be possible to build one function at a time, on request**, and
+  the result should not point into the tree. The language server and any
+  compile-time evaluation would want a single function, and cached or parallel
+  compilation would need HIR that stands alone.
+* **The same translation can serve the old pipeline.** The optimizer and BCE
+  rewrite the tree in place and add marks to it, so the translation can also
+  accept a tree they have processed, if it handles `InlineBlock` and drops the
+  checks BCE removed. The first C output can use that. It is a temporary entry
+  point and should not shape HIR's rules.
+
+### 4.2 Control flow and values
+
+Control flow stays **structured**: scopes, `if`, `switch`, loops, labelled
+`break` and `continue`. Goose's own rules are structured (stacks nest with
+scopes, `defer` belongs to a block, lanes merge where an `if` ends), C
+compilers do best with ordinary loops, and WebAssembly requires structure.
+
+Many analyses still want a graph of blocks and jumps. That graph is **derived
+from the structure when needed, and never stored as a second form**. It is
+shared code, so that `return … from`, early exits and coroutine resumes are
+handled in one place rather than in each analysis.
+
+Values come in two kinds:
+
+* **Temporaries**, each assigned once (`%x`).
+* **Mutable scalar locals**, read and written by `load` and `store`.
+
+A local that a nested function captures is neither. Another function can write
+it, so it is storage, and the `call` lists what it hands over.
+
+Constructs can produce values, as they do in the language:
+
+```
+%v = if %cond -> i64 {
+  produce %a
+} else {
+  return 0            ; leaves the function, so it produces nothing
+}
+```
+
+Loops do not carry values from one iteration to the next, so this is not full
+SSA. An analysis that wants numbered versions of mutable locals computes them
+through a shared helper. If BCE or the optimizer later needs real SSA, HIR can
+gain loop-carried values, and one pass can remove them before MIR. C
+generation would not notice.
+
+### 4.3 Places, and when they are read
+
+A **place** is a typed path to storage: a local, a field, an element, or what
+a reference points at. Places stay typed paths at both levels rather than
+becoming byte offsets. That serves aliasing, diagnostics and choice of layout,
+and C compilers also keep typed member accesses apart better than raw pointers
+([implementation §3.15](../implementation.md#315-evaluation-and-observable-storage)).
+
+HIR must distinguish **a path still to be evaluated** from **a location
+already chosen**, because Goose fixes the order in which these happen:
+
+<!-- fragment -->
+```goose
+var r .= a;
+fn change() -> i64 { r .= b; return 9; }
+r.push(change());      // pushes to a: r was read before change() ran
+```
+
+```
+%recv = load r
+%e    = call change()
+push %recv, %e
+```
+
+The order is visible in the IR, so nothing downstream has to know the rule.
+Today codegen implements it and BCE models it separately.
+
+Some constructs take a path on purpose. A `for` over an array reads the path
+and the length again at every iteration: pushes in the body extend the loop,
+and rebinding a reference on the path continues it in the other array at the
+next index. So HIR's `for` takes a place, not a value. A counted loop is a
+different operation, which a lowering step may choose when nothing in the body
+can change the path or the length.
+
+### 4.4 Destinations
+
+Variable-size and resizable data is never a temporary. It is built front to
+back into a **destination**, which is an operand. So are fixed-size aggregates
+that contain relative references, whose links depend on where they lie. This
+is the guarantee of [spec §4.3](../goose_spec.md#43-the-in-place-construction-guarantee)
+expressed as an operation:
+
+```
+%d = open slot x : i64[]       ; or: open elements of %array
+write %d, %a
+call f() into %d               ; the callee builds straight into it
+close %d
+```
+
+`open` says what kind of destination it is:
+
+* one whole value;
+* a run of elements added to an array;
+* the new contents of an existing array, for a whole assignment;
+* the function's own result or, for a `return … from`, the target's.
+
+It also covers what a type's layout needs, such as reserving a length prefix
+and filling it in at the end, which may move the bytes already written.
+
+The hard part is an exit in the middle. A destination is therefore in one of
+three states, and the verifier tracks which:
+
+| State | Meaning |
+|---|---|
+| open | being written; nothing may read it |
+| closed | complete, and an ordinary value from here on |
+| abandoned | an exit left before `close`; what was written cannot be read |
+
+An abandoned destination can be opened again. In
+`return [1, if c { return [7, 8, 9]; } else { 2 }]`, the inner `return` gives
+up the outer value and builds its own in the same place.
+
+What abandoning does depends on the destination. For a whole assignment to an
+array, the array is left empty, and it is empty *before* any `defer` runs:
+
+```goose
+fn show(xs: i64[>..]&) { print(xs.len, " ", xs); }
+fn make(stop: bool) {
+    var xs: i64[>..] = [10, 20, 30];
+    let alias .= xs;
+    defer show(alias);
+    xs = [1, if stop { return; } else { 2 }];
+}
+fn main() { make(true); }
+```
+```
+0 []
+```
+
+That rule has no exceptions in HIR. The spec states it without any
+([§4.4](../goose_spec.md#44-assignability)).
+
+Below HIR there is a complication. The value being returned may have been
+built on the array's own stack, behind the abandoned contents, and resetting
+the array would destroy it. `EmitAbandons` compares stacks at run time and
+leaves such an array alone. That is a question of which storage shares a
+stack, so it belongs to MIR, and the lowering must make sure nothing can see
+the difference.
+
+Today something can. Add `defer print(xs.len, " ", xs);` to `fill` in the test
+`storage/resizable_assign_return_from_result`, and the deferred line prints
+`4 [1, 2, 3, 9]` at `-O0` and `4 [9, 9, 3, 9]` at `-O2`. The spec's rule gives
+`0 []`. The checker rejects such a read in the function that owns the array,
+but not through a reference in one it calls.
+
+### 4.5 Growth is three things
+
+One "grow" operation would mix three facts that matter to different users:
+
+1. **The array got longer.** Its length changed, and a loop testing the length
+   sees it.
+2. **The stack needs room.** Natively, reserved address space and guard gaps
+   cover this. WebAssembly needs a check before every growth, whichever memory
+   scheme it uses.
+3. **An address may have moved.** Never true natively, where a stack's base is
+   fixed. True on a target whose stacks relocate.
+
+HIR has the first. The second and third are properties a target gives to MIR.
+A Goose *reference* stays valid across growth on every target; only a decoded
+machine address may not. MIR therefore shows each decoded address as a value of
+its own, so that a target whose stacks move can say when one goes stale.
+
+Pushes are not the only source of growth. In-place construction, rendering
+text, length prefixes and some runtime helpers also move a stack's top
+([wasm.md, section 2](wasm.md#2-what-every-option-needs-growth-checks)), and
+all of them must be visible as growth.
+
+### 4.6 Roots
+
+Every reference and place keeps what the checker inferred about where it can
+point. The IR gives each piece of storage a stable identity, and roots refer
+to those identities.
+
+* The full record is kept, not just a set of owners. `RootAlt` and `Prov`
+  separate the owner itself from a mere bound on its lifetime (`exact`), and
+  record what was read out of a container, a component or a byte view.
+* Each transformation says what it does to roots. Inlining replaces a
+  parameter's class with the argument's roots. Today that class is kept, and
+  BCE has to assume such storage may be anything reachable.
+* Storage the compiler introduces has no root from the checker, and says so.
+* Merging identical functions happens last. The merged function records which
+  specializations it stands for.
+
+A pass may always weaken a root to "unknown", and must when it cannot say
+what the root becomes. No verifier can work a root out again, but the
+interpreter can compare each claimed root with the storage a reference really
+reaches, under the spec's rules for that kind of storage
+([section 9](#9-the-first-users)).
+
+Different roots do not by themselves prove that two references are to different
+arrays. `RefTopsOk` also needs `RootArg::exact` and `RootArg::concrete`, which
+are settled over all call sites, so those travel with the roots.
+
+### 4.7 Effects
+
+Each operation states what it does, derived from its definition rather than
+written by hand for each use:
+
+* reads and writes of elements, of a length, and of a reference itself;
+* storage grown, shrunk or released;
+* whether it can abort, leave the function, or suspend;
+* output, foreign calls and synchronization.
+
+A shrink followed by a push back to the old length is still a shrink. The
+final length alone would hide it.
+
+Calls the source does not show are operations too. `print` may run a user's
+`format` overload, and a dispatch may run any of its arms.
+
+A call takes its callee's summary, and an unknown callee is assumed to do
+anything. Summaries are recomputed after a transformation, never carried over.
+[analysis_inventory.md](analysis_inventory.md) (Status, item 4) records why
+the checker's summaries cannot stand in for later ones: they describe the
+program before inlining. The vocabulary and the code can be shared. The
+results cannot.
+
+### 4.8 Exact operations, stable identities
+
+Two things are cheap now and expensive to add later.
+
+**Operations defined exactly.** Integer width, overflow, the sign of a
+remainder, conversions and which aborts can happen belong to the operation,
+following [spec §6.2](../goose_spec.md#62-integer-semantics). An interpreter
+must not get them from the arithmetic of the machine it runs on. The build
+mode is part of this: signed overflow aborts in a debug build and wraps in a
+release build.
+
+**Identities.** Operations, scopes and storage have identities that survive
+rewriting, along with their source position and the chain of calls they were
+inlined through. A line number is not enough: `checkfree` already has to tell
+an argument written by the caller from the inlined body it is passed to.
+
+### 4.9 Storage and references
+
+An interpreter raises questions a C printer can leave alone: what a reference
+is, and what it means for storage to be gone. The answers are part of the
+contract, not of one tool.
+
+* **Storage is bytes in the language's own layout**, with an identity.
+  Programs can see the bytes, through `to_bytes`, byte views and coroutine
+  frames.
+* **A reference is an identity and a position in it.** The identity exists
+  only for checking. It is not in the bytes.
+* **Each kind of storage has a stated end**: a local's scope, a statement's
+  temporary, a shrink, a reused slot. The contract also says when a growing
+  array's new length becomes visible.
+
+### 4.10 Around the functions
+
+A program is more than its functions. The IR needs a place for globals and the
+order they are initialized in, constant data, thread programs, exported
+functions, the element-run variants of a function, and the stack bounds
+computed over the whole program.
+
+## 5. MIR
+
+### 5.1 What it spells out
+
+* **A function's own stacks are numbered**, after inlining, as `AllocStk` does
+  today. Stacks that belong to others arrive as operands: a result's
+  destination, the stack behind a reference parameter, the channel of a
+  `return … from`. Whether two of those are the same can be a run-time
+  question.
+* **Every exit is written out.** The returned value is built first, behind any
+  partial contents of its destination, and moved down over them. Then, from the
+  innermost scope outward, any abandoned assignment is reset, and that scope's
+  defers run and its stacks are released in the reverse of the order they were
+  set up. A `return … from` differs in one way: its value is moved into place
+  in the target function, after the defers of the functions in between.
+* **`return … from`** becomes the check after each call it can pass through.
+* **`par for` bodies** become functions of their own, and **`simd for`**
+  becomes lane and mask operations.
+
+**Speed-only choices are separate passes over MIR.** Keeping a stack's top in
+a local across a loop, hoisting views and restating loops all fall here. The
+program must be correct without them, and any of them can be switched off to
+find a bug.
+
+### 5.2 Coroutines
+
+Suspension stays a single operation until the last step before printing.
+Turning it early into a return and a label would put a second entry into the
+middle of a loop, and a later pass that moved work ahead of the loop would have
+that work skipped on resume. The step that splits it is a pass of its own, not
+part of the C printer. A target that cannot jump into a loop, such as
+WebAssembly, needs a different one.
+
+The rule is that **nothing lives across a `suspend` except the locals the frame
+keeps**, which the `yield` stores and the resume loads back. The verifier
+enforces it for values the compiler introduced as well: tops, views, cursors
+and addresses. That covers in one rule the cases that were found one by one.
+
+Which locals the frame keeps is fixed before any optimization, because a
+program can see it: frames are copied and compared, and `to_bytes` writes them
+([spec §7.16](../goose_spec.md#716-coro-fn-coroutines-experimental)).
+
+### 5.3 Printing C
+
+Workarounds for particular C compilers live in the printer. No IR operation
+exists because of one.
+
+The printer has one real job beyond spelling: turning single-use temporaries
+back into expressions. An IR names every intermediate result, and TinyCC gives
+each C local a stack slot, so a careless printer would slow the in-process
+backend by a quarter on an array-heavy loop. A careful one can be faster than
+today. [Appendix B](#appendix-b-folding-temporaries-into-c) has the
+measurement and the rules for when folding is safe.
+
+## 6. A worked example
+
+```goose
+// The numbers up to the first one over `limit`, then a -1.
+fn fill(out: i64[>..]&, xs: i64[:], limit: i64) -> i64 {
+    defer out.push(-1);
+    for x in xs {
+        if x > limit { return x; }
+        out.push(x);
+    }
+    0
+}
+fn main() {
+    var out: i64[>..] = [];
+    print(fill(out, [1, 2, 9, 3], 5), " ", out);
+}
+```
+```
+9 [1, 2, -1]
+```
+
+**HIR.** One operation per thing the source does:
+
+```
+fn fill(%out: ref i64[>..], %xs: slice i64, %limit: i64) -> i64
+  roots %out: class 0, exact;  %xs: class 1
+{
+  scope {
+    defer { push %out, -1 }
+    for %x in place %xs {  ; no bounds check: the loop supplies the index
+      %over = gt.i64 %x, %limit
+      if %over { return %x }
+      push %out, %x
+    }
+    return 0
+  }
+}
+```
+
+**MIR.** The defer appears at both exits, and each push is three steps. The
+loop is a counted one, since nothing in the body can change `xs`:
+
+```
+fn fill(%out: ref i64[>..], %xs: slice i64, %limit: i64) -> i64
+{
+  for %i = 0 .. %xs.len {
+    %x    = load %xs[%i]
+    %over = gt.i64 %x, %limit
+    if %over {
+      store top(%out), -1            ; the defer, at this exit
+      move_top %out, 8
+      add_len  %out, 1
+      return %x
+    }
+    store top(%out), %x
+    move_top %out, 8
+    add_len  %out, 1
+  }
+  store top(%out), -1                ; and at this one
+  move_top %out, 8
+  add_len  %out, 1
+  return 0
+}
+```
+
+**With top caching**, a separate MIR pass, the top and the length are read into
+locals before the loop and written back before each `return`. That is the
+shape of today's C for this function (casts and inner braces removed):
+
+```c
+uint8_t *t7 = out_g.stk->top;
+int64_t t8 = out_g.hdr->len;
+for (int64_t t0 = 0; t0 < xs_g.len; t0++) {
+    x_g = xs_g.data[t0];
+    if (x_g > limit_g) {
+        t3 = x_g;
+        t4 = -1;
+        *(gs_i64 *)t7 = t4;
+        t7 += 8;
+        t8++;
+        out_g.stk->top = t7;
+        out_g.hdr->len = t8;
+        return t3;
+    }
+    *(gs_i64 *)t7 = x_g;
+    t7 += 8;
+    t8++;
+}
+```
+
+Today that placement is worked out by scanning this text for labels and
+`goto`s.
+
+## 7. The verifiers
+
+A verifier runs after every pass and every lowering step in debug builds of
+the compiler, and on request otherwise.
+
+At every point in the chain:
+
+* every operand is defined on every path that reaches its use;
+* types agree, and only the operations legal at that point appear;
+* only the locals the frame keeps are live across a `suspend`.
+
+HIR:
+
+* every destination that is opened is closed or abandoned on every path;
+* nothing reads a destination while it is open, and an array does not shrink
+  while elements are being added to it.
+
+MIR:
+
+* every exit leaves each stack as the enclosing scope expects it;
+* two arrays that are live and can grow are never on the same numbered stack;
+* no function in a recursive cycle holds a data stack of its own across a call
+  back into the cycle ([spec §7.8](../goose_spec.md#78-recursion)). Stacks owned
+  outside the cycle may be held;
+* at every call, the stacks handed to the callee as free are above every stack
+  in use, those of unfinished destinations included
+  ([spec §10.3](../goose_spec.md#103-stack-assignment-deterministic-recipe));
+* cached tops are written back before anything that could read them.
+
+These are the rules of [spec §1.3](../goose_spec.md#13-the-stack-invariant)
+and section 7 of the spec, checked on the compiler's own output. Each verifier
+needs tests with deliberately wrong IR, or it will quietly check nothing.
+
+One limit: two reference parameters may name the same array. A rule about "the
+array that is growing" can be strict for local arrays and globals, and must
+use roots, and be conservative, for parameters.
+
+## 8. What stays in the type checker
+
+Typing, overload choice, specialization, roots, the outlives and shrink rules,
+and linear values all stay.
+
+* Specializations are created during checking, and roots are part of what
+  tells them apart.
+* Callers read their callees' effects while checking.
+* Linear values affect typing, not just flow: used anywhere else, a linear
+  value is borrowed as its plain type.
+* Recursive functions are checked in rounds until they settle, and
+  [analysis_inventory.md](analysis_inventory.md) records a redesign of the
+  specialization key that was measured and not pursued.
+
+The gain for analysis is elsewhere: in BCE and other passes that already run
+after checking, in the verifiers, and in testing the checker itself.
+
+`goose check` and the language server do not need MIR or C. They already run
+the optimizer and BCE to judge `checkfree` functions, so once BCE works on HIR
+they will build HIR on demand for programs that use them.
+
+## 9. The first users
+
+Three users, chosen because they want different things:
+
+**An interpreter.** It runs programs without C, so it checks the translation
+independently of code generation. It runs HIR first, and then the program
+after each lowering step, so a wrong stack, a missed reset or a stale cached
+top shows up as a difference between one step and the next. It also knows the
+identity of every piece of storage, and so can report a reference used after
+its storage is gone. The sanitizer test runs cannot: a released part of a data
+stack stays mapped, and the runtime does not mark it for AddressSanitizer.
+
+It cannot simply compare where a reference points with its roots. An inexact
+root only bounds a lifetime, and some old references may deliberately read a
+reused slot ([spec §9.4](../goose_spec.md#94-type-safe-reuse-and-stale-references)).
+It has to apply the spec's rules for each kind of storage.
+
+**C, by way of MIR.** One function at a time, into the same C file as
+functions printed by today's generator. This is possible because signatures
+are settled, and prototypes written, before any body.
+
+**One real optimization.** Inlining functions that are called once. It has to
+substitute roots, keep identities and positions apart, and recompute effects,
+which is where an IR like this is most likely to be wrong. The first two users
+only read the IR. This one changes it, which is the better test. Removing
+branches with a constant condition is a smaller step to take first.
+
+## 10. Order of work
+
+**Stage 1: HIR, its verifier and the interpreter.** Behind a flag, changing no
+output.
+
+* Features: integers and booleans, locals, control flow, calls and captured
+  variables, references and slices, grow-only arrays of fixed-size elements
+  (returning them included), whole assignment, `defer`, `return … from`, and
+  `print` of these with constant strings.
+* Roots are those already on the tree. Roots on temporaries come later, with
+  the first pass that needs them.
+* The text form can be read back in. Tests with deliberately wrong IR need it.
+* A program that needs anything else is skipped, and the reason counted, so
+  coverage is visible.
+* Compare the interpreter's output, aborts and their positions with the
+  compiled program's, in debug and release builds. A debug build's overflow
+  aborts are compared at `-O0`, since the optimizer may regroup sums.
+
+By a rough text search, about 100 of the 1,140 test programs that should
+compile use only these features, and one of the benchmarks. That is enough to
+test the design, and not enough to judge speed.
+
+**Stage 2: MIR and C for the same features**, function by function, with
+today's generator for the rest. The interpreter now runs after each lowering
+step as well. The two generators must share signature planning, hidden
+arguments, the element-run variants and stack accounting (`BoundStacks`), since
+a function's stack need depends on its callees. The C path may start from the
+optimized tree until inlining works on HIR ([4.1](#41-where-it-starts)).
+
+Milestones for these two stages, all existing tests under `test/`:
+
+| Stage | Test | What it exercises |
+|---|---|---|
+| 1 | `optimizer/bce_receiver_push` | a receiver read before its argument runs, a captured variable, and a check that must abort |
+| 1 | `storage/resizable_assign_defer_sees_empty` | abandoning a value before a `defer` sees it |
+| 2 | `storage/resizable_assign_return_from_result` | a returned value on the same stack as an abandoned array, with and without a `defer` that reads the array |
+
+**Stage 3: one optimization on HIR**, as above.
+
+**Decision point.** Apply [section 11](#11-how-to-tell-whether-it-works) before
+going further.
+
+**Stage 4: widen.** Variable-size data first, since nearly every real program
+uses it, then relative references, pools, `par for`, `simd for` and coroutines.
+The optimizer and BCE move to HIR, and the old generator is removed once
+nothing uses it. This is by far the largest stage. BCE alone is about 5,500
+lines, and the `checkfree` errors it reports are part of the language, so the
+new one must reach the same verdict on every program.
+
+## 11. How to tell whether it works
+
+The test is whether **a new user of the IR can rely on rules that the others
+already use**. After stage 3:
+
+* The interpreter, the C path and the optimization share one translation from
+  the tree, and none goes back to the tree to find out what a program means.
+* HIR has no operation or field that only one of them understands.
+* The verifiers catch planted errors, and the interpreter catches programs
+  that only a deliberately disabled checker rule lets through.
+* Where the IR path is used, no pass rewrites C text.
+
+Limits for the C path, before it replaces today's generator. Too few benchmarks
+are covered to judge them before stage 4:
+
+* within about 2% of today's speed on `bench/` with an optimizing compiler, and
+  about 5% under TinyCC, both measured directly;
+* no large increase in compile time or memory.
+
+A miss there is a reason to fix the printer or a pass. It does not decide
+whether the IR is worth having.
+
+**What would show the proposal is wrong:**
+
+* The three users still need substantial code of their own to recover meaning
+  from the tree, and the alternative in [section 13](#13-alternatives) handles
+  the same cases with less.
+* The interpreter and verifiers find nothing that today's tests miss.
+* The first inliner on HIR gets roots wrong in ways only a wrong program
+  reveals. That would be the coroutine experience again in a new place.
+
+## 12. Costs and risks
+
+* **Stage 1 is narrow, not small.** Codegen works out evaluation order, when an
+  operand is read, captured variables and destinations while it writes text.
+  The translation to HIR has to state all of that again, separately.
+* **Two paths for a while.** From stage 2 until stage 4 ends, a change to a
+  feature the IR covers has to be made in both generators. In the 30 days
+  before this was written, `codegen*.h` changed in 112 commits and
+  `typecheck*.h` in 162. Stages 2 to 4 therefore need agreement from the
+  project and are a poor fit for a long-lived branch. Stage 1 has less of this
+  cost.
+* **The checker changes too**, once roots on temporaries are needed. Recording
+  final facts touches code that is hard to change safely.
+* **Memory and time.** The tree and HIR exist together until the old path is
+  gone. The compiler is fast today, and `goose run` depends on that.
+* **C quality.** The generator contains many shapes chosen by measurement
+  ([implementation §6](../implementation.md#6-code-generation-representation)).
+  Each has to be carried over or shown not to matter.
+* **Stopping early.** After stage 1 alone, the interpreter and verifier are
+  still useful for testing, but they are more code to maintain.
+
+## 13. Alternatives
+
+**Keep the tree, and give codegen a structured output form.** The optimizer
+and BCE stay as they are. The tree records temporary copies and evaluation
+order explicitly, and codegen emits statements, loops and stack operations
+instead of text. This is the strongest alternative: it removes the text passes
+for much less risk, and
+[analysis_inventory.md, 4.17](analysis_inventory.md#417-codegen-analyses-21)
+suggests a version of it. The same document's Status section says the text
+expansion was left as it is, being isolated and correct. For tidying codegen
+it is the better choice. For the goal here it falls short, since an interpreter
+or a new analysis would still begin from the tree.
+
+**One level.** Either pushes and destinations are lowered early, and analyses
+lose them, or stack decisions stay implicit, and nothing can check them.
+
+**Two unrelated representations**, with one large translation between them.
+Each could be simpler alone, but the translation would be the size of half of
+codegen and could be checked only at its end.
+
+**A graph of basic blocks, in SSA, from the start.** This is the usual form for
+optimizers. It would lose the structure that Goose's scope rules and good C
+both want, and the graph can be derived where it helps.
+
+**An existing framework**, such as MLIR or LLVM. Neither has destinations, data
+stacks or roots, so the Goose level would still have to be designed, at the
+price of a large dependency.
+
+**Another backend straight from the tree.** Each backend would work out
+Goose's rules for itself.
+
+## 14. What other compilers do
+
+| Compiler | What carries over | What does not |
+|---|---|---|
+| [Zig](https://codeberg.org/ziglang/zig/raw/branch/master/src/Air.zig) | A typed IR per function with structured blocks and loops, and checked arithmetic as separate operations | Its untyped, per-file first IR |
+| [Rust](https://doc.rust-lang.org/nightly/nightly-rustc/rustc_middle/mir/enum.MirPhase.html) | One IR in phases that mostly add restrictions, and unwinding made explicit | Borrow checking on the IR. Goose specializes while it checks |
+| [Swift](https://github.com/swiftlang/swift/blob/main/docs/SIL/SIL.md) | Types that only ever live in memory, and a verifier for ownership | Reference counting |
+| [Carbon](https://github.com/carbon-language/carbon-lang/blob/trunk/toolchain/docs/check/README.md) | "Initialize into this storage" as part of the IR, the closest precedent for destinations | No equivalent of growing or variable-size destinations was found |
+| [Roc](https://github.com/roc-lang/roc/blob/main/reunify.md) | Several backends and an interpreter over one low-level IR, tested for byte-identical results | |
+| [Odin](https://github.com/odin-lang/Odin/pull/6483) | A caution: its second backend was a separate path from the checked program, and was removed in 2026 | |
+
+Three things here were not found together elsewhere, though the search was not
+exhaustive: destinations for data of unknown size, data stacks as things the IR
+can name and check, and roots kept on references all the way to code
+generation.
+
+## 15. Open questions
+
+1. **What exactly does the checker hand over for temporaries?** Section 4.1
+   names the gap. The facts, and when each is final, need working out against
+   `typecheck*.h` before a pass relies on them.
+2. **What are the lowering steps, and in what order?** Section 3 has a first
+   guess. BCE's needs should help decide it.
+3. **Where does inlining belong?** On HIR, so that roots are substituted and
+   analyses see the result. But today's inliner also limits nesting for the
+   sake of C compilers (`MAXNEST`), a limit HIR should not know about.
+4. **Does BCE need real SSA?** Decide when it moves. If a shared numbering of
+   mutable locals leaves BCE with its own version tracking, add loop-carried
+   values to HIR.
+5. **How is merging done on MIR?** `MergeSpecs` compares text with names
+   blanked out. The same comparison on operations should be simpler, but it
+   has to find the same merges.
+6. **Which level do `par for` checks belong to?** Whether an outlined loop
+   needs a data stack is known only after inlining and stack assignment, yet
+   it is an error the user sees, and `goose check` reports it.
+7. **How do results of an analysis on HIR reach a pass on MIR?** BCE decides
+   today which views to hoist and which loops to restate. Those facts have to
+   survive the lowering steps, or be worked out again after them.
+8. **Where are named results decided?** The spec guarantees that some returned
+   locals are built in the caller's destination. Codegen finds them on the
+   optimized body. In HIR they could be a plain return, a lowering decision, or
+   part of the local's declaration.
+9. **Who keeps the translation up to date** as the language changes, and should
+   the interpreter comparison block a merge? Skipping programs with unknown
+   features keeps new work from breaking it, but coverage would then fall
+   without anyone noticing.
+
+## Appendix A: draft operations
+
+A starting list to argue with, not a final set.
+
+**HIR**
+
+| Group | Operations |
+|---|---|
+| Control | `scope`, `defer`, `if`, `switch`, `for` (over a place), `for_count`, `loop`, `produce`, `break`, `continue`, `return`, `return_from`, `suspend` |
+| Parallel | `par_for`, `simd_for` |
+| Scalars | arithmetic, comparison and conversion, each with its width and overflow rule |
+| Checks | `check bounds`, `check slice`, `check range`, `check divisor`, `check assert`, … each deletable once proven |
+| Places | `local`, `captured`, `constant`, `load`, `store`, `ref`, `slice`, `len`, `copy_temp` |
+| Destinations | `open` (value, elements, whole assignment, own result, target's result), `write`, `close` |
+| Arrays | `push`, `append`, `shrink` |
+| Calls | `call` and `call … into`, each with the variables it hands to a nested function, `print`, `format`, `spawn` |
+
+**MIR** keeps the control, scalar, check, place and call operations, except
+`defer`, `return_from`, `for` over a place and the parallel loops. It replaces
+the rest with:
+
+| Group | Operations |
+|---|---|
+| Stacks | `top`, `move_top`, `reset_top`, `add_len` |
+| Room | `reserve`, which does nothing natively |
+| Addresses | `address`, a decoded machine address as a value |
+| Construction | prefix reservation and patching, and the reset of an abandoned assignment |
+| Long returns | the check after a call, and the channel a value crosses frames in |
+| Lanes | vector and mask arithmetic, loads, stores and blends |
+
+## Appendix B: folding temporaries into C
+
+A rough measurement on the kernel of `bench/goose/blur.goose`, changing only
+the generated C (x86-64 Linux, Ryzen 9 9900X, best of 9 runs):
+
+| Kernel | TinyCC | `clang -O0` | `clang -O2` |
+|---|---:|---:|---:|
+| as generated today | 287 ms | 235 ms | 15.5 ms |
+| index temporaries folded into the expression | 251 ms | 200 ms | 15.1 ms |
+| one more temporary for each array read | 358 ms | 288 ms | 15.2 ms |
+
+An optimizing compiler does not care. TinyCC does, in both directions.
+
+A temporary may be folded into its only use when all of these hold:
+
+* the definition and the use are in the same straight-line code, and the use
+  runs once for each time the definition does, so not in a loop's condition;
+* nothing between them conflicts with **anything already folded into it**: a
+  write to what it reads, or, if it can abort, any other abort or visible
+  effect;
+* the operands beside it in the final expression do not conflict either, since
+  C leaves their order open;
+* it does not move into the right side of `&&` or `||`;
+* it does not move past the right side of an assignment whose destination it
+  helps select, unless nothing on that side can change it. `a[i] = a[i] + x`
+  should stay one statement, which `StableDest` arranges today;
+* it is not given to a C macro that evaluates its argument twice, such as
+  `GS_IDX`, or not at all;
+* the expression stays under a depth limit.
+
+The second rule is the easy one to get wrong. In
+
+```
+%a = load x
+%b = add.i64 %a, 1
+store x, 5
+use %b
+```
+
+`%a` may be folded into `%b`, and `%b` looks like pure arithmetic, but it now
+reads `x` and may not move past the store.
