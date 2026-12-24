@@ -1,0 +1,897 @@
+// Goose IR — the interpreter: runs a module that the verifier accepts, by the
+// rules of ir/README.md. It is there to say what a program must do, so where it
+// can choose between fast and checked, it checks. A broken rule that the text
+// of the program does not show, a mistake, ends the run with a message of its
+// own.
+//
+// It does not use the native stack for the program's calls and blocks. They are
+// on stacks of its own, so an exit is what the README says it is: it leaves one
+// block after another, each of which first runs its defers.
+#pragma once
+
+namespace goose::hir {
+
+struct Outcome {
+    enum How {
+        ENDED,                  // main returned, or `exit` was reached.
+        FAILED,                 // The message is that of the program's failure.
+        MISTAKE,                // The message says where the HIR breaks a rule.
+        STOPPED,                // It took too many steps, or too much memory.
+    } how = ENDED;
+    int64_t code = 0;           // Of the process.
+    string message;
+};
+
+struct Interpreter {
+    const Module &m;
+    function<void(const string &)> print;       // Takes each line, with its end.
+    static constexpr int64_t LARGE = (int64_t)1 << 24;      // Cells.
+    int64_t steps = INT64_MAX;                  // How many operations it may take, and block ends.
+    size_t calls = (size_t)1 << 20;             // How many calls may be active.
+
+    // ---- What memory holds ----
+
+    struct Object;
+
+    // A number, a bool, a reference or a slice.
+    struct Cell {
+        uint64_t bits = 0;      // As in an immediate. Of a reference or slice, which cell of `to` is its first.
+        int64_t len = 0;        // Of a slice: how many elements.
+        Object *to = nullptr;
+        uint64_t when = 0;      // Of a reference or slice: the time when it was made.
+    };
+    using Cells = vector<Cell>;
+
+    // Storage. An array lies in it with all its elements' cells in a row, those
+    // of arrays in arrays too.
+    struct Object {
+        string name;
+        TypeId type = NOTYPE;
+        bool there = false, filled = false;
+        uint64_t born = 0;
+        Cells cells;
+        vector<uint64_t> added; // Of a T[>..]: the time when each element came.
+        int open = 0;           // How many regions that build in it are open,
+        int assigning = 0;      // how many of those are a `build assign`,
+        int behind = 0;         // and how many a `build append` that has begun to write.
+        int assigned = 0;       // How often a `build assign` of it has ended.
+    };
+
+    // Goes up whenever storage begins or elements are added. So a reference can
+    // tell the element that it was made for from a later one in its place.
+    uint64_t now = 0;
+    deque<Object> objects;
+    Object never;               // Where the elements of a fixed-size array refer to before they are stored.
+    vector<Object *> unused;
+
+    struct Spot { Object *o; int64_t at; TypeId type; uint64_t when; };
+
+    // The elements of an array or slice.
+    struct View { Object *o; int64_t at, len; TypeId elem; uint64_t when; };
+
+    // ---- What is running ----
+
+    // What a region has built.
+    struct Building {
+        OpKind kind;
+        Cells cells;
+        string text;
+        Object *to = nullptr;   // Of init, assign and append,
+        int nth = 0;            // and which of those open there this one is.
+        bool begun = false;     // An append: something was written.
+        int assigned = 0;       // An assign: how often one had ended when this one began.
+    };
+
+    // Where each value lies in a frame.
+    struct Layout { vector<int64_t> at; int64_t cells = -1; };
+
+    struct Frame {
+        const Function *f;
+        const Layout *layout;
+        const Op *call;         // In the frame before.
+        size_t body;            // Its block's place in `active`.
+        Cells values;
+        vector<Object *> storage;
+        vector<Building *> sinks;
+    };
+
+    // An exit on its way: what it gives, and the block that it leaves last.
+    struct Exit {
+        OpKind kind;
+        size_t to;
+        Cells values;
+        vector<Cells> results;  // Those that are built. The others are empty.
+    };
+
+    struct Active {
+        const Block *block;
+        const Op *op;           // That it is a block of, or nullptr for a function's body.
+        size_t next;
+        vector<const Op *> defers;
+        vector<int> locals;
+        unique_ptr<Exit> leaving;
+        int64_t round;          // Of a loop.
+        Building building;      // Of a region.
+        vector<Cells> results;  // Of a return.
+    };
+
+    // Used up to the numbers given: what is behind them is kept, since each has
+    // vectors that can be used again.
+    deque<Frame> frames;
+    deque<Active> active;
+    size_t nframes = 0, nactive = 0;
+    Frame *fr = nullptr;        // The last.
+    const Op *op = nullptr;     // The current.
+    int64_t held = 0;           // The cells of all active calls: their values and arrays of a fixed size.
+
+    vector<int64_t> sizes;      // In cells, of each type.
+    vector<Layout> layouts;     // Of each function that was called.
+
+    // ---- Ends ----
+
+    struct Stop { Outcome outcome; };
+
+    [[noreturn]] void Mistake(const string &message) {
+        Problem p { fr->f->name, op ? op->id : -1, op ? op->pos : fr->f->pos, op ? OpText(m, *fr->f, *op) : "", message };
+        throw Stop { { Outcome::MISTAKE, 0, ProblemText(m, p) } };
+    }
+
+    // A failure in a library file is reported where the program called it.
+    [[noreturn]] void Fail(const string &message, bool placed = true) {
+        auto pos = op->pos;
+        for (auto i = nframes; --i > 0 && pos >= 0 && m.files[m.positions[pos].file].library;) pos = frames[i].call->pos;
+        auto s = cat("goose runtime error: ", message);
+        if (placed && pos >= 0) Append(s, " (", m.files[m.positions[pos].file].name, ":", m.positions[pos].line, ")");
+        throw Stop { { Outcome::FAILED, 1, s } };
+    }
+
+    [[noreturn]] void Limit(const string &message) { throw Stop { { Outcome::STOPPED, 0, message } }; }
+
+    // ---- Values ----
+
+    const Type &Ty(TypeId t) const { return m.types[t]; }
+    TypeId TypeOf(const Val &v) const { return v.Immediate() ? v.type : fr->f->values[v.id].type; }
+    Cell *Slot(int value) { return fr->values.data() + fr->layout->at[value]; }
+    int64_t Num(const Val &v) { return (int64_t)(v.Immediate() ? v.bits : Slot(v.id)->bits); }
+    int64_t Num(const Operand &o) { return Num(get<Val>(o)); }
+
+    void Alive(const Cell &c) {
+        if (c.to && (!c.to->there || c.to->born > c.when)) Mistake("the storage that it refers to has ended");
+    }
+
+    // The value's cells. No reference in it may be to storage that has ended.
+    Cells Read(const Val &v) {
+        if (v.Immediate()) return { { v.bits } };
+        auto c = Slot(v.id);
+        Cells cells { c, c + sizes[TypeOf(v)] };
+        for (auto &c : cells) Alive(c);
+        return cells;
+    }
+    Cells Read(const Operand &o) { return Read(get<Val>(o)); }
+
+    void Set(int value, const Cell *c) { copy_n(c, sizes[fr->f->values[value].type], Slot(value)); }
+    void Set(int value, const Cell &c) { *Slot(value) = c; }
+    void SetNum(int value, uint64_t bits) { *Slot(value) = { m.Immediate(fr->f->values[value].type, bits).bits }; }
+
+    // ---- Places ----
+
+    // The cells at a place, which has to be there and to have contents.
+    Cell *At(const Spot &p) {
+        auto &o = *p.o;
+        if (!o.there || o.born > p.when) Mistake("the storage that it refers to has ended");
+        if (o.assigning) Mistake(cat(o.name, " is being assigned to"));
+        if (Ty(o.type).kind == T_GROW && Ty(p.type).kind != T_GROW) {
+            auto i = (size_t)(p.at / sizes[Ty(o.type).sub]);
+            if (i >= o.added.size() || o.added[i] > p.when) Mistake("the element that it refers to has been removed");
+        }
+        return o.cells.data() + p.at;
+    }
+
+    // Those, to be read.
+    const Cell *Read(const Spot &p) {
+        auto c = At(p);
+        for (int64_t i = 0; i < sizes[p.type]; i++) {
+            if (c[i].to == &never) Mistake(cat("this part of ", p.o->name, " was never stored"));
+            Alive(c[i]);
+        }
+        return c;
+    }
+
+    Spot Through(const Cell &c, TypeId t) { return { c.to, (int64_t)c.bits, Ty(t).sub, c.when }; }
+
+    // None may have been removed. That is so if the last is still there, since
+    // elements come and go at the end.
+    View Elements(const Cell &slice, TypeId t) {
+        Alive(slice);
+        View v { slice.to, (int64_t)slice.bits, slice.len, Ty(t).sub, slice.when };
+        if (v.len) At(Element(v, v.len - 1));
+        return v;
+    }
+    View Elements(const Spot &p) {
+        auto &t = Ty(p.type);
+        if (t.kind == T_SLICE) return Elements(*Read(p), p.type);
+        At(p);
+        if (t.kind == T_FIXED) return { p.o, p.at, t.count, t.sub, p.when };
+        return { p.o, 0, (int64_t)p.o->added.size(), t.sub, now };
+    }
+    View Elements(const Operand &o, bool parts = false) {
+        auto v = get_if<Val>(&o);
+        return v ? Elements(*Slot(v->id), TypeOf(*v)) : Elements(Find(o, parts));
+    }
+
+    // That of a slice can be asked for even if its elements have been removed.
+    int64_t Length(const Operand &o) {
+        auto v = get_if<Val>(&o);
+        return v ? Read(*v)[0].len : Elements(Find(o)).len;
+    }
+
+    Spot Element(const View &v, int64_t i) const { return { v.o, v.at + i * sizes[v.elem], v.elem, v.when }; }
+
+    // `parts`: storage without contents may be used, if it is of a fixed size.
+    // Its elements may be in any case.
+    Spot Find(const Operand &o, bool parts = false) {
+        auto &p = get<Place>(o);
+        size_t i = 0;
+        Spot at;
+        auto Index = [&](const View &v) {
+            auto index = Num(p.steps[i].index), limit = Num(p.steps[i].limit);
+            if (index < 0 || index >= limit) Mistake(cat("it claims that ", index, " is an index below ", limit));
+            if (index >= v.len) Mistake(cat("there is no element ", index, ": the length is ", v.len));
+            at = Element(v, index);
+        };
+        if (!p.onvalue) {
+            auto &o = *fr->storage[p.base];
+            if (!o.filled && (p.steps.empty() ? !parts : Ty(o.type).kind != T_FIXED)) Mistake(cat(o.name, " has no contents yet"));
+            at = { &o, 0, o.type, now };
+        } else {
+            auto t = fr->f->values[p.base].type;
+            if (p.steps[i].kind == S_DEREF) at = Through(*Slot(p.base), t); else Index(Elements(*Slot(p.base), t));
+            i++;
+        }
+        for (; i < p.steps.size(); i++)
+            if (p.steps[i].kind == S_DEREF) at = Through(*Read(at), at.type); else Index(Elements(at));
+        return at;
+    }
+
+    // ---- Storage ----
+
+    Object *Begin(const Storage &storage) {
+        if (unused.empty()) unused.push_back(&objects.emplace_back());
+        auto o = unused.back();
+        unused.pop_back();
+        o->name = "@" + storage.name;
+        o->type = storage.type;
+        o->there = true;
+        o->born = ++now;
+        if (sizes[o->type] >= LARGE) Limit(cat(o->name, " is too large"));
+        if (Ty(o->type).kind == T_FIXED) {
+            o->cells.assign((size_t)sizes[o->type], { 0, 0, &never });
+            held += sizes[o->type];
+        }
+        return o;
+    }
+    void End(Object *o) {
+        if (Ty(o->type).kind == T_FIXED) held -= sizes[o->type];
+        o->there = o->filled = false;
+        o->cells.clear();
+        o->added.clear();
+        unused.push_back(o);
+    }
+
+    void Extend(Cells &to, const Cell *from, size_t n) {
+        if (to.size() + n > (size_t)LARGE) Limit("an array is too large");
+        to.insert(to.end(), from, from + n);
+    }
+
+    // Adds elements to a T[>..].
+    void Add(Object &o, const Cells &cells) {
+        Extend(o.cells, cells.data(), cells.size());
+        o.added.resize(o.cells.size() / sizes[Ty(o.type).sub], ++now);
+    }
+
+    // The array at a place, whose length is to change.
+    Object &Resized(const Operand &place) {
+        auto p = Find(place);
+        At(p);
+        if (p.o->behind) Mistake(cat("elements are being built behind ", p.o->name));
+        return *p.o;
+    }
+
+    // ---- Text ----
+
+    static void Bytes(string &s, const string &bytes, bool quoted) {
+        if (!quoted) { s += bytes; return; }
+        s += '"';
+        for (auto c : bytes) {
+            switch (c) {
+                case '"':  s += "\\\""; break;
+                case '\\': s += "\\\\"; break;
+                case '\n': s += "\\n"; break;
+                case '\r': s += "\\r"; break;
+                case '\t': s += "\\t"; break;
+                default:   s += c;
+            }
+        }
+        s += '"';
+    }
+
+    // `n` elements, of which `cell` gives the first cell of each.
+    template<typename F> void Text(string &s, TypeId elem, int64_t n, bool inside, F cell) {
+        if (Ty(elem).kind == T_INT && Ty(elem).bits == 8 && !Ty(elem).sign) {
+            string bytes;
+            for (int64_t i = 0; i < n; i++) bytes += (char)cell(i)->bits;
+            Bytes(s, bytes, inside);
+            return;
+        }
+        s += '[';
+        for (int64_t i = 0; i < n; i++) {
+            if (s.size() > (size_t)LARGE) Limit("a line of text is too long");
+            if (i) s += ", ";
+            Text(s, elem, cell(i), true);
+        }
+        s += ']';
+    }
+    void Text(string &s, const View &v, bool inside) {
+        Text(s, v.elem, v.len, inside, [&](int64_t i) { return Read(Element(v, i)); });
+    }
+    void Text(string &s, const Spot &p, bool inside) {
+        if (Ty(p.type).kind == T_GROW) Text(s, Elements(p), inside); else Text(s, p.type, Read(p), inside);
+    }
+    void Text(string &s, TypeId t, const Cell *c, bool inside) {
+        auto &ty = Ty(t);
+        switch (ty.kind) {
+            case T_BOOL:  s += c->bits ? "true" : "false"; break;
+            case T_INT:   if (ty.sign) Append(s, (int64_t)c->bits); else Append(s, c->bits); break;
+            case T_FIXED: Text(s, ty.sub, ty.count, inside, [&](int64_t i) { return c + i * sizes[ty.sub]; }); break;
+            case T_SLICE: Text(s, Elements(*c, t), inside); break;
+            case T_REF:   Text(s, Through(*c, t), inside); break;
+            case T_GROW:  break;
+        }
+    }
+    string Number(int64_t bits, TypeId t) {
+        string s;
+        Cell c { (uint64_t)bits };
+        Text(s, t, &c, false);
+        return s;
+    }
+
+    // ---- Integers ----
+
+    // The result of an operation that aborts if it overflows, in a debug build.
+    void Overflows(const Op &o, uint64_t r, bool over) {
+        if (over && m.debug) {
+            auto t = TypeOf(get<Val>(o.args[0]));
+            auto a = Number(Num(o.args[0]), t), type = TypeText(m, t);
+            auto sign = o.kind == OP_ADD ? "+" : o.kind == OP_SUB ? "-" : o.kind == OP_MUL ? "*" : "/";
+            Fail(o.kind == OP_NEG ? cat("integer overflow (debug): -(", a, ") at ", type)
+                                  : cat("integer overflow (debug): ", a, " ", sign, " ", Number(Num(o.args[1]), t), " at ", type));
+        }
+        SetNum(o.results[0], r);
+    }
+
+    void Arithmetic(const Op &o) {
+        auto t = TypeOf(get<Val>(o.args[0]));
+        auto &ty = Ty(t);
+        auto a = Num(o.args[0]), b = o.args.size() > 1 ? Num(o.args[1]) : 0;
+        auto ua = (uint64_t)a, ub = (uint64_t)b;
+        auto wide = ty.bits == 64;
+        // In a narrower type the result is right in 64 bits, and only has to fit.
+        auto Fits = [&](uint64_t r) { return m.Immediate(t, r).bits == r; };
+        auto Signed = [&](uint64_t r, bool over) { Overflows(o, r, ty.sign && (wide ? over : !Fits(r))); };
+        switch (o.kind) {
+            case OP_ADD: {
+                auto r = (int64_t)(ua + ub);
+                Signed((uint64_t)r, ((a ^ r) & (b ^ r)) < 0);
+                break;
+            }
+            case OP_SUB: {
+                auto r = (int64_t)(ua - ub);
+                Signed((uint64_t)r, ((a ^ b) & (a ^ r)) < 0);
+                break;
+            }
+            case OP_NEG:
+                Signed(0 - ua, a == INT64_MIN);
+                break;
+            case OP_MUL: {
+                auto r = (int64_t)(ua * ub);
+                Signed((uint64_t)r, a == -1 ? b == INT64_MIN : a && r / a != b);
+                break;
+            }
+            case OP_DIV:
+                if (!b) Mistake("it divides by 0");
+                if (!ty.sign) SetNum(o.results[0], ua / ub);
+                else if (wide && a == INT64_MIN && b == -1) Fail("integer overflow in division");
+                else Signed((uint64_t)(a / b), false);
+                break;
+            case OP_MOD: {
+                if (!b) Mistake("it divides by 0");
+                if (!ty.sign) { SetNum(o.results[0], ua % ub); break; }
+                auto r = b == -1 ? 0 : a % b;
+                SetNum(o.results[0], r >= 0 ? (uint64_t)r : b < 0 ? (uint64_t)r - ub : (uint64_t)r + ub);
+                break;
+            }
+            case OP_AND: SetNum(o.results[0], ua & ub); break;
+            case OP_OR:  SetNum(o.results[0], ua | ub); break;
+            case OP_XOR: SetNum(o.results[0], ua ^ ub); break;
+            case OP_INV: SetNum(o.results[0], ~ua); break;
+            case OP_NOT: SetNum(o.results[0], !a); break;
+            case OP_SHL: SetNum(o.results[0], ua << (b & (ty.bits - 1))); break;
+            case OP_SHR: b &= ty.bits - 1; SetNum(o.results[0], ty.sign ? (uint64_t)(a >> b) : ua >> b); break;
+            case OP_LT:  SetNum(o.results[0], ty.sign ? a < b : ua < ub); break;
+            case OP_LE:  SetNum(o.results[0], ty.sign ? a <= b : ua <= ub); break;
+            case OP_GT:  SetNum(o.results[0], ty.sign ? a > b : ua > ub); break;
+            case OP_GE:  SetNum(o.results[0], ty.sign ? a >= b : ua >= ub); break;
+            case OP_CONV:
+            case OP_WRAP: {
+                auto r = m.Immediate(o.type, ua).bits;
+                auto same = r == ua && (ty.sign == Ty(o.type).sign || a >= 0);
+                if (o.kind == OP_CONV && m.debug && !same)
+                    Fail(cat("as conversion out of range (debug): ", Number(a, t), " as ", TypeText(m, o.type)));
+                SetNum(o.results[0], r);
+                break;
+            }
+            default: break;
+        }
+    }
+
+    // ---- Calls and blocks ----
+
+    Active &Enter(const Block &b, const Op *of) {
+        if (nactive == active.size()) active.emplace_back();
+        auto &a = active[nactive++];
+        a.block = &b;
+        a.op = of;
+        a.next = 0;
+        a.round = 0;
+        a.building.cells.clear();
+        a.building.text.clear();
+        a.building.to = nullptr;
+        a.building.begun = false;
+        a.results.clear();
+        if (b.sink >= 0) fr->sinks[b.sink] = &a.building;
+        return a;
+    }
+
+    void Push(const Function &f, const Op *call) {
+        // Recursion without end, or as good as that. A few large arrays are none.
+        if (nframes == calls || (nframes > 1000 && held > 2 * LARGE)) Fail("native call stack overflow", false);
+        auto &layout = layouts[&f - m.functions.data()];
+        if (layout.cells < 0) {
+            layout.cells = 0;
+            for (auto &v : f.values) {
+                layout.at.push_back(layout.cells);
+                // Those that a pass has left behind may have any type.
+                if (v.type >= 0 && (size_t)v.type < sizes.size()) layout.cells += sizes[v.type];
+                if (layout.cells > LARGE) Limit(cat("the values of ", f.name, " are too large"));
+            }
+        }
+        if (nframes == frames.size()) frames.emplace_back();
+        fr = &frames[nframes++];
+        fr->f = &f;
+        fr->layout = &layout;
+        fr->call = call;
+        fr->body = nactive;
+        fr->values.assign((size_t)layout.cells, {});
+        held += layout.cells;
+        fr->storage.assign(f.storage.size(), nullptr);
+        fr->sinks.assign(f.sinks.size(), nullptr);
+    }
+
+    void Call(const Op &o) {
+        auto &f = m.functions[o.callee];
+        vector<Cells> values;
+        vector<Object *> storage;
+        for (auto &a : o.args) {
+            if (auto v = get_if<Val>(&a)) values.push_back(Read(*v));
+            else if (auto l = get_if<StorageRef>(&a)) storage.push_back(fr->storage[l->id]);
+            else Writes(get<SinkRef>(a));
+        }
+        for (size_t i = 0; i < storage.size(); i++) {
+            auto &s = *storage[i];
+            if (s.assigning) Mistake(cat(s.name, " is being assigned to"));
+            if (f.storage[f.with[i]].kind != L_OWNED) continue;
+            if (s.open) Mistake(cat(s.name, " is handed over in a region that builds in it"));
+            s.born = ++now;
+        }
+        Push(f, &o);
+        for (size_t i = 0; i < values.size(); i++) Set(f.params[i], values[i].data());
+        for (size_t i = 0; i < storage.size(); i++) fr->storage[f.with[i]] = storage[i];
+        Enter(f.body, nullptr);
+    }
+
+    // Whether a region can still give its target what it builds.
+    void Replaced(const Building &b) {
+        if (b.kind == OP_BUILD_INIT && b.to->filled) Mistake(cat(b.to->name, " has contents already"));
+        if (b.kind == OP_BUILD_ASSIGN && b.to->assigned != b.assigned) Mistake(cat("a region further in has assigned to ", b.to->name));
+    }
+
+    // The region that a sink belongs to, to be written to.
+    Building &Writes(const SinkRef &sink) {
+        auto &b = *fr->sinks[sink.id];
+        if (b.to && b.to->open != b.nth) Mistake(cat("a region further in builds in ", b.to->name));
+        Replaced(b);
+        if (b.kind == OP_BUILD_APPEND && !exchange(b.begun, true)) b.to->behind++;
+        return b;
+    }
+
+    void Region(const Op &o) {
+        Object *to = nullptr;
+        if (o.kind == OP_BUILD_INIT) {
+            to = fr->storage[get<StorageRef>(o.args[0]).id];
+            if (to->filled) Mistake(cat(to->name, " has contents already"));
+        } else if (o.kind == OP_BUILD_APPEND) {
+            to = &Resized(o.args[0]);
+        } else if (o.kind == OP_BUILD_ASSIGN) {
+            // One further in is the only use that there may be of it.
+            auto p = Find(o.args[0]);
+            auto open = exchange(p.o->assigning, 0);
+            to = &Resized(o.args[0]);
+            to->cells.clear();
+            to->added.clear();
+            to->assigning = open + 1;
+        }
+        auto &b = Enter(o.blocks[0], &o).building;
+        b.kind = o.kind;
+        b.to = to;
+        if (!to) return;
+        b.nth = ++to->open;
+        b.assigned = to->assigned;
+    }
+
+    // The block that an exit goes to: that of the operation with the label.
+    size_t Labelled(int label) const {
+        auto i = nactive - 1;
+        while (!active[i].op || active[i].op->label != label) i--;
+        return i;
+    }
+
+    void Leave(OpKind kind, size_t to, Cells values, vector<Cells> results = {}) {
+        active[nactive - 1].leaving = make_unique<Exit>(Exit { kind, to, std::move(values), std::move(results) });
+    }
+
+    void Return(const Op &o, Cells values, vector<Cells> results = {}) {
+        auto i = nframes - 1;
+        if (o.kind == OP_RETURN_FROM) {
+            while (frames[i].f != &m.functions[o.callee]) i--;
+        }
+        Leave(OP_RETURN, frames[i].body, std::move(values), std::move(results));
+    }
+
+    Cells Given(const Op &o) {
+        Cells all;
+        for (auto &a : o.args) {
+            auto c = Read(a);
+            all.insert(all.end(), c.begin(), c.end());
+        }
+        return all;
+    }
+    void Give(const vector<int> &results, const Cells &given) {
+        auto c = given.data();
+        for (auto v : results) {
+            Set(v, c);
+            c += sizes[fr->f->values[v].type];
+        }
+    }
+
+    // Begins the next iteration of a loop, or ends it.
+    void Round(Active &a) {
+        auto &o = *a.op;
+        a.next = 0;
+        auto &binders = a.block->binders;
+        if (o.kind == OP_COUNT) {
+            auto lo = Num(o.args[0]), hi = Num(o.args[1]);
+            auto sign = Ty(TypeOf(get<Val>(o.args[0]))).sign;
+            auto at = (int64_t)((uint64_t)lo + (uint64_t)a.round);
+            if (sign ? at >= hi : (uint64_t)at >= (uint64_t)hi) { nactive--; return; }
+            SetNum(binders[0], (uint64_t)at);
+        } else if (o.kind != OP_LOOP) {
+            if (a.round >= Length(o.args[0])) { nactive--; return; }
+            auto e = Element(Elements(o.args[0]), a.round);
+            At(e);
+            if (o.kind == OP_FOR) Set(binders[0], Read(e)); else Set(binders[0], Cell { (uint64_t)e.at, 0, e.o, now });
+            if (binders.size() > 1) SetNum(binders[1], (uint64_t)a.round);
+        }
+        a.round++;
+    }
+
+    // A region ends, or is left.
+    static void Close(const Op &o, const Building &b) {
+        if (b.to) b.to->open--;
+        if (o.kind == OP_BUILD_ASSIGN) b.to->assigning--;
+        if (o.kind == OP_BUILD_APPEND && b.begun) b.to->behind--;
+    }
+
+    // A region has reached its end.
+    void Built(const Op &o, Building &b) {
+        Close(o, b);
+        if (o.kind == OP_PRINT) {
+            print(b.text += '\n');
+            return;
+        }
+        if (o.kind == OP_BUILD_RESULT) {
+            auto i = nactive - 1;
+            while (!active[i].op || (active[i].op->kind != OP_RETURN && active[i].op->kind != OP_RETURN_FROM)) i--;
+            active[i].results[o.num] = std::move(b.cells);
+            return;
+        }
+        auto &to = *b.to;
+        auto &t = Ty(to.type);
+        Replaced(b);
+        if (o.kind == OP_BUILD_INIT) {
+            to.filled = true;
+            if (t.kind == T_FIXED) {
+                if ((int64_t)b.cells.size() != sizes[to.type])
+                    Mistake(cat("it builds ", (int64_t)b.cells.size() / sizes[t.sub], " elements, not ", t.count));
+                to.cells = b.cells;
+                return;
+            }
+        }
+        if (o.kind == OP_BUILD_ASSIGN) to.assigned++;
+        Add(to, b.cells);
+    }
+
+    // The last block has run, or is being left, and its defers have run. Its
+    // storage ends, and then it is up to the operation that it belongs to.
+    void Finish() {
+        auto here = nactive - 1;
+        auto &a = active[here];
+        auto exit = std::move(a.leaving);
+        auto through = exit && exit->to < here;
+        op = a.op;
+        if (through && op) Close(*op, a.building);
+        for (auto id : a.locals) End(fr->storage[id]);
+        a.locals.clear();
+        if (!through && op && Loops(*op) && (!exit || exit->kind == OP_CONTINUE)) { Round(a); return; }
+        nactive--;
+        if (!op) {
+            for (auto id : fr->f->with) if (fr->f->storage[id].kind == L_OWNED) fr->storage[id]->there = false;
+            op = fr->call;
+            held -= fr->layout->cells;
+            if (!--nframes) return;
+            fr = &frames[nframes - 1];
+            if (!through) Returned(*exit);
+        }
+        if (through) active[nactive - 1].leaving = std::move(exit);
+        if (through || !a.op) return;
+        switch (op->kind) {
+            case OP_RETURN:
+            case OP_RETURN_FROM:
+                Return(*op, exit ? std::move(exit->values) : Cells {}, std::move(a.results));
+                break;
+            case OP_BUILD_INIT:
+            case OP_BUILD_ASSIGN:
+            case OP_BUILD_APPEND:
+            case OP_BUILD_RESULT:
+            case OP_PRINT:
+                Built(*op, a.building);
+                break;
+            default:
+                if (exit) Give(op->results, exit->values);
+        }
+    }
+
+    static bool Loops(const Op &o) { return o.kind == OP_LOOP || o.kind == OP_COUNT || o.kind == OP_FOR || o.kind == OP_FOR_REF; }
+
+    // The current operation is a call that has its results.
+    void Returned(const Exit &exit) {
+        Give(op->results, exit.values);
+        auto &f = m.functions[op->callee];
+        auto into = f.params.size() + f.with.size();
+        for (size_t i = 0; i < f.results.size(); i++) {
+            if (Ty(f.results[i]).kind != T_GROW) continue;
+            Extend(Writes(get<SinkRef>(op->args[into++])).cells, exit.results[i].data(), exit.results[i].size());
+        }
+    }
+
+    void Step(const Op &o) {
+        auto &a = active[nactive - 1];
+        switch (o.kind) {
+            case OP_LOCAL: {
+                auto id = get<StorageRef>(o.args[0]).id;
+                fr->storage[id] = Begin(fr->f->storage[id]);
+                a.locals.push_back(id);
+                break;
+            }
+            case OP_LOAD:
+                Set(o.results[0], Read(Find(o.args[0])));
+                break;
+            case OP_STORE: {
+                auto p = Find(o.args[0], true);
+                auto value = Read(o.args[1]);
+                if (!p.o->filled && get<Place>(o.args[0]).steps.empty()) {
+                    p.o->filled = true;
+                    p.o->cells.resize(value.size());
+                }
+                copy(value.begin(), value.end(), At(p));
+                break;
+            }
+            case OP_REF: {
+                auto p = Find(o.args[0]);
+                At(p);
+                Set(o.results[0], Cell { (uint64_t)p.at, 0, p.o, now });
+                break;
+            }
+            case OP_LEN:
+                SetNum(o.results[0], (uint64_t)Length(o.args[0]));
+                break;
+            case OP_SLICE: {
+                auto v = Elements(o.args[0], true);
+                auto lo = Num(o.args[1]), hi = Num(o.args[2]), limit = Num(o.args[3]);
+                if (lo < 0 || lo > hi || hi > limit) Mistake(cat("it claims that ", lo, " to ", hi, " are bounds up to ", limit));
+                if (hi > v.len) Mistake(cat("there are no elements up to ", hi, ": the length is ", v.len));
+                Set(o.results[0], Cell { (uint64_t)Element(v, lo).at, hi - lo, v.o, v.when });
+                break;
+            }
+            case OP_EQ:
+            case OP_NE: {
+                auto x = Read(o.args[0])[0], y = Read(o.args[1])[0];
+                auto same = x.bits == y.bits && x.to == y.to && x.len == y.len;
+                SetNum(o.results[0], same == (o.kind == OP_EQ));
+                break;
+            }
+            case OP_CHECK_BOUNDS: {
+                auto i = Num(o.args[0]), n = Num(o.args[1]);
+                if (i < 0 || i >= n) Fail(cat("index ", i, " out of bounds (length ", n, ")"));
+                break;
+            }
+            case OP_CHECK_SLICE: {
+                auto lo = Num(o.args[0]), hi = Num(o.args[1]), n = Num(o.args[2]);
+                if (lo < 0 || lo > hi || hi > n) Fail("slice bounds out of range");
+                break;
+            }
+            case OP_CHECK_DIVISOR:
+                if (!Num(o.args[0])) Fail("division by zero");
+                break;
+            case OP_CHECK_POP:
+                if (Num(o.args[0]) <= 0) Fail("pop on empty array");
+                break;
+            case OP_CHECK_POP_N: {
+                auto k = Num(o.args[0]), n = Num(o.args[1]);
+                if (k < 0 || k > n) Fail("pop_n count negative or beyond the array's length");
+                break;
+            }
+            case OP_CHECK_RESIZE:
+                if (Num(o.args[0]) < 0) Fail("resize to a negative length");
+                break;
+            case OP_CHECK_SHRINK:
+                if (Num(o.args[0]) > Num(o.args[1])) Fail("resize growth requires a fill value");
+                break;
+            case OP_CHECK_ASSERT:
+                if (!Num(o.args[0])) Fail("assert failed");
+                break;
+            case OP_PUSH: {
+                auto &to = Resized(o.args[0]);
+                Add(to, Read(o.args[1]));
+                auto size = sizes[Ty(to.type).sub];
+                if (!o.results.empty()) Set(o.results[0], Cell { to.cells.size() - (size_t)size, 0, &to, now });
+                break;
+            }
+            case OP_POP: {
+                auto &from = Resized(o.args[0]);
+                if (from.added.empty()) Mistake("the array is empty");
+                auto elem = Ty(from.type).sub;
+                auto rest = from.cells.size() - (size_t)sizes[elem];
+                if (!o.results.empty()) Set(o.results[0], Read(Spot { &from, (int64_t)rest, elem, now }));
+                from.cells.resize(rest);
+                from.added.pop_back();
+                break;
+            }
+            case OP_TRUNCATE: {
+                auto &from = Resized(o.args[0]);
+                auto n = Num(o.args[1]);
+                if (n < 0 || n > (int64_t)from.added.size()) Mistake(cat("there is no length ", n, " in ", from.added.size(), " elements"));
+                from.cells.resize((size_t)(n * sizes[Ty(from.type).sub]));
+                from.added.resize((size_t)n);
+                break;
+            }
+            case OP_BUILD_INIT:
+            case OP_BUILD_ASSIGN:
+            case OP_BUILD_APPEND:
+            case OP_BUILD_RESULT:
+            case OP_PRINT:
+                Region(o);
+                break;
+            case OP_WRITE: {
+                auto value = Read(o.args[1]);
+                Extend(Writes(get<SinkRef>(o.args[0])).cells, value.data(), value.size());
+                break;
+            }
+            case OP_COPY: {
+                auto &to = Writes(get<SinkRef>(o.args[0])).cells;
+                auto v = Elements(o.args[1]);
+                for (int64_t i = 0; i < v.len; i++) Extend(to, Read(Element(v, i)), (size_t)sizes[v.elem]);
+                break;
+            }
+            case OP_RENDER: {
+                auto &s = fr->sinks[get<SinkRef>(o.args[0]).id]->text;
+                if (auto t = get_if<hir::Text>(&o.args[1])) s += t->s;
+                else if (holds_alternative<Place>(o.args[1])) Text(s, Find(o.args[1]), false);
+                else Text(s, TypeOf(get<Val>(o.args[1])), Read(o.args[1]).data(), false);
+                break;
+            }
+            case OP_CALL:
+                Call(o);
+                break;
+            case OP_IF:
+                Enter(o.blocks[Num(o.args[0]) ? 0 : 1], &o);
+                break;
+            case OP_SCOPE:
+            case OP_BLOCK:
+                Enter(o.blocks[0], &o);
+                break;
+            case OP_LOOP:
+            case OP_FOR:
+            case OP_FOR_REF:
+            case OP_COUNT:
+                Round(Enter(o.blocks[0], &o));
+                break;
+            case OP_DEFER:
+                a.defers.push_back(&o);
+                break;
+            case OP_PRODUCE:
+                Leave(o.kind, nactive - 1, Given(o));
+                break;
+            case OP_BREAK:
+            case OP_CONTINUE:
+                Leave(o.kind, Labelled(o.label), Given(o));
+                break;
+            case OP_RETURN:
+            case OP_RETURN_FROM:
+                if (o.blocks.empty()) Return(o, Given(o));
+                else Enter(o.blocks[0], &o).results.resize(m.functions[o.kind == OP_RETURN ? fr->f - m.functions.data() : o.callee].results.size());
+                break;
+            case OP_ABORT:
+                if (auto t = get_if<hir::Text>(&o.args[0])) {
+                    Fail(t->s);
+                } else {
+                    string s;
+                    Text(s, TypeOf(get<Val>(o.args[0])), Read(o.args[0]).data(), false);
+                    Fail(s);
+                }
+            case OP_EXIT:
+                throw Stop { { Outcome::ENDED, Num(o.args[0]), "" } };
+            case OP_UNREACHABLE:
+                Mistake("it is reached");
+            default:
+                Arithmetic(o);
+                break;
+        }
+    }
+
+    // Runs main. The module has to be one that Verify has nothing against.
+    Outcome Run() {
+        for (auto &t : m.types) {
+            auto size = t.kind == T_FIXED ? sizes[t.sub] * min(t.count, LARGE) : 1;
+            sizes.push_back(min(size, LARGE));
+        }
+        layouts.resize(m.functions.size());
+        auto main = m.FindFunction("main");
+        if (main < 0) return { Outcome::MISTAKE, 0, "there is no main" };
+        auto &f = m.functions[main];
+        try {
+            Push(f, nullptr);
+            Enter(f.body, nullptr);
+            while (nactive) {
+                auto &a = active[nactive - 1];
+                if (!steps--) Limit("it takes too many steps");
+                if (!a.leaving && a.next < a.block->ops.size()) {
+                    op = &a.block->ops[a.next++];
+                    Step(*op);
+                } else if (!a.defers.empty()) {
+                    auto d = a.defers.back();
+                    a.defers.pop_back();
+                    Enter(d->blocks[0], d);
+                } else {
+                    Finish();
+                }
+            }
+        } catch (const Stop &stop) {
+            return stop.outcome;
+        } catch (const bad_alloc &) {
+            return { Outcome::STOPPED, 0, "there is not enough memory" };
+        }
+        return {};
+    }
+};
+
+}  // namespace goose::hir

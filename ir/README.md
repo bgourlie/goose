@@ -9,6 +9,7 @@ what it consists of and what each operation means.
 | [hir.h](hir.h) | the data structures, and the table of operations |
 | [hir_text.h](hir_text.h) | the text form: printer and reader |
 | [verify.h](verify.h) | the verifier: whether a module is what this file says |
+| [interp.h](interp.h) | the interpreter: runs a module, and checks what the verifier cannot |
 | [main.cpp](main.cpp) | `goose-ir`, the program that works on it |
 | [test/](test) | programs written in HIR by hand, and the test script |
 
@@ -16,6 +17,7 @@ what it consists of and what each operation means.
 cmake --build build --target goose-ir goose-ir-shape
 build/ir/goose-ir print ir/test/programs/receiver_push.hir     # --types adds types
 build/ir/goose-ir verify ir/test/programs/receiver_push.hir    # says what is wrong
+build/ir/goose-ir run ir/test/programs/receiver_push.hir       # does what the program does
 python ir/test/run.py --goose-ir build/ir/goose-ir
 ```
 
@@ -76,6 +78,11 @@ are handed, and where a `return … from` in them may go. The interpreter finds
 the rest: false claims, references used too late, too few or too many elements
 built, and whatever depends on what a function does to storage it captures, or
 on two references being to the same array.
+
+`goose-ir run` prints what the program prints, and ends with its error and its
+exit code. A mistake it reports after `mistake: `, with exit code 2. It can also
+have to give up, on an array of more than 16 million numbers and the like. That
+is reported after `stopped: `, with exit code 3, and says nothing about the HIR.
 
 ## Names
 
@@ -271,10 +278,10 @@ A `build init`, `build assign` or `build result` may have another region for the
 same target in it. That is for an exit that brings a value of its own. In
 `x = block { [1, if c { break [7, 8]; } else { 2 }] }`, the inner region ends and
 x is `[7, 8]`. Then the `break` leaves the outer region, and drops its `[1]`. So
-once the inner region has ended, the outer one may not: it can only be left. If
-an exit leaves the inner one instead, the outer one goes on. In the end a local
-has had contents built once, and each result of a return as well, whichever way
-was taken.
+once the inner region has ended, the outer one may neither be written nor end:
+it can only be left. If an exit leaves the inner one instead, the outer one goes
+on. In the end a local has had contents built once, and each result of a return
+as well, whichever way was taken.
 
 **Where a value cannot be built so, a local always works.** The value is built
 in the local, the blocks are left, and then it is copied to where it belongs. In
@@ -286,7 +293,8 @@ gives up another.)
 * `build init` is also how a fixed-size array is made, with exactly as many
   elements as its type says. The others are for a `T[>..]`.
 * While a `build assign` is open, nothing but another such region may use P,
-  under this name or another, in a function that is called or in a defer.
+  under this name or another, in a function that is called or in a defer. Nor
+  may P be handed to a call.
 * While a `build append` is open, P is an ordinary array without the new
   elements. But from the first `write` or `copy` on, or from where a `call …
   into` begins, the new elements are being built behind it. Until the region has

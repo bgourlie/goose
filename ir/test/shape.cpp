@@ -4,12 +4,14 @@
 //   goose-ir-shape                 damages a module in one way at a time, and
 //                                  checks what the verifier says
 //   goose-ir-shape N FILE.hir…     damages the programs at random, N times each;
-//                                  the verifier and the printer must cope
+//                                  the verifier, the printer and the
+//                                  interpreter must cope
 #include "../../src/includes.h"
 #include "../../src/utils.h"
 #include "../hir.h"
 #include "../hir_text.h"
 #include "../verify.h"
+#include "../interp.h"
 
 #include <random>
 
@@ -236,7 +238,16 @@ static int Known() {
             printf("FAIL damage\n     expected: %s\n     got: %s", d.message, s.empty() ? "nothing\n" : s.c_str());
         }
     }
-    printf("%d passed, %d failed\n", (int)size(damages) - failed, failed);
+    // What runs for ever can be stopped, even if it has no operation to count.
+    auto endless = ReadModule("module debug fn main() { loop { } unreachable }");
+    Interpreter in { endless, [](const string &) {} };
+    in.steps = 1000;
+    if (auto end = in.Run(); end.how != Outcome::STOPPED) { failed++; printf("FAIL an endless loop is not stopped\n"); }
+    // Values that a pass has left behind may have a type that there is not.
+    auto left = ReadModule("module debug fn main() { return }");
+    left.functions[0].values.push_back({ "old", 9999 });
+    if (auto end = Interpreter { left, [](const string &) {} }.Run(); end.how != Outcome::ENDED) { failed++; printf("FAIL a value left behind\n"); }
+    printf("%d passed, %d failed\n", (int)size(damages) + 2 - failed, failed);
     return failed ? 1 : 0;
 }
 
@@ -328,6 +339,16 @@ struct Random {
     }
 };
 
+// What the module prints, and how it ends.
+static string Ran(const Module &m) {
+    string s;
+    Interpreter in { m, [&](const string &line) { s += line; } };
+    in.steps = 20000;
+    in.calls = 2000;
+    auto end = in.Run();
+    return cat(s, (int)end.how, " ", end.code, " ", end.message, "\n");
+}
+
 int main(int argc, char **argv) {
     if (argc < 3) return Known();
     auto fine = 0, all = 0;
@@ -340,11 +361,13 @@ int main(int argc, char **argv) {
             auto m = good;
             for (auto k = r.Below(3); k >= 0; k--) r.Damage(m);
             auto s = Said(m);
-            // What is right can be printed and read, and is still right.
+            // What is right can be printed and read, is still right, and does
+            // the same.
             if (s.empty()) {
                 fine++;
                 auto again = ReadModule(PrintModule(m));
                 if (auto t = Said(again); !t.empty()) { printf("FAIL %s, seed %d:\n%s", argv[i], n, t.c_str()); return 1; }
+                if (auto a = Ran(m), b = Ran(again); a != b) { printf("FAIL %s, seed %d:\n%sand\n%s", argv[i], n, a.c_str(), b.c_str()); return 1; }
             }
             PrintModule(m, true);
             all++;

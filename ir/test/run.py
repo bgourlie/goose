@@ -11,7 +11,13 @@ HIR gives the message and line expected.
 
 Verifier: it finds nothing in programs/, and what wrong.py says in the programs
 there. goose-ir-shape, which must lie beside goose-ir, tests it on what cannot
-be written as text."""
+be written as text.
+
+Interpreter: each of programs/ gives what its .out holds, which is what the
+program prints, then its error and its exit code unless that is 0. runs.py has
+small programs with what they print and how they end. And goose-ir-shape runs
+what the verifier lets through, and expects the same from it when it has been
+printed and read."""
 import argparse
 import re
 import subprocess
@@ -20,6 +26,7 @@ from concurrent.futures import ThreadPoolExecutor
 from itertools import zip_longest
 from pathlib import Path
 
+import runs
 from wrong import FLOW, OTHERS, RIGHT, TYPES
 
 HERE = Path(__file__).resolve().parent
@@ -194,6 +201,30 @@ def main():
         got = ir("verify", path)
         return None if got == (0, "", "") else f"got: {got}"
 
+    def outputs(path):
+        code, out, err = ir("run", path)
+        got = out + err + (f"exit code {code}\n" if code else "")
+        return differ(path.with_suffix(".out").read_text(encoding="utf-8").splitlines(), got.splitlines())
+
+    def run(text):
+        return ir("run", "-", text=runs.HEAD + (text if text.startswith("fn ") else f"fn main() {{ {text} }}") + runs.OTHERS)
+
+    def ends(text, out, end):
+        want = (1, out, end + "\n") if isinstance(end, str) else (end or 0, out, "")
+        got = run(text)
+        return None if got == want else f"expected: {want}\n     got: {got}"
+
+    def stops(text, code, message):
+        got = run(text)
+        return None if got == (code, "", message + "\n") else f"expected: {code} {message}\n     got: {got}"
+
+    def mistaken(text, where, message):
+        line = re.search(r" !(\d+)$", where)
+        code, out, err = run(text)
+        got = re.sub(r"^mistake: in \w+", "", err)
+        want = (f", a.goose:{line[1]}" if line else "") + f": {where}: {message}\n"
+        return None if (code, out, got) == (2, "", want) else f"expected: {want}     got: {code} {out} {err}"
+
     def shape(*args):
         r = subprocess.run([shapes, *args], capture_output=True, text=True, timeout=60)
         return None if r.returncode == 0 else f"exit code {r.returncode}: {r.stdout}{r.stderr}"
@@ -206,6 +237,10 @@ def main():
     jobs += [("verify " + p.name, verified, (p,)) for p in programs]
     jobs += [(text, verify, (text, where, message)) for text, where, message in TYPES + FLOW]
     jobs += [(text, verify, (text,)) for text in RIGHT]
+    jobs += [("run " + p.name, outputs, (p,)) for p in programs]
+    jobs += [(text, ends, (text, out, end)) for text, out, end in runs.RESULTS]
+    jobs += [(text, stops, (text, code, message)) for text, code, message in runs.ENDS]
+    jobs += [(text, mistaken, (text, where, message)) for text, where, message in runs.MISTAKES]
     jobs += [("modules damaged in known ways", shape, ()), ("modules damaged at random", shape, ("300", *programs))]
     with ThreadPoolExecutor() as pool:
         results = list(pool.map(lambda j: j[1](*j[2]), jobs))
