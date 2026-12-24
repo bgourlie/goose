@@ -38,8 +38,10 @@
 
 </details>
 
-This is a proposal, written in December 2026. Nothing in it is implemented.
-The IR syntax is a placeholder, chosen to be readable here.
+This is a proposal, written in December 2026. Its first stage is being built in
+[ir/](../../ir). [The HIR reference](../../ir/README.md) says what HIR consists of
+now, and what each operation means. Only the MIR syntax here is still a
+placeholder.
 
 ## 0. Summary
 
@@ -131,10 +133,10 @@ parse, resolve, type check
 
 | | HIR | MIR |
 |---|---|---|
-| A push | `push %out, %x` | store at the top, move the top, add one to the count |
+| A push | `push %out.*, %x` | store at the top, move the top, add one to the count |
 | Data stacks | named by what owns them | numbered |
 | `defer` | attached to its scope | written out at every exit |
-| An exit during construction | implied by the open destination | explicit resets |
+| An exit during construction | implied by the region it leaves | explicit resets |
 | `simd for` | one operation | lane and mask operations, and a scalar tail |
 | Fields and elements | typed paths | typed paths |
 
@@ -147,14 +149,17 @@ of data structures, and the way from HIR to MIR is a series of small steps.
 Each removes one kind of operation:
 
 1. write `defer` bodies out at every exit;
-2. turn destinations into stack operations, and exits during construction into
+2. turn building into stack operations, and exits during construction into
    resets;
 3. outline `par for` bodies, and turn `simd for` into lanes;
 4. number the stacks;
 5. optionally, cache stack tops and hoist views.
 
 The order is a first guess. HIR is the contract before the first step, and MIR
-is the contract after the last required one.
+is the contract after the last required one. The first two steps both depend on
+what an exit does and when: which value is complete, what is dropped, which
+defers run. They must share one description of it, or a defer could end up on
+the wrong side of a dropped value.
 
 * **Each step can be checked by itself.** The verifier and the interpreter
   run before and after it, so a mistake points at one step. A single large
@@ -213,21 +218,21 @@ from the structure when needed, and never stored as a second form**. It is
 shared code, so that `return … from`, early exits and coroutine resumes are
 handled in one place rather than in each analysis.
 
-Values come in two kinds:
+What an operation works on is of two kinds:
 
-* **Temporaries**, each assigned once (`%x`).
-* **Mutable scalar locals**, read and written by `load` and `store`.
-
-A local that a nested function captures is neither. Another function can write
-it, so it is storage, and the `call` lists what it hands over.
+* **Values** (`%x`), each given once.
+* **Storage** (`@x`), read and written by `load` and `store`: every local,
+  whatever its type. A reference to one, or a nested function that captures it,
+  can lead another function to it. For a captured one, the `call` lists what it
+  hands over.
 
 Constructs can produce values, as they do in the language:
 
 ```
 %v = if %cond -> i64 {
-  produce %a
+    produce %a
 } else {
-  return 0            ; leaves the function, so it produces nothing
+    return 0:i64      // leaves the function, so it produces nothing
 }
 ```
 
@@ -256,61 +261,95 @@ r.push(change());      // pushes to a: r was read before change() ran
 ```
 
 ```
-%recv = load r
-%e    = call change()
-push %recv, %e
+%recv = load @r
+%e = call change() with @r, @b
+push %recv.*, %e
 ```
 
 The order is visible in the IR, so nothing downstream has to know the rule.
 Today codegen implements it and BCE models it separately.
 
-Some constructs take a path on purpose. A `for` over an array reads the path
+This holds for every operation but one, because **finding a place reads no
+memory**: a place may go through a reference only as its first step, from a
+value.
+
+**An index carries the length it was checked against**, as a claim beside the
+check, which is an operation of its own:
+
+```
+%n = len @a
+%i = call next()
+check.bounds %i, %n
+%v = load @a[%i < %n]
+```
+
+Goose takes the length before the index runs, so `a[{ a.push(9); 1 }]` must
+abort for an array of one element, although that element exists by the time it
+is read. If a pass removes the check wrongly, the claim still fails in the
+interpreter. The claim does not catch everything: in `a[i] = if c { return; }
+else { 7 }`, the check comes before the return and the store after it. While
+such a pass is tested, it must leave an assertion where the check was.
+
+The exception takes a path on purpose. A `for` over an array reads the path
 and the length again at every iteration: pushes in the body extend the loop,
 and rebinding a reference on the path continues it in the other array at the
-next index. So HIR's `for` takes a place, not a value. A counted loop is a
-different operation, which a lowering step may choose when nothing in the body
-can change the path or the length.
+next index. So HIR's `for` takes a path, or a slice, whose length is its own. A
+counted loop is a different operation, which a lowering step may choose when
+nothing in the body can change the path or the length.
+
+An index on such a path would have to be checked again whenever a reference
+before it changes. That check would be hidden inside the `for`, so HIR has such
+a path only into arrays of a fixed size: the few loops that need another are
+written with a plain `loop`, where the check can be seen and removed.
 
 ### 4.4 Destinations
 
 Variable-size and resizable data is never a temporary. It is built front to
-back into a **destination**, which is an operand. So are fixed-size aggregates
-that contain relative references, whose links depend on where they lie. This
-is the guarantee of [spec §4.3](../goose_spec.md#43-the-in-place-construction-guarantee)
-expressed as an operation:
+back into a **destination**. So are fixed-size aggregates that contain relative
+references, whose links depend on where they lie. This is the guarantee of
+[spec §4.3](../goose_spec.md#43-the-in-place-construction-guarantee) expressed
+as a region:
 
 ```
-%d = open slot x : i64[]       ; or: open elements of %array
-write %d, %a
-call f() into %d               ; the callee builds straight into it
-close %d
+build init @x as $d {
+    write $d, %a
+    call f() into $d           // the callee builds straight into it
+}
 ```
 
-`open` says what kind of destination it is:
+The region says what kind of destination it is:
 
-* one whole value;
+* the contents of a new local;
 * a run of elements added to an array;
 * the new contents of an existing array, for a whole assignment;
-* the function's own result or, for a `return … from`, the target's.
+* a result of the function or, for a `return … from`, of the target.
 
 It also covers what a type's layout needs, such as reserving a length prefix
 and filling it in at the end, which may move the bytes already written.
 
-The hard part is an exit in the middle. A destination is therefore in one of
-three states, and the verifier tracks which:
+The hard part is an exit in the middle. One rule covers it: **what a region has
+built is its own until its end is reached. An exit that leaves the region drops
+that, and does nothing else.** An earlier version of this design had operations
+to open and close a destination, and a verifier to match them up. With a region,
+the two cannot come apart.
 
-| State | Meaning |
-|---|---|
-| open | being written; nothing may read it |
-| closed | complete, and an ordinary value from here on |
-| abandoned | an exit left before `close`; what was written cannot be read |
+In `return [1, if c { return [7, 8, 9]; } else { 2 }]`, the inner `return` builds
+its own result, inside the region of the outer one. Leaving that region drops
+only what the outer one had, so the inner result stands.
 
-An abandoned destination can be opened again. In
-`return [1, if c { return [7, 8, 9]; } else { 2 }]`, the inner `return` gives
-up the outer value and builds its own in the same place.
+**A `return` owns the results built for it.** It is a region as well, and
+leaving it by another exit drops its results even if they were finished:
 
-What abandoning does depends on the destination. For a whole assignment to an
-array, the array is left empty, and it is empty *before* any `defer` runs:
+```goose
+fn f(c: bool) -> i64[>..], i64 { return [1], if c { return [7, 8], 9; } else { 2 }; }
+```
+
+The outer `[1]` is finished when the inner `return` runs, and must not survive
+it. Nor may a result that a `return … from` has finished survive if that
+return is then given up by a plain one, further in.
+
+For a whole assignment, the array is emptied when the region is entered. So
+after an exit it is empty, *before* any `defer` outside the region runs:
 
 ```goose
 fn show(xs: i64[>..]&) { print(xs.len, " ", xs); }
@@ -438,6 +477,10 @@ contract, not of one tool.
 * **Storage is bytes in the language's own layout**, with an identity.
   Programs can see the bytes, through `to_bytes`, byte views and coroutine
   frames.
+* **A new local gets a new identity each time its declaration runs**, in every
+  iteration and every recursive call. A value may be used after the scope it
+  comes from; storage ends with its scope. So a reference can outlive what it
+  refers to in HIR, and finding that is the interpreter's job.
 * **A reference is an identity and a position in it.** The identity exists
   only for checking. It is not in the bytes.
 * **Each kind of storage has a stated end**: a local's scope, a statement's
@@ -460,12 +503,17 @@ computed over the whole program.
   destination, the stack behind a reference parameter, the channel of a
   `return … from`. Whether two of those are the same can be a run-time
   question.
-* **Every exit is written out.** The returned value is built first, behind any
-  partial contents of its destination, and moved down over them. Then, from the
-  innermost scope outward, any abandoned assignment is reset, and that scope's
-  defers run and its stacks are released in the reverse of the order they were
-  set up. A `return … from` differs in one way: its value is moved into place
-  in the target function, after the defers of the functions in between.
+* **Every exit is written out.** The returned value is completed first, behind
+  any partial contents of its destination. That is not yet its delivery. From
+  the innermost scope outward, any abandoned assignment is reset, and that
+  scope's defers run and its stacks are released in the reverse of the order
+  they were set up. The value is moved down over the abandoned contents before
+  those defers, or for a `return … from` in the target function, after the
+  defers of the functions in between.
+* **Results are placed.** HIR says that a returned local is copied into the
+  result. This level decides where the spec's guarantee applies
+  ([§7.3](../goose_spec.md#73-return-values-and-result-placement)), and the
+  local is built in the result's place to begin with.
 * **`return … from`** becomes the check after each call it can pass through.
 * **`par for` bodies** become functions of their own, and **`simd for`**
   becomes lane and mask operations.
@@ -529,18 +577,18 @@ fn main() {
 **HIR.** One operation per thing the source does:
 
 ```
-fn fill(%out: ref i64[>..], %xs: slice i64, %limit: i64) -> i64
-  roots %out: class 0, exact;  %xs: class 1
-{
-  scope {
-    defer { push %out, -1 }
-    for %x in place %xs {  ; no bounds check: the loop supplies the index
-      %over = gt.i64 %x, %limit
-      if %over { return %x }
-      push %out, %x
+fn fill(%out: i64[>..]&, %xs: i64[:], %limit: i64) -> i64 {
+    defer {
+        push %out.*, -1:i64
     }
-    return 0
-  }
+    for %x in %xs {              // no bounds check: the loop supplies the index
+        %over = gt %x, %limit
+        if %over {
+            return %x
+        }
+        push %out.*, %x
+    }
+    return 0:i64
 }
 ```
 
@@ -611,9 +659,11 @@ At every point in the chain:
 
 HIR:
 
-* every destination that is opened is closed or abandoned on every path;
-* nothing reads a destination while it is open, and an array does not shrink
-  while elements are being added to it.
+* what is being built is written only inside its region, and every result of a
+  `return` has been built exactly once when the return completes;
+* an array neither grows nor shrinks while elements are being built behind it,
+  where that can be told without running the program;
+* every block that must give a value, or end the function, does.
 
 MIR:
 
@@ -689,9 +739,9 @@ branches with a constant condition is a smaller step to take first.
 that `goose` itself does not change ([10.1](#101-where-the-code-lives)).
 
 * Features: integers and booleans, locals, control flow, calls and captured
-  variables, references and slices, grow-only arrays of fixed-size elements
-  (returning them included), whole assignment, `defer`, `return … from`, and
-  `print` of these with constant strings.
+  variables, references and slices, fixed-size arrays, grow-only arrays of
+  fixed-size elements (returning them included), whole assignment, `defer`,
+  `return … from`, and `print` of these with constant strings.
 * Roots are those already on the tree. Roots on temporaries come later, with
   the first pass that needs them.
 * The text form can be read back in. Tests with deliberately wrong IR need it.
@@ -897,10 +947,16 @@ generation.
 7. **How do results of an analysis on HIR reach a pass on MIR?** BCE decides
    today which views to hoist and which loops to restate. Those facts have to
    survive the lowering steps, or be worked out again after them.
-8. **Where are named results decided?** The spec guarantees that some returned
-   locals are built in the caller's destination. Codegen finds them on the
-   optimized body. In HIR they could be a plain return, a lowering decision, or
-   part of the local's declaration.
+8. **How does the lowering find named results?** The spec guarantees that some
+   returned locals are built in the caller's destination. HIR only copies such
+   a local into the result, since saying more would often be wrong: in
+   `return a, a.len`, the copy is not the last use of `a`. The lowering has to
+   work out when the guarantee applies, as codegen does today on the optimized
+   body. A copy also loses the local's identity, which matters once a result can
+   refer to itself: by relative references inside it, or in `return a[..], a`,
+   which [§9.2](../goose_spec.md#92-roots-and-the-depth-check) allows and the
+   compiler refuses today. HIR will then need to say "this local becomes the
+   result", for those locals where that is known to hold.
 9. **Who keeps the translation up to date** as the language changes, and should
    the interpreter comparison block a merge? Skipping programs with unknown
    features keeps new work from breaking it, but coverage would then fall
@@ -908,23 +964,29 @@ generation.
 
 ## Appendix A: draft operations
 
-A starting list to argue with, not a final set.
-
-**HIR**
+**HIR**'s operations are in [its reference](../../ir/README.md#operations). Later
+stages add to them:
 
 | Group | Operations |
 |---|---|
-| Control | `scope`, `defer`, `if`, `switch`, `for` (over a place), `for_count`, `loop`, `produce`, `break`, `continue`, `return`, `return_from`, `suspend` |
-| Parallel | `par_for`, `simd_for` |
-| Scalars | arithmetic, comparison and conversion, each with its width and overflow rule |
-| Checks | `check bounds`, `check slice`, `check range`, `check divisor`, `check assert`, … each deletable once proven |
-| Places | `local`, `captured`, `constant`, `load`, `store`, `ref`, `slice`, `len`, `copy_temp` |
-| Destinations | `open` (value, elements, whole assignment, own result, target's result), `write`, `close` |
-| Arrays | `push`, `append`, `shrink` |
-| Calls | `call` and `call … into`, each with the variables it hands to a nested function, `print`, `format`, `spawn` |
+| Control | `switch`, `suspend`, `par for`, `simd for` |
+| Places | fields, constants |
+| Building | one element of an array, a field, `format` |
+| Calls | `spawn` |
+
+Some of those need more than a new operation:
+
+* Finding a field that follows a variable-size one reads memory, so it has to
+  be an operation that gives a location.
+* `format` appends as it goes, so that an exit leaves the text so far. It cannot
+  follow the rule of the other regions.
+* A function whose result is appended to an array builds elements, not a whole
+  value. If it returns another call's result, it passes that request on.
+* Roots belong on values and storage of any type, not only on references: an
+  array may hold slices.
 
 **MIR** keeps the control, scalar, check, place and call operations, except
-`defer`, `return_from`, `for` over a place and the parallel loops. It replaces
+`defer`, `return from`, `for` over a path and the parallel loops. It replaces
 the rest with:
 
 | Group | Operations |
@@ -969,11 +1031,11 @@ A temporary may be folded into its only use when all of these hold:
 The second rule is the easy one to get wrong. In
 
 ```
-%a = load x
-%b = add.i64 %a, 1
-store x, 5
-use %b
+%a = load @x
+%b = add %a, 1:i64
+store @x, 5:i64
+call f(%b)
 ```
 
 `%a` may be folded into `%b`, and `%b` looks like pure arithmetic, but it now
-reads `x` and may not move past the store.
+reads `@x` and may not move past the store.

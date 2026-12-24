@@ -1,0 +1,151 @@
+// loops.goose.
+module debug
+file 0 "loops.goose"
+
+fn main() !2 {
+    local @a: i64[>..] !3
+    build init @a as $a !3 {
+        write $a, 1:i64
+        write $a, 2:i64
+        write $a, 3:i64
+    }
+    // The length is read before every iteration, so the push adds one.
+    for %x, %i in @a !4 {
+        %two = eq %x, 2:i64
+        if %two !5 {
+            %v = add 10:i64, %i !5
+            push @a, %v !5
+        }
+        print as $l1 !6 {
+            render $l1, %x
+        }
+    }
+    for ref %e in @a !8 {
+        %old = load %e.*
+        %new = mul %old, 2:i64 !8
+        store %e.*, %new
+    }
+    print as $l2 !9 {
+        render $l2, @a
+    }
+    local @n: i64 !10
+    store @n, 0:i64 !10
+    // From 4 up to 0: no iterations.
+    %lo = len @a !11
+    %hi = load @n !11
+    count %i2 = %lo, %hi !11 {
+        %n1 = load @n
+        %n2 = add %n1, %i2 !11
+        store @n, %n2
+    }
+    // A while is a loop that begins with its condition.
+    loop :while !12 {
+        %n3 = load @n
+        %less = lt %n3, 5:i64
+        if %less !12 {
+        } else {
+            break :while
+        }
+        %n4 = load @n !13
+        %n5 = add %n4, 1:i64 !13
+        store @n, %n5 !13
+        %n6 = load @n
+        %rem = mod %n6, 2:i64
+        %even = eq %rem, 0:i64
+        if %even !14 {
+            continue :while
+        }
+        print as $l3 !15 {
+            render $l3, "odd "
+            %n7 = load @n
+            render $l3, %n7
+        }
+    }
+    local @b: i64[>..] !17
+    build init @b as $b !17 {
+        write $b, 100:i64
+        write $b, 200:i64
+        write $b, 300:i64
+    }
+    local @r: i64[>..]& !18
+    %ra = ref @a !18
+    store @r, %ra !18
+    // The path starts at storage, so each iteration follows the reference that
+    // is there then, at the next index.
+    for %x2 in @r.* !19 {
+        print as $l4 !19 {
+            render $l4, "r "
+            render $l4, %x2
+        }
+        %rb = ref @b !19
+        store @r, %rb !19
+    }
+    %len = len @a !20
+    check.slice 1:i64, 3:i64, %len !20
+    %s = slice @a, 1:i64, 3:i64, %len !20
+    // A slice is a value, so this walks the two elements it had.
+    for %x3 in %s !21 {
+        push @a, %x3 !21
+    }
+    %v2 = loop :down -> i64 !22 {
+        %m1 = load @n !22
+        %m2 = sub %m1, 1:i64 !22
+        store @n, %m2 !22
+        %m3 = load @n
+        %low = lt %m3, 2:i64
+        if %low !22 {
+            %m4 = load @n
+            %m5 = mul %m4, 7:i64 !22
+            break :down, %m5
+        }
+    }
+    print as $l5 !23 {
+        render $l5, @a
+        render $l5, " "
+        render $l5, %v2
+    }
+    local @rows: i64[>..]&[>..] !24
+    build init @rows as $rows !24 {
+        %r1 = ref @a
+        write $rows, %r1
+        %r2 = ref @b
+        write $rows, %r2
+    }
+    local @short: i64[>..]&[>..] !25
+    build init @short as $short !25 {
+        %r3 = ref @b
+        write $short, %r3
+    }
+    local @q: i64[>..]&[>..]& !26
+    %qr = ref @rows !26
+    store @q, %qr !26
+    // for x in q[1]: the index is checked again wherever `q` leads, which a
+    // path cannot say.
+    scope !27 {
+        local @at: i64
+        store @at, 0:i64
+        loop :q !27 {
+            %q1 = load @q !27
+            %nq = len %q1.* !27
+            check.bounds 1:i64, %nq !27
+            %row = load %q1.*[1:i64 < %nq] !27
+            %k = load @at
+            %nr = len %row.* !27
+            %more = lt %k, %nr
+            if %more !27 {
+            } else {
+                break :q
+            }
+            %x4 = load %row.*[%k < %nr] !27
+            print as $l6 !27 {
+                render $l6, "q "
+                render $l6, %x4
+            }
+            %qs = ref @short !27
+            store @q, %qs !27
+            %k2 = add %k, 1:i64 !27
+            store @at, %k2
+        }
+    }
+    return
+}

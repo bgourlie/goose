@@ -1,0 +1,191 @@
+// integers.goose, in a release build: overflow wraps, and a conversion takes the
+// low bits.
+module release
+file 0 "integers.goose"
+
+fn main() !4 {
+    local @a: i64[4] !5
+    build init @a as $a !5 {
+        write $a, -7:i64
+        write $a, 3:i64
+        write $a, -9223372036854775808:i64
+        write $a, -1:i64
+    }
+    local @b: i8[4] !6
+    build init @b as $b !6 {
+        write $b, 127:i8
+        write $b, 1:i8
+        write $b, -128:i8
+        write $b, -1:i8
+    }
+    local @c: u8[4] !7
+    build init @c as $c !7 {
+        write $c, 200:u8
+        write $c, 100:u8
+        write $c, 255:u8
+        write $c, 7:u8
+    }
+    print as $l8 !8 {
+        %a0_8_1 = load @a[0:i64 < 4:i64]
+        %a1_8_2 = load @a[1:i64 < 4:i64]
+        check.divisor %a1_8_2 !8
+        %r8_0 = div %a0_8_1, %a1_8_2 !8
+        render $l8, %r8_0
+        render $l8, " "
+        %a0_8_3 = load @a[0:i64 < 4:i64]
+        %a1_8_4 = load @a[1:i64 < 4:i64]
+        check.divisor %a1_8_4 !8
+        %r8_1 = mod %a0_8_3, %a1_8_4 !8
+        render $l8, %r8_1
+        render $l8, " "
+        %a1_8_5 = load @a[1:i64 < 4:i64]
+        %a3_8_6 = load @a[3:i64 < 4:i64]
+        check.divisor %a3_8_6 !8
+        %r8_2 = mod %a1_8_5, %a3_8_6 !8
+        render $l8, %r8_2
+        render $l8, " "
+        %a2_8_7 = load @a[2:i64 < 4:i64]
+        %a3_8_8 = load @a[3:i64 < 4:i64]
+        check.divisor %a3_8_8 !8
+        %r8_3 = mod %a2_8_7, %a3_8_8 !8
+        render $l8, %r8_3
+    }
+    print as $l9 !9 {
+        %b0_9_1 = load @b[0:i64 < 4:i64]
+        %b1_9_2 = load @b[1:i64 < 4:i64]
+        %r9_0 = add %b0_9_1, %b1_9_2 !9
+        render $l9, %r9_0
+        render $l9, " "
+        %b2_9_3 = load @b[2:i64 < 4:i64]
+        %b1_9_4 = load @b[1:i64 < 4:i64]
+        %r9_1 = sub %b2_9_3, %b1_9_4 !9
+        render $l9, %r9_1
+        render $l9, " "
+        %b2_9_5 = load @b[2:i64 < 4:i64]
+        %b3_9_6 = load @b[3:i64 < 4:i64]
+        %r9_2 = mul %b2_9_5, %b3_9_6 !9
+        render $l9, %r9_2
+        render $l9, " "
+        %b2_9_7 = load @b[2:i64 < 4:i64]
+        %r9_3 = neg %b2_9_7 !9
+        render $l9, %r9_3
+        render $l9, " "
+        %b2_9_8 = load @b[2:i64 < 4:i64]
+        %b3_9_9 = load @b[3:i64 < 4:i64]
+        check.divisor %b3_9_9 !9
+        %r9_4 = div %b2_9_8, %b3_9_9 !9
+        render $l9, %r9_4
+    }
+    print as $l10 !10 {
+        %c0_10_1 = load @c[0:i64 < 4:i64]
+        %c1_10_2 = load @c[1:i64 < 4:i64]
+        %r10_0 = add %c0_10_1, %c1_10_2 !10
+        render $l10, %r10_0
+        render $l10, " "
+        %c1_10_3 = load @c[1:i64 < 4:i64]
+        %c0_10_4 = load @c[0:i64 < 4:i64]
+        %r10_1 = sub %c1_10_3, %c0_10_4 !10
+        render $l10, %r10_1
+        render $l10, " "
+        %c0_10_5 = load @c[0:i64 < 4:i64]
+        %c1_10_6 = load @c[1:i64 < 4:i64]
+        %r10_2 = mul %c0_10_5, %c1_10_6 !10
+        render $l10, %r10_2
+        render $l10, " "
+        %c3_10_7 = load @c[3:i64 < 4:i64]
+        %r10_3 = inv %c3_10_7 !10
+        render $l10, %r10_3
+        render $l10, " "
+        %b1_10_8 = load @b[1:i64 < 4:i64]
+        %r10_4 = inv %b1_10_8 !10
+        render $l10, %r10_4
+    }
+    print as $l11 !11 {
+        %a0_11_1 = load @a[0:i64 < 4:i64]
+        %a1_11_2 = load @a[1:i64 < 4:i64]
+        %r11_0 = shr %a0_11_1, %a1_11_2 !11
+        render $l11, %r11_0
+        render $l11, " "
+        %c0_11_3 = load @c[0:i64 < 4:i64]
+        %a1_11_4 = load @a[1:i64 < 4:i64]
+        %r11_1 = shr %c0_11_3, %a1_11_4 !11
+        render $l11, %r11_1
+        render $l11, " "
+        %b0_11_5 = load @b[0:i64 < 4:i64]
+        %c3_11_6 = load @c[3:i64 < 4:i64]
+        %r11_2 = shl %b0_11_5, %c3_11_6 !11
+        render $l11, %r11_2
+        render $l11, " "
+        %a1_11_7 = load @a[1:i64 < 4:i64]
+        %c2_11_8 = load @c[2:i64 < 4:i64]
+        %r11_3 = shl %a1_11_7, %c2_11_8 !11
+        render $l11, %r11_3
+    }
+    print as $l12 !12 {
+        %c0_12_1 = load @c[0:i64 < 4:i64]
+        %c1_12_2 = load @c[1:i64 < 4:i64]
+        %r12_0 = and %c0_12_1, %c1_12_2 !12
+        render $l12, %r12_0
+        render $l12, " "
+        %c0_12_3 = load @c[0:i64 < 4:i64]
+        %c1_12_4 = load @c[1:i64 < 4:i64]
+        %r12_1 = or %c0_12_3, %c1_12_4 !12
+        render $l12, %r12_1
+        render $l12, " "
+        %c0_12_5 = load @c[0:i64 < 4:i64]
+        %c1_12_6 = load @c[1:i64 < 4:i64]
+        %r12_2 = xor %c0_12_5, %c1_12_6 !12
+        render $l12, %r12_2
+    }
+    print as $l13 !13 {
+        %a0_13_1 = load @a[0:i64 < 4:i64]
+        %a1_13_2 = load @a[1:i64 < 4:i64]
+        %r13_0 = lt %a0_13_1, %a1_13_2 !13
+        render $l13, %r13_0
+        render $l13, " "
+        %a0_13_3 = load @a[0:i64 < 4:i64]
+        %a0_13_4 = load @a[0:i64 < 4:i64]
+        %r13_1 = le %a0_13_3, %a0_13_4 !13
+        render $l13, %r13_1
+        render $l13, " "
+        %c0_13_5 = load @c[0:i64 < 4:i64]
+        %c1_13_6 = load @c[1:i64 < 4:i64]
+        %r13_2 = gt %c0_13_5, %c1_13_6 !13
+        render $l13, %r13_2
+        render $l13, " "
+        %c1_13_7 = load @c[1:i64 < 4:i64]
+        %c0_13_8 = load @c[0:i64 < 4:i64]
+        %r13_3 = ge %c1_13_7, %c0_13_8 !13
+        render $l13, %r13_3
+        render $l13, " "
+        %a0_13_9 = load @a[0:i64 < 4:i64]
+        %a0_13_10 = load @a[0:i64 < 4:i64]
+        %r13_4 = eq %a0_13_9, %a0_13_10 !13
+        render $l13, %r13_4
+        render $l13, " "
+        %a0_13_11 = load @a[0:i64 < 4:i64]
+        %a1_13_12 = load @a[1:i64 < 4:i64]
+        %r13_5 = ne %a0_13_11, %a1_13_12 !13
+        render $l13, %r13_5
+    }
+    print as $l14 !14 {
+        %a0_14_1 = load @a[0:i64 < 4:i64]
+        %r14_0 = conv u8, %a0_14_1 !14
+        render $l14, %r14_0
+        render $l14, " "
+        %c0_14_2 = load @c[0:i64 < 4:i64]
+        %r14_1 = wrap i8, %c0_14_2 !14
+        render $l14, %r14_1
+        render $l14, " "
+        %b3_14_3 = load @b[3:i64 < 4:i64]
+        %r14_2 = conv i64, %b3_14_3 !14
+        render $l14, %r14_2
+        render $l14, " "
+        %a0_14_4 = load @a[0:i64 < 4:i64]
+        %a1_14_5 = load @a[1:i64 < 4:i64]
+        %t14_3 = lt %a0_14_4, %a1_14_5
+        %r14_3 = not %t14_3
+        render $l14, %r14_3
+    }
+    return
+}

@@ -1,0 +1,213 @@
+// exits.goose, where the compiler gives other results for some of these (they
+// are its bugs, not choices): the comments have what the spec requires.
+module debug
+file 0 "exits.goose"
+
+// return [1, if c { return [7, 8, 9]; } else { 2 }]: the inner return finishes
+// its own result, then leaves the outer one, whose [1] goes.
+fn nested(%c: bool) -> i64[>..] !2 {
+    return !3 {
+        build result 0 as $outer !3 {
+            write $outer, 1:i64
+            %two = if %c -> i64 !3 {
+                return !3 {
+                    build result 0 as $inner !3 {
+                        write $inner, 7:i64
+                        write $inner, 8:i64
+                        write $inner, 9:i64
+                    }
+                }
+            } else {
+                produce 2:i64
+            }
+            write $outer, %two
+        }
+    }
+}
+
+// return [1], if c { return [7, 8], 9; } else { 2 }: the first result is
+// complete when the inner return replaces it.
+fn pair(%c: bool) -> i64[>..], i64 !5 {
+    return !6 {
+        build result 0 as $outer !6 {
+            write $outer, 1:i64
+        }
+        %second = if %c -> i64 !6 {
+            return !6 {
+                build result 0 as $inner !6 {
+                    write $inner, 7:i64
+                    write $inner, 8:i64
+                }
+                produce 9:i64
+            }
+        } else {
+            produce 2:i64
+        }
+        produce %second
+    }
+}
+
+// return [70], [80, if c { return 5; } else { 2 }] from above: a plain return
+// gives up a long one, with the result that it had already finished.
+fn below(%c: bool) -> i64 !8 {
+    return from above !9 {
+        build result 0 as $a !9 {
+            write $a, 70:i64
+        }
+        build result 1 as $b !9 {
+            write $b, 80:i64
+            %two = if %c -> i64 !9 {
+                return 5:i64 !9
+            } else {
+                produce 2:i64
+            }
+            write $b, %two
+        }
+    }
+}
+
+// return [1, 2], [3, below(c)]
+fn above(%c: bool) -> i64[>..], i64[>..] !11 {
+    return !12 {
+        build result 0 as $a !12 {
+            write $a, 1:i64
+            write $a, 2:i64
+        }
+        build result 1 as $b !12 {
+            write $b, 3:i64
+            %n = call below(%c) !12
+            write $b, %n
+        }
+    }
+}
+
+// return [1, block { return [7, if c { break 5; } else { 8 }]; }, 6]: the break
+// gives up the inner return, and the outer one goes on.
+fn back(%c: bool) -> i64[>..] !14 {
+    return !15 {
+        build result 0 as $outer !15 {
+            write $outer, 1:i64
+            %five = block :b -> i64 !15 {
+                return !15 {
+                    build result 0 as $inner !15 {
+                        write $inner, 7:i64
+                        %eight = if %c -> i64 !15 {
+                            break :b, 5:i64
+                        } else {
+                            produce 8:i64
+                        }
+                        write $inner, %eight
+                    }
+                }
+            }
+            write $outer, %five
+            write $outer, 6:i64
+        }
+    }
+}
+
+// let v: i64[>..] = loop { k++; break [k, if k < 3 { continue; } else { 99 }]; }
+fn again() -> i64[>..] !17 {
+    local @k: i64 !18
+    store @k, 0:i64 !18
+    local @v: i64[>..] !19
+    loop :l !19 {
+        %k0 = load @k !19
+        %k1 = add %k0, 1:i64 !19
+        store @k, %k1 !19
+        build init @v as $v !19 {
+            %k2 = load @k !19
+            write $v, %k2
+            %k3 = load @k !19
+            %less = lt %k3, 3:i64
+            %last = if %less -> i64 !19 {
+                continue :l
+            } else {
+                produce 99:i64
+            }
+            write $v, %last
+        }
+        break :l
+    }
+    return !20 {
+        build result 0 as $r !20 {
+            copy $r, @v !20
+        }
+    }
+}
+
+fn main() !22 {
+    scope !23 {
+        local @t: i64[>..]
+        local @f: i64[>..]
+        print as $l1 !23 {
+            build init @t as $t !23 {
+                call nested(true) into $t !23
+            }
+            render $l1, @t
+            render $l1, " "
+            build init @f as $f !23 {
+                call nested(false) into $f !23
+            }
+            render $l1, @f
+        }
+    }
+    local @a: i64[>..] !24
+    build init @a as $a !24 {
+        %b = call pair(true) into $a !24
+    }
+    print as $l2 !25 {
+        render $l2, @a
+        render $l2, " "
+        render $l2, %b
+    }
+    local @p: i64[>..] !26
+    local @q: i64[>..] !26
+    build init @p as $p !26 {
+        build init @q as $q !26 {
+            call above(true) into $p, $q !26
+        }
+    }
+    print as $l3 !27 {
+        render $l3, @p
+        render $l3, " "
+        render $l3, @q
+    }
+    local @r: i64[>..] !28
+    local @s: i64[>..] !28
+    build init @r as $r !28 {
+        build init @s as $s !28 {
+            call above(false) into $r, $s !28
+        }
+    }
+    print as $l4 !29 {
+        render $l4, @r
+        render $l4, " "
+        render $l4, @s
+    }
+    scope !30 {
+        local @t2: i64[>..]
+        local @f2: i64[>..]
+        print as $l5 !30 {
+            build init @t2 as $t2 !30 {
+                call back(true) into $t2 !30
+            }
+            render $l5, @t2
+            render $l5, " "
+            build init @f2 as $f2 !30 {
+                call back(false) into $f2 !30
+            }
+            render $l5, @f2
+        }
+    }
+    scope !31 {
+        local @v: i64[>..]
+        build init @v as $v !31 {
+            call again() into $v !31
+        }
+        print as $l6 !31 {
+            render $l6, @v
+        }
+    }
+    return
+}

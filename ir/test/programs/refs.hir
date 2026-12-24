@@ -1,0 +1,122 @@
+// refs.goose.
+module debug
+file 0 "refs.goose"
+
+// xs[..^k]: the end is computed unsigned, so that no k can overflow, and the
+// slice check refuses the ends that are out of range.
+fn ends(%xs: i64[:], %k: i64) -> i64[:] !2 {
+    %n = len %xs !2
+    %n1 = wrap u64, %n !2
+    %k1 = wrap u64, %k !2
+    %hi1 = sub %n1, %k1 !2
+    %hi = wrap i64, %hi1 !2
+    check.slice 0:i64, %hi, %n !2
+    %s = slice %xs, 0:i64, %hi, %n !2
+    return %s !2
+}
+
+fn main() !3 {
+    local @x: i64 !4
+    store @x, 1:i64 !4
+    local @y: i64 !5
+    store @y, 1:i64 !5
+    local @r: i64& !6
+    %rx = ref @x !6
+    store @r, %rx !6
+    %s = ref @y !7
+    print as $l1 !8 {
+        %r1 = load @r
+        %same1 = eq %r1, %s
+        render $l1, %same1
+        render $l1, " "
+        %r2 = load @r
+        %rx2 = ref @x
+        %same2 = eq %r2, %rx2
+        render $l1, %same2
+        render $l1, " "
+        %r3 = load @r
+        %same3 = ne %r3, %s
+        render $l1, %same3
+    }
+    %r4 = load @r !9
+    store %r4.*, 5:i64 !9
+    %ry = ref @y !10
+    store @r, %ry !10
+    %r5 = load @r !11
+    %old = load %r5.* !11
+    %new = add %old, 10:i64 !11
+    store %r5.*, %new !11
+    print as $l2 !12 {
+        %x1 = load @x
+        render $l2, %x1
+        render $l2, " "
+        %y1 = load @y
+        render $l2, %y1
+    }
+    local @a: i64[>..] !13
+    build init @a as $a !13 {
+        write $a, 1:i64
+        write $a, 2:i64
+        write $a, 3:i64
+        write $a, 4:i64
+    }
+    %n1 = len @a !14
+    check.bounds 2:i64, %n1 !14
+    %e = ref @a[2:i64 < %n1] !14
+    // The destination is settled first, then the right side runs.
+    %n2 = len @a !15
+    check.bounds 0:i64, %n2 !15
+    store %e.*, 30:i64 !15
+    %n3 = len @a !15
+    check.bounds 2:i64, %n3 !15
+    %v = load @a[2:i64 < %n3] !15
+    store @a[0:i64 < %n2], %v !15
+    print as $l3 !16 {
+        render $l3, @a
+        render $l3, " "
+        %n4 = len @a
+        %s1 = slice @a, 0:i64, %n4, %n4
+        %s2 = call ends(%s1, 1:i64) !16
+        render $l3, %s2
+        render $l3, " "
+        %n5 = len @a
+        check.slice 1:i64, %n5, %n5 !16
+        %s3 = slice @a, 1:i64, %n5, %n5
+        %s4 = call ends(%s3, 2:i64) !16
+        render $l3, %s4
+    }
+    local @parts: i64[:][3] !17
+    build init @parts as $parts !17 {
+        %n6 = len @a
+        check.slice 0:i64, 0:i64, %n6 !17
+        %p1 = slice @a, 0:i64, 0:i64, %n6
+        write $parts, %p1
+        %n7 = len @a
+        check.slice 1:i64, 1:i64, %n7 !17
+        %p2 = slice @a, 1:i64, 1:i64, %n7
+        write $parts, %p2
+        %n8 = len @a
+        check.slice 0:i64, 0:i64, %n8 !17
+        %p3 = slice @a, 0:i64, 0:i64, %n8
+        write $parts, %p3
+    }
+    // Slices inside an array compare as views: the first two are both empty, at
+    // different places. (Each side has one element, so no loop is needed.)
+    print as $l4 !18 {
+        %q1 = load @parts[0:i64 < 3:i64]
+        %q2 = load @parts[1:i64 < 3:i64]
+        %same4 = eq %q1, %q2
+        render $l4, %same4
+        render $l4, " "
+        %q3 = load @parts[0:i64 < 3:i64]
+        %q4 = load @parts[2:i64 < 3:i64]
+        %same5 = eq %q3, %q4
+        render $l4, %same5
+    }
+    %last = push @a, 5:i64 !19
+    store %last.*, 50:i64 !20
+    print as $l5 !21 {
+        render $l5, @a
+    }
+    return
+}

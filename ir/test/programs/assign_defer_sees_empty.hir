@@ -1,0 +1,52 @@
+// test/storage/resizable_assign_defer_sees_empty.goose. The assignment empties
+// xs before its value is built, and the return gives the value up, so the
+// deferred call sees an empty array.
+//
+//  2  fn show(xs: i64[>..]&) { print(xs.len, " ", xs); }
+//  3  fn make(stop: bool) {
+//  4      var xs: i64[>..] = [10, 20, 30];
+//  5      let alias .= xs;
+//  6      defer show(alias);
+//  7      xs = [1, if stop { return; } else { 2 }];
+//  8  }
+//  9  fn main() { make(true); }
+module debug
+file 0 "test/storage/resizable_assign_defer_sees_empty.goose"
+
+fn show(%xs: i64[>..]&) !2 {
+    print as $l !2 {
+        %n = len %xs.*
+        render $l, %n
+        render $l, " "
+        render $l, %xs.*
+    }
+    return
+}
+
+fn make(%stop: bool) !3 {
+    local @xs: i64[>..] !4
+    build init @xs as $xs !4 {
+        write $xs, 10:i64
+        write $xs, 20:i64
+        write $xs, 30:i64
+    }
+    %alias = ref @xs !5
+    defer !6 {
+        call show(%alias) !6
+    }
+    build assign @xs as $new !7 {
+        write $new, 1:i64
+        %two = if %stop -> i64 !7 {
+            return !7
+        } else {
+            produce 2:i64
+        }
+        write $new, %two
+    }
+    return
+}
+
+fn main() !9 {
+    call make(true) !9
+    return
+}

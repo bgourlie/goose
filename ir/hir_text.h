@@ -1,0 +1,930 @@
+// Goose IR — HIR's text form: the printer, and the reader that takes it back.
+// ir/README.md describes the form. The two follow the table in hir.h, and write
+// out by hand only the operations with a syntax of their own (flag S).
+//
+// Reading what was printed gives the same program, down to its names, and
+// printing that gives the same text. It numbers operations and blocks afresh,
+// though, so what a pass has kept about them by number does not survive.
+#pragma once
+
+namespace goose::hir {
+
+// ---- Printing ---------------------------------------------------------------
+
+inline void QuotedText(string &s, string_view v) {
+    s += '"';
+    for (auto c : v) {
+        switch (c) {
+            case '\n': s += "\\n"; break;
+            case '\t': s += "\\t"; break;
+            case '\r': s += "\\r"; break;
+            case '\\': s += "\\\\"; break;
+            case '"':  s += "\\\""; break;
+            default:
+                if ((uint8_t)c < 32 || (uint8_t)c >= 127) {
+                    char buf[8];
+                    snprintf(buf, sizeof buf, "\\x%02x", (uint8_t)c);
+                    s += buf;
+                } else {
+                    s += c;
+                }
+        }
+    }
+    s += '"';
+}
+
+// Prints any module, also one that the verifier is about to refuse: what is out
+// of range is a ?.
+struct Printer {
+    const Module &m;
+    const Function *f = nullptr;
+    bool types = false;         // Adds comments: what is defined, with its type, and the
+                                // numbers of operations and blocks.
+    string s;
+
+    template<typename T> static bool Has(const vector<T> &v, int i) { return i >= 0 && (size_t)i < v.size(); }
+
+    void Name(char sigil, int id) {
+        Append(s, sigil);
+        auto &fn = *f;
+        if (sigil == '%' && Has(fn.values, id)) s += fn.values[id].name;
+        else if (sigil == '@' && Has(fn.storage, id)) s += fn.storage[id].name;
+        else if (sigil == '$' && Has(fn.sinks, id)) s += fn.sinks[id].name;
+        else if (sigil == ':' && Has(fn.labels, id)) s += fn.labels[id];
+        else s += '?';
+    }
+    void Callee(int id) { s += Has(m.functions, id) ? m.functions[id].name : "?"; }
+
+    void Print(const Val &v) {
+        if (!v.Immediate()) { Name('%', v.id); return; }
+        auto t = v.type >= 0 && (size_t)v.type < m.types.size() ? m.types[v.type] : Type { T_INT };
+        if (t.kind == T_BOOL) { s += v.bits ? "true" : "false"; return; }
+        if (t.sign) Append(s, (int64_t)v.bits); else Append(s, v.bits);
+        s += ':';
+        TypeText(s, m, v.type);
+    }
+
+    void Print(const Place &p) {
+        Name(p.onvalue ? '%' : '@', p.base);
+        for (auto &st : p.steps) {
+            if (st.kind == S_DEREF) { s += ".*"; continue; }
+            s += '[';
+            Print(st.index);
+            s += " < ";
+            Print(st.limit);
+            s += ']';
+        }
+    }
+
+    void Print(const Operand &o) {
+        if (auto v = get_if<Val>(&o)) Print(*v);
+        else if (auto p = get_if<Place>(&o)) Print(*p);
+        else if (auto l = get_if<StorageRef>(&o)) Name('@', l->id);
+        else if (auto d = get_if<SinkRef>(&o)) Name('$', d->id);
+        else QuotedText(s, get<Text>(o).s);
+    }
+
+    void Position(int pos) {
+        if (pos < 0) return;
+        s += " !";
+        if (!Has(m.positions, pos)) { s += '?'; return; }
+        auto &p = m.positions[pos];
+        if (p.file) Append(s, p.file, ":");
+        Append(s, p.line);
+    }
+
+    void Label(const Op &op) {
+        if (op.label < 0) return;
+        s += ' ';
+        Name(':', op.label);
+    }
+
+    void ValueList(const vector<int> &ids) {
+        for (size_t i = 0; i < ids.size(); i++) {
+            if (i) s += ", ";
+            Name('%', ids[i]);
+        }
+    }
+
+    // Operands from `from` on, after `lead` where there are any.
+    void Operands(const Op &op, size_t from = 0, const char *lead = " ") {
+        for (auto i = from; i < op.args.size(); i++) {
+            s += i == from ? lead : ", ";
+            Print(op.args[i]);
+        }
+    }
+
+    // Not more than so far in, or deep nesting gives text without end.
+    void Line(int ind) { s.append((size_t)min(ind, 40) * 4, ' '); }
+
+    // The comment that ends a line, where it is wanted.
+    void Note(const Op *op, const Block *b) {
+        if (!types) return;
+        s += "  //";
+        if (op) Append(s, " op ", op->id);
+        if (b) Append(s, " block ", b->id);
+        auto sep = ": ";
+        auto Typed = [&](char sigil, int id, TypeId t) {
+            s += sep;
+            sep = ", ";
+            Name(sigil, id);
+            s += ": ";
+            if (sigil == '$' && t < 0) s += "text"; else TypeText(s, m, t);
+        };
+        if (op) for (auto v : op->results) Typed('%', v, Has(f->values, v) ? f->values[v].type : NOTYPE);
+        if (b) for (auto v : b->binders) Typed('%', v, Has(f->values, v) ? f->values[v].type : NOTYPE);
+        if (b && b->sink >= 0) Typed('$', b->sink, Has(f->sinks, b->sink) ? f->sinks[b->sink].type : NOTYPE);
+    }
+
+    void Body(const Block &b, int ind, const Op *op = nullptr) {
+        s += " {";
+        Note(op, &b);
+        s += '\n';
+        for (auto &o : b.ops) Print(o, ind + 1);
+        Line(ind);
+        s += '}';
+    }
+
+    void Call(const Op &op) {
+        s += ' ';
+        Callee(op.callee);
+        s += '(';
+        size_t i = 0;
+        for (; i < op.args.size() && holds_alternative<Val>(op.args[i]); i++) {
+            if (i) s += ", ";
+            Print(op.args[i]);
+        }
+        s += ')';
+        auto Group = [&]<typename T>(const char *lead) {
+            for (; i < op.args.size() && holds_alternative<T>(op.args[i]); i++, lead = ", ") {
+                s += lead;
+                Print(op.args[i]);
+            }
+        };
+        Group.template operator()<StorageRef>(" with ");
+        Group.template operator()<SinkRef>(" into ");
+        Operands(op, i, " ? ");     // Out of order.
+    }
+
+    void Print(const Op &op, int ind) {
+        Line(ind);
+        if (!op.results.empty()) {
+            ValueList(op.results);
+            s += " = ";
+        }
+        auto region = op.blocks.empty() ? nullptr : &op.blocks[0];
+        if (op.kind >= OP_COUNT_) { s += "?\n"; return; }
+        s += Info(op.kind).name;
+        switch (op.kind) {
+            case OP_LOCAL: {
+                Operands(op);
+                auto l = op.args.empty() ? nullptr : get_if<StorageRef>(&op.args[0]);
+                s += ": ";
+                TypeText(s, m, l && Has(f->storage, l->id) ? f->storage[l->id].type : NOTYPE);
+                break;
+            }
+            case OP_CALL:
+                Call(op);
+                break;
+            case OP_FOR:
+            case OP_FOR_REF:
+                s += ' ';
+                if (region) ValueList(region->binders);
+                Operands(op, 0, " in ");
+                Label(op);
+                break;
+            case OP_COUNT:
+                s += ' ';
+                if (region) ValueList(region->binders);
+                Operands(op, 0, " = ");
+                Label(op);
+                break;
+            case OP_BREAK:
+            case OP_CONTINUE:
+                Label(op);
+                Operands(op, 0, ", ");
+                break;
+            case OP_RETURN_FROM:
+                s += ' ';
+                Callee(op.callee);
+                Operands(op, 0, ", ");
+                break;
+            default:
+                if (op.type >= 0) { s += ' '; TypeText(s, m, op.type); }
+                if (op.num >= 0) Append(s, " ", op.num);
+                Operands(op, 0, op.type >= 0 ? ", " : " ");
+                Label(op);
+        }
+        // The value of an if, block or loop has the only type that is written.
+        if ((op.kind == OP_IF || op.kind == OP_BLOCK || op.kind == OP_LOOP) && !op.results.empty()) {
+            s += " -> ";
+            TypeText(s, m, Has(f->values, op.results[0]) ? f->values[op.results[0]].type : NOTYPE);
+        }
+        if (Info(op.kind).Has('R')) {
+            s += " as ";
+            Name('$', region ? region->sink : -1);
+        }
+        Position(op.pos);
+        for (size_t i = 0; i < op.blocks.size(); i++) {
+            if (i) {
+                if (op.blocks[i].ops.empty()) break;
+                s += " else";
+            }
+            Body(op.blocks[i], ind, i ? nullptr : &op);
+        }
+        if (!region) Note(&op, nullptr);
+        s += '\n';
+    }
+
+    void Print(const Function &fn) {
+        f = &fn;
+        Append(s, "fn ", fn.name, "(");
+        for (size_t i = 0; i < fn.params.size(); i++) {
+            auto &p = fn.values[fn.params[i]];
+            Append(s, i ? ", %" : "%", p.name, ": ");
+            TypeText(s, m, p.type);
+        }
+        s += ')';
+        for (size_t i = 0; i < fn.with.size(); i++) {
+            auto &l = fn.storage[fn.with[i]];
+            Append(s, i ? ", " : " with ", l.kind == L_OWNED ? "own @" : "@", l.name, ": ");
+            TypeText(s, m, l.type);
+        }
+        for (size_t i = 0; i < fn.results.size(); i++) {
+            s += i ? ", " : " -> ";
+            TypeText(s, m, fn.results[i]);
+        }
+        Position(fn.pos);
+        Body(fn.body, 0);
+        s += '\n';
+    }
+
+    void Print() {
+        Append(s, "module ", m.debug ? "debug" : "release", "\n");
+        for (size_t i = 0; i < m.files.size(); i++) {
+            Append(s, "file ", i, " ");
+            QuotedText(s, m.files[i].name);
+            Append(s, m.files[i].library ? " library" : "", "\n");
+        }
+        for (auto &fn : m.functions) {
+            s += '\n';
+            Print(fn);
+        }
+    }
+};
+
+inline string PrintModule(const Module &m, bool types = false) {
+    Printer p { m, nullptr, types };
+    p.Print();
+    return std::move(p.s);
+}
+
+// One operation on a line, without what is in its blocks: for messages.
+inline string OpText(const Module &m, const Function &f, const Op &op) {
+    Printer p { m, &f };
+    p.Print(op, 0);
+    auto end = p.s.find('\n');
+    auto line = p.s.substr(0, end);
+    if (line.ends_with(" {")) line.resize(line.size() - 2);
+    return line;
+}
+
+// ---- Reading ----------------------------------------------------------------
+
+struct ReadError {
+    int line;
+    string message;
+};
+
+struct Reader {
+    // A name includes the dots and numbers in it (check.bounds, f.g#2) only
+    // where no sigil precedes it: %r.* is a value and a step.
+    enum TokenKind { K_END, K_NAME, K_VALUE, K_STORAGE, K_SINK, K_NUMBER, K_TEXT, K_PUNCT };
+    struct Token {
+        TokenKind kind = K_END;
+        string s;
+        int line = 0;
+    };
+
+    string_view src;
+    Module m;
+    vector<Token> toks;
+    size_t at = 0;
+    Function *f = nullptr;
+    unordered_map<string, int> values, storage, sinks, labels;
+
+    // What reads, prints or walks a block or type calls itself for those in it.
+    static constexpr int MAXDEPTH = 500;
+
+    [[noreturn]] void Fail(const string &message, int line = 0) {
+        throw ReadError { line ? line : Cur().line, message };
+    }
+
+    // ---- Tokens ----
+
+    // A name starts with a letter or _, and goes on with those, digits and #.
+    // Parts of a function's, or an operation's, are joined by dots.
+    static bool NameStart(char c) { return isalpha((uint8_t)c) || c == '_'; }
+    static bool NameChar(char c) { return NameStart(c) || isdigit((uint8_t)c) || c == '#'; }
+    bool NameAt(size_t i) const { return i < src.size() && NameStart(src[i]); }
+
+    void Tokenize() {
+        size_t i = 0;
+        auto line = 1;
+        auto Bad = [&](const string &why) { throw ReadError { line, why }; };
+        while (i < src.size()) {
+            auto c = src[i];
+            if (c == '\n') { line++; i++; continue; }
+            if (c == ' ' || c == '\t' || c == '\r') { i++; continue; }
+            if (src.substr(i, 2) == "//") {
+                while (i < src.size() && src[i] != '\n') i++;
+                continue;
+            }
+            auto start = i;
+            if (c == '%' || c == '@' || c == '$') {
+                if (!NameAt(++i)) Bad(cat("a name must follow ", c));
+                while (i < src.size() && NameChar(src[i])) i++;
+                toks.push_back({ c == '%' ? K_VALUE : c == '@' ? K_STORAGE : K_SINK,
+                                 string(src.substr(start + 1, i - start - 1)), line });
+            } else if (isdigit((uint8_t)c) || (c == '-' && i + 1 < src.size() && isdigit((uint8_t)src[i + 1]))) {
+                for (i++; i < src.size() && isdigit((uint8_t)src[i]); i++) {}
+                toks.push_back({ K_NUMBER, string(src.substr(start, i - start)), line });
+            } else if (NameStart(c)) {
+                while (i < src.size() && (NameChar(src[i]) || (src[i] == '.' && NameAt(i + 1)))) i++;
+                toks.push_back({ K_NAME, string(src.substr(start, i - start)), line });
+            } else if (c == '"') {
+                toks.push_back({ K_TEXT, QuotedAt(i, Bad), line });
+            } else {
+                static const char *puncts[] = { "->", ".*", ">..", "{", "}", "(", ")", "[", "]", ",", "=", ":", "!", "&", "<" };
+                auto found = false;
+                for (auto p : puncts)
+                    if (src.substr(i).starts_with(p)) {
+                        toks.push_back({ K_PUNCT, p, line });
+                        i += strlen(p);
+                        found = true;
+                        break;
+                    }
+                if (!found) {
+                    string shown;
+                    QuotedText(shown, src.substr(i, 1));
+                    Bad(cat("unexpected character ", shown));
+                }
+            }
+        }
+        toks.push_back({ K_END, "end of file", line });
+    }
+
+    template<typename F> string QuotedAt(size_t &i, F &&Bad) {
+        string out;
+        for (i++;; i++) {
+            if (i >= src.size() || src[i] == '\n') Bad("text without an end");
+            if (src[i] == '"') { i++; return out; }
+            if (src[i] != '\\') { out += src[i]; continue; }
+            if (++i >= src.size()) Bad("text without an end");
+            switch (src[i]) {
+                case 'n': out += '\n'; break;
+                case 't': out += '\t'; break;
+                case 'r': out += '\r'; break;
+                case '\\': case '"': out += src[i]; break;
+                case 'x': {
+                    auto digits = src.substr(i + 1, 2);
+                    uint8_t v = 0;
+                    auto end = digits.data() + digits.size();
+                    if (digits.size() < 2 || from_chars(digits.data(), end, v, 16).ptr != end) Bad("\\x needs two hexadecimal digits");
+                    out += (char)v;
+                    i += 2;
+                    break;
+                }
+                default: Bad(cat("unknown escape \\", src[i]));
+            }
+        }
+    }
+
+    const Token &Cur() const { return toks[at]; }
+    bool Is(const char *p) const {
+        return (Cur().kind == K_PUNCT || Cur().kind == K_NAME) && Cur().s == p;
+    }
+    bool Take(const char *p) {
+        if (!Is(p)) return false;
+        at++;
+        return true;
+    }
+    static string Shown(const Token &t) {
+        switch (t.kind) {
+            case K_VALUE:   return "%" + t.s;
+            case K_STORAGE: return "@" + t.s;
+            case K_SINK:    return "$" + t.s;
+            case K_TEXT:    return "text";
+            default:        return t.s;
+        }
+    }
+    // Operands missing at the end of a line are that line's mistake.
+    size_t begun = 0;           // The operation or function being read.
+    [[noreturn]] void Expected(const string &what) {
+        auto ended = at > begun && toks[at - 1].line < Cur().line;
+        Fail(cat("expected ", what, ", found ", ended && Cur().kind != K_END ? "the end of the line" : Shown(Cur())),
+             ended ? toks[at - 1].line : 0);
+    }
+    void Expect(const char *p) {
+        if (!Take(p)) Expected(cat("'", p, "'"));
+    }
+    string Name(TokenKind kind, const char *what) {
+        if (Cur().kind != kind) Expected(what);
+        return toks[at++].s;
+    }
+    int64_t Number(const char *what, int64_t hi = INT64_MAX) {
+        auto s = Name(K_NUMBER, what);
+        int64_t v = 0;
+        auto r = from_chars(s.data(), s.data() + s.size(), v);
+        if (r.ec != errc() || v < 0 || v > hi) Fail(cat(s, " is out of range for ", what), toks[at - 1].line);
+        return v;
+    }
+
+    // ---- Types and operands ----
+
+    TypeId ReadType() {
+        auto s = Name(K_NAME, "a type");
+        auto t = s == "bool" ? m.Bool() : NOTYPE;
+        for (auto bits : { 8, 16, 32, 64 })
+            for (auto sign : { false, true })
+                if (s == cat(sign ? "i" : "u", bits)) t = m.Int(bits, sign);
+        if (t < 0) Fail(cat("unknown type ", s), toks[at - 1].line);
+        for (auto depth = 0;; depth++) {
+            if (depth > MAXDEPTH) Fail("a type nested too deeply");
+            if (Take("&")) {
+                if (m.types[t].kind == T_REF) Fail("there are no references to references");
+                t = m.Ref(t);
+            } else if (Take("[")) {
+                auto growable = m.types[t].kind == T_GROW;
+                if (Take(":")) t = m.Slice(t);
+                else if (Take(">..")) t = m.Grow(t);
+                else t = m.Fixed(t, Number("a length"));
+                if (growable) Fail(cat(TypeText(m, m.types[t].sub), " cannot be an element"));
+                Expect("]");
+            } else {
+                return t;
+            }
+        }
+    }
+
+    int Use(const unordered_map<string, int> &names, const char *sigil) {
+        auto it = names.find(Cur().s);
+        if (it == names.end()) Fail(cat("unknown name ", sigil, Cur().s));
+        at++;
+        return it->second;
+    }
+
+    Val ReadVal() {
+        if (Cur().kind == K_VALUE) return { Use(values, "%") };
+        if (Take("true")) return m.Immediate(m.Bool(), 1);
+        if (Take("false")) return m.Immediate(m.Bool(), 0);
+        if (Cur().kind != K_NUMBER) Expected("a value");
+        auto &num = toks[at++];
+        Expect(":");
+        auto t = ReadType();
+        auto ty = m.types[t];
+        if (ty.kind != T_INT) Fail(cat(num.s, " cannot be a ", TypeText(m, t)), num.line);
+        auto OutOfRange = [&]() { Fail(cat(num.s, " does not fit in ", TypeText(m, t)), num.line); };
+        auto b = num.s.data(), e = b + num.s.size();
+        if (ty.sign) {
+            int64_t v = 0;
+            if (from_chars(b, e, v).ec != errc()) OutOfRange();
+            if (ty.bits < 64 && (v < -(1LL << (ty.bits - 1)) || v >= 1LL << (ty.bits - 1))) OutOfRange();
+            return m.Immediate(t, (uint64_t)v);
+        }
+        uint64_t v = 0;
+        if (*b == '-' || from_chars(b, e, v).ec != errc()) OutOfRange();
+        if (ty.bits < 64 && v >> ty.bits) OutOfRange();
+        return m.Immediate(t, v);
+    }
+
+    void ReadSteps(Place &p) {
+        for (;;) {
+            if (Take(".*")) {
+                p.steps.push_back({ S_DEREF });
+            } else if (Take("[")) {
+                Step s { S_INDEX, ReadVal() };
+                Expect("<");
+                s.limit = ReadVal();
+                Expect("]");
+                p.steps.push_back(s);
+            } else {
+                return;
+            }
+        }
+    }
+
+    // A place, or a value where nothing follows it that leads anywhere.
+    Operand ReadPlaceOrVal() {
+        if (Cur().kind == K_STORAGE) {
+            Place p { false, Use(storage, "@") };
+            ReadSteps(p);
+            return p;
+        }
+        auto v = ReadVal();
+        Place p { true, v.id };
+        if (!v.Immediate()) ReadSteps(p);
+        if (p.steps.empty()) return v;
+        return p;
+    }
+
+    Operand ReadOperand(char kind) {
+        switch (kind) {
+            case 'v':
+                return ReadVal();
+            case 'p': {
+                auto line = Cur().line;
+                auto o = ReadPlaceOrVal();
+                if (!holds_alternative<Place>(o)) Fail("expected a place, found a value", line);
+                return o;
+            }
+            case 'a':
+                return ReadPlaceOrVal();
+            case 'x':
+            case 's':
+                if (Cur().kind == K_TEXT) return Text { toks[at++].s };
+                if (kind == 's') return ReadVal();
+                return ReadPlaceOrVal();
+            case '@':
+                if (Cur().kind != K_STORAGE) Expected("storage");
+                return StorageRef { Use(storage, "@") };
+            default:
+                if (Cur().kind != K_SINK) Expected("a sink");
+                return SinkRef { Use(sinks, "$") };
+        }
+    }
+
+    int ReadPos() {
+        if (!Take("!")) return -1;
+        Pos p { 0, (int)Number("a line", INT_MAX) };
+        if (Take(":")) {
+            p.file = p.line;
+            p.line = (int)Number("a line", INT_MAX);
+        }
+        if ((size_t)p.file >= m.files.size()) Fail(cat("there is no file ", p.file), toks[at - 1].line);
+        return m.AddPos(p);
+    }
+
+    // ---- What a function names ----
+
+    template<typename T>
+    int Define(unordered_map<string, int> &names, vector<T> &table, const char *sigil, T entry, int line) {
+        string name;
+        if constexpr (is_same_v<T, string>) name = entry; else name = entry.name;
+        if (!names.try_emplace(name, (int)table.size()).second)
+            Fail(cat(sigil, name, " is already defined in ", f->name), line);
+        table.push_back(std::move(entry));
+        return (int)table.size() - 1;
+    }
+    int DefineValue(const Token &name, TypeId t) {
+        if (m.types[t].kind == T_GROW) Fail(cat(TypeText(m, t), " cannot be a value"), name.line);
+        return Define(values, f->values, "%", Value { name.s, t }, name.line);
+    }
+    int DefineStorage(StorageKind kind) {
+        auto &name = Cur();
+        if (name.kind != K_STORAGE) Expected("storage");
+        at++;
+        Expect(":");
+        auto t = ReadType();
+        return Define(storage, f->storage, "@", Storage { name.s, t, kind }, name.line);
+    }
+
+    // ---- Operations ----
+
+    Block ReadBlock() {
+        Block b;
+        ReadBlockInto(b);
+        return b;
+    }
+
+    void ReadBlockInto(Block &b) {
+        if (b.id < 0) b.id = f->nextblock++;
+        Expect("{");
+        while (!Take("}")) b.ops.push_back(ReadOp());
+    }
+
+    void Vals(Op &op) {
+        do op.args.push_back(ReadVal()); while (Take(","));
+    }
+
+    // Whether what comes next is the results of another operation, which no
+    // return has a use for.
+    bool AtResults() const {
+        auto i = at;
+        while (toks[i].kind == K_VALUE && toks[i + 1].s == ",") i += 2;
+        return toks[i].kind == K_VALUE && toks[i + 1].s == "=";
+    }
+
+    // A loop's or block's name. Its uses are inside it.
+    void ReadLabel(Op &op) {
+        if (!Take(":")) return;
+        auto &name = Cur();
+        if (name.kind != K_NAME || name.s.find('.') != string::npos) Expected("a label");
+        at++;
+        op.label = Define(labels, f->labels, ":", name.s, name.line);
+    }
+    void UseLabel(Op &op) {
+        Expect(":");
+        if (Cur().kind != K_NAME) Expected("a label");
+        op.label = Use(labels, ":");
+    }
+
+    vector<Token> ReadBinders() {
+        vector<Token> names;
+        do {
+            if (Cur().kind != K_VALUE) Expected("a value to bind");
+            names.push_back(toks[at++]);
+        } while (Take(","));
+        return names;
+    }
+
+    int UseFunction() {
+        auto name = Name(K_NAME, "a function");
+        auto i = m.FindFunction(name);
+        if (i < 0) Fail(cat("unknown function ", name), toks[at - 1].line);
+        return i;
+    }
+
+    void LoopBlock(Op &op, const vector<Token> &binders, int line) {
+        ReadLabel(op);
+        op.pos = ReadPos();
+        Block b;
+        b.id = f->nextblock++;
+        for (size_t i = 0; i < binders.size(); i++) {
+            Typing ty { m, *f };
+            auto t = ty.Binder(op, i);
+            if (t < 0) Fail(cat(Info(op.kind).name, ": ", ty.err), line);
+            b.binders.push_back(DefineValue(binders[i], t));
+        }
+        ReadBlockInto(b);
+        op.blocks.push_back(std::move(b));
+    }
+
+    OpKind ReadKind() {
+        static const auto kinds = [] {
+            unordered_map<string, OpKind> k;
+            for (int i = 0; i < OP_COUNT_; i++) k[Info((OpKind)i).name] = (OpKind)i;
+            return k;
+        }();
+        auto line = Cur().line;
+        auto name = Name(K_NAME, "an operation");
+        if (Cur().kind == K_NAME && (name == "build" || (name == "for" && Is("ref")) || (name == "return" && Is("from"))))
+            Append(name, " ", toks[at++].s);
+        auto it = kinds.find(name);
+        if (it == kinds.end()) Fail(cat("unknown operation ", name), line);
+        return it->second;
+    }
+
+    Op ReadOp() {
+        begun = at;
+        auto line = Cur().line;
+        vector<Token> names;
+        if (Cur().kind == K_VALUE) {
+            names = ReadBinders();
+            Expect("=");
+        }
+        Op op;
+        op.id = f->nextop++;
+        op.kind = ReadKind();
+        auto &info = Info(op.kind);
+        auto valuetype = NOTYPE;    // Of an if, block or loop.
+        auto done = true;           // Whether the position and blocks are read.
+        switch (op.kind) {
+            case OP_LOCAL:
+                op.args.push_back(StorageRef { DefineStorage(L_LOCAL) });
+                done = false;
+                break;
+            case OP_CALL:
+                op.callee = UseFunction();
+                Expect("(");
+                if (!Take(")")) { Vals(op); Expect(")"); }
+                if (Take("with")) do op.args.push_back(ReadOperand('@')); while (Take(","));
+                if (Take("into")) do op.args.push_back(ReadOperand('$')); while (Take(","));
+                done = false;
+                break;
+            case OP_FOR:
+            case OP_FOR_REF: {
+                auto binders = ReadBinders();
+                if (binders.size() > 2) Fail("a for binds an element and an index", line);
+                Expect("in");
+                op.args.push_back(ReadPlaceOrVal());
+                LoopBlock(op, binders, line);
+                break;
+            }
+            case OP_COUNT: {
+                auto binders = ReadBinders();
+                if (binders.size() > 1) Fail("a count binds one value", line);
+                Expect("=");
+                op.args.push_back(ReadVal());
+                Expect(",");
+                op.args.push_back(ReadVal());
+                LoopBlock(op, binders, line);
+                break;
+            }
+            case OP_BREAK:
+                UseLabel(op);
+                if (Take(",")) Vals(op);
+                done = false;
+                break;
+            case OP_CONTINUE:
+                UseLabel(op);
+                done = false;
+                break;
+            case OP_PRODUCE:
+                Vals(op);
+                done = false;
+                break;
+            case OP_RETURN:
+            case OP_RETURN_FROM: {
+                auto from = op.kind == OP_RETURN_FROM;
+                if (from) op.callee = UseFunction();
+                if (from ? Take(",") : (Cur().kind == K_VALUE && !AtResults()) || Cur().kind == K_NUMBER || Is("true") || Is("false")) Vals(op);
+                op.pos = ReadPos();
+                if (op.args.empty() && Is("{")) {
+                    returning.push_back(from ? op.callee : (int)(f - m.functions.data()));
+                    op.blocks.push_back(ReadBlock());
+                    returning.pop_back();
+                }
+                break;
+            }
+            case OP_IF:
+                op.args.push_back(ReadVal());
+                if (Take("->")) valuetype = ReadType();
+                op.pos = ReadPos();
+                op.blocks.push_back(ReadBlock());
+                op.blocks.push_back(Take("else") ? ReadBlock() : Block { f->nextblock++ });
+                break;
+            case OP_SCOPE:
+            case OP_DEFER:
+            case OP_BLOCK:
+            case OP_LOOP:
+                if (op.kind == OP_BLOCK || op.kind == OP_LOOP) {
+                    ReadLabel(op);
+                    if (Take("->")) valuetype = ReadType();
+                }
+                op.pos = ReadPos();
+                op.blocks.push_back(ReadBlock());
+                break;
+            default:
+                for (auto a = info.args; *a; a++) {
+                    if (a != info.args) Expect(",");
+                    if (*a == 'T') op.type = ReadType();
+                    else if (*a == 'N') op.num = (int)Number("a result's number", INT_MAX);
+                    else op.args.push_back(ReadOperand(*a));
+                }
+                if (info.Has('R')) {
+                    ReadRegion(op, line);
+                    break;
+                }
+                done = false;
+        }
+        if (!done) op.pos = ReadPos();
+        Results(op, names, valuetype, line);
+        return op;
+    }
+
+    // `as $d { … }`: a region, and what it writes to.
+    void ReadRegion(Op &op, int line) {
+        Expect("as");
+        auto &name = Cur();
+        if (name.kind != K_SINK) Expected("a sink");
+        at++;
+        op.pos = ReadPos();
+        auto elem = NOTYPE;
+        if (op.kind != OP_PRINT) {
+            Typing ty { m, *f };
+            if (op.kind != OP_BUILD_RESULT) {
+                elem = ty.ElemOf(op.args[0]);
+            } else {
+                elem = ResultElem(op.num, line);
+            }
+            if (elem < 0) Fail(cat(Info(op.kind).name, ": ", ty.err), line);
+        }
+        Block b;
+        b.id = f->nextblock++;
+        b.sink = Define(sinks, f->sinks, "$", Sink { name.s, elem }, name.line);
+        ReadBlockInto(b);
+        op.blocks.push_back(std::move(b));
+    }
+
+    // The function whose results the innermost open return gives.
+    vector<int> returning;
+
+    TypeId ResultElem(int num, int line) {
+        if (returning.empty()) Fail("build result is outside a return", line);
+        auto &target = m.functions[returning.back()];
+        if ((size_t)num >= target.results.size()) Fail(cat(target.name, " has no result ", num), line);
+        auto &t = m.types[target.results[num]];
+        if (t.kind != T_GROW) Fail(cat("result ", num, " of ", target.name, " is a value, which is not built"), line);
+        return t.sub;
+    }
+
+    void Results(Op &op, const vector<Token> &names, TypeId valuetype, int line) {
+        auto n = names.size();
+        auto &info = Info(op.kind);
+        if (info.results == '0' && n) Fail(cat(info.name, " gives no value"), line);
+        if (info.results == '1' && n != 1) Fail(cat(info.name, " gives one value"), line);
+        if (info.results == '?' && n > 1) Fail(cat(info.name, " gives at most one value"), line);
+        if (op.kind == OP_CALL) {
+            auto &callee = m.functions[op.callee];
+            auto gives = (size_t)count_if(callee.results.begin(), callee.results.end(),
+                                          [&](TypeId t) { return m.types[t].kind != T_GROW; });
+            if (n != gives) Fail(cat(callee.name, " gives ", gives, " values, not ", n), line);
+        }
+        auto construct = op.kind == OP_IF || op.kind == OP_BLOCK || op.kind == OP_LOOP;
+        if (construct && (valuetype >= 0) != (n > 0))
+            Fail(n ? cat(info.name, " needs the type of its value") : cat("the value of ", info.name, " has no name"), line);
+        for (size_t i = 0; i < n; i++) {
+            Typing ty { m, *f };
+            auto t = construct ? valuetype : ty.Result(op, i);
+            if (t < 0) Fail(cat(info.name, ": ", ty.err), line);
+            op.results.push_back(DefineValue(names[i], t));
+        }
+    }
+
+    // ---- Functions and modules ----
+
+    void Signature(Function &fn) {
+        f = &fn;
+        values.clear();
+        storage.clear();
+        fn.name = Name(K_NAME, "a function's name");
+        if (m.FindFunction(fn.name) >= 0) Fail(cat("function ", fn.name, " is already defined"), toks[at - 1].line);
+        Expect("(");
+        if (!Take(")")) {
+            do {
+                auto &name = Cur();
+                if (name.kind != K_VALUE) Expected("a parameter");
+                at++;
+                Expect(":");
+                fn.params.push_back(DefineValue(name, ReadType()));
+            } while (Take(","));
+            Expect(")");
+        }
+        if (Take("with")) {
+            do {
+                auto own = Take("own");
+                fn.with.push_back(DefineStorage(own ? L_OWNED : L_CAPTURED));
+            } while (Take(","));
+        }
+        if (Take("->")) do fn.results.push_back(ReadType()); while (Take(","));
+        fn.pos = ReadPos();
+    }
+
+    void SkipBody() {
+        if (!Is("{")) Expected("'{'");
+        auto line = Cur().line;
+        auto depth = 0;
+        do {
+            if (Cur().kind == K_END) Fail("a '{' has no '}'", line);
+            if (Is("{") && ++depth > MAXDEPTH) Fail("blocks nested too deeply");
+            if (Is("}")) depth--;
+            at++;
+        } while (depth);
+    }
+
+    Module Read() {
+        Tokenize();
+        Expect("module");
+        if (Take("debug")) m.debug = true;
+        else if (!Take("release")) Expected("debug or release");
+        while (Take("file")) {
+            if (Number("a file's number") != (int64_t)m.files.size())
+                Fail(cat("expected file ", m.files.size()), toks[at - 1].line);
+            File file { Name(K_TEXT, "a file's name") };
+            file.library = Take("library");
+            m.files.push_back(std::move(file));
+        }
+        // The signatures first: a body may call what comes after it.
+        vector<size_t> bodies;
+        while (Cur().kind != K_END) {
+            begun = at;
+            Expect("fn");
+            Function fn;
+            Signature(fn);
+            bodies.push_back(at);
+            SkipBody();
+            m.functions.push_back(std::move(fn));
+        }
+        for (size_t i = 0; i < bodies.size(); i++) {
+            at = bodies[i];
+            f = &m.functions[i];
+            values.clear();
+            storage.clear();
+            sinks.clear();
+            labels.clear();
+            for (auto v : f->params) values[f->values[v].name] = v;
+            for (auto l : f->with) storage[f->storage[l].name] = l;
+            f->body = ReadBlock();
+        }
+        return std::move(m);
+    }
+};
+
+// The module in the text, or a ReadError.
+inline Module ReadModule(string_view text) {
+    Reader r { text };
+    return r.Read();
+}
+
+}  // namespace goose::hir

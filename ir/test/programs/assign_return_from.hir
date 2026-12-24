@@ -1,0 +1,88 @@
+// test/storage/resizable_assign_return_from_result.goose. `fail` returns from
+// `build` while `fill` is assigning to the array that `build` was to return.
+//
+//  2  fn fail(n: i64) -> i64 {
+//  3      if n > 1 { return [9, 9] from build; }
+//  4      n
+//  5  }
+//  6  fn fill(xs: i64[>..]&, n: i64) { xs = [1, 2, 3, fail(n)]; }
+//  7  fn build(n: i64) -> i64[>..] {
+//  8      var out: i64[>..] = [10, 20, 30];
+//  9      fill(out, n);
+// 10      return out;
+// 11  }
+// 12
+// 13  fn main() {
+// 14      var r = build(2);
+// 15      r.push(5);
+// 16      print(r.len, " ", r);
+// 17      print(build(0));
+// 18  }
+module debug
+file 0 "test/storage/resizable_assign_return_from_result.goose"
+
+fn fail(%n: i64) -> i64 !2 {
+    %over = gt %n, 1:i64 !3
+    if %over !3 {
+        return from build !3 {
+            build result 0 as $r !3 {
+                write $r, 9:i64
+                write $r, 9:i64
+            }
+        }
+    }
+    return %n !4
+}
+
+fn fill(%xs: i64[>..]&, %n: i64) !6 {
+    build assign %xs.* as $new !6 {
+        write $new, 1:i64
+        write $new, 2:i64
+        write $new, 3:i64
+        %v = call fail(%n) !6
+        write $new, %v
+    }
+    return
+}
+
+fn build(%n: i64) -> i64[>..] !7 {
+    local @out: i64[>..] !8
+    build init @out as $out !8 {
+        write $out, 10:i64
+        write $out, 20:i64
+        write $out, 30:i64
+    }
+    %r = ref @out !9
+    call fill(%r, %n) !9
+    return !10 {
+        // Spec 7.3 has `out` built in the caller's destination from the start.
+        // That is for the lowering to decide: HIR says what is returned.
+        build result 0 as $r !10 {
+            copy $r, @out !10
+        }
+    }
+}
+
+fn main() !13 {
+    local @r: i64[>..] !14
+    build init @r as $r !14 {
+        call build(2:i64) into $r !14
+    }
+    push @r, 5:i64 !15
+    print as $l1 !16 {
+        %n = len @r
+        render $l1, %n
+        render $l1, " "
+        render $l1, @r
+    }
+    scope !17 {
+        local @t: i64[>..]
+        print as $l2 !17 {
+            build init @t as $t !17 {
+                call build(0:i64) into $t !17
+            }
+            render $l2, @t
+        }
+    }
+    return
+}

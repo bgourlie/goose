@@ -1,0 +1,409 @@
+// Goose IR — HIR, the form a program takes right after type checking. This file
+// is its data structures and the few facts every user of them needs: what each
+// operation looks like, and which type it gives. What the operations mean is in
+// ir/README.md, and why they are as they are in docs/design/ir.md.
+//
+// Nothing here knows the compiler: HIR stands alone, and never points into the
+// syntax tree. A module is made of values and indices, so copying one copies
+// the program, and two versions of it can be run and compared.
+#pragma once
+
+#include <climits>
+#include <variant>
+
+namespace goose::hir {
+
+// ---- Types ------------------------------------------------------------------
+
+// An index into Module::types, which holds each type once: equal types have
+// equal indices.
+using TypeId = int;
+constexpr TypeId NOTYPE = -1;
+
+enum TypeKind : uint8_t {
+    T_BOOL,
+    T_INT,
+    T_FIXED,    // T[4]: a value, copied whole.
+    T_GROW,     // T[>..]: only ever storage, or a destination.
+    T_SLICE,    // T[:]
+    T_REF,      // T&
+};
+
+struct Type {
+    TypeKind kind = T_BOOL;
+    bool sign = false;          // T_INT.
+    uint8_t bits = 0;           // T_INT: 8, 16, 32 or 64.
+    TypeId sub = NOTYPE;        // The element or pointee.
+    int64_t count = 0;          // T_FIXED.
+    auto operator<=>(const Type &) const = default;
+};
+
+// ---- Operands ---------------------------------------------------------------
+
+// A value: one that an operation, parameter or binder of the function gives
+// (an index into Function::values), or an immediate of the type given.
+struct Val {
+    int id = -1;
+    TypeId type = NOTYPE;       // Immediates only.
+    uint64_t bits = 0;          // The same, as Module::Immediate gives them.
+    bool Immediate() const { return id < 0; }
+    bool operator==(const Val &) const = default;
+};
+
+// One step of a place. An index carries the length it was checked against,
+// which is a claim that the interpreter verifies and not a check.
+enum StepKind : uint8_t { S_DEREF, S_INDEX };
+struct Step {
+    StepKind kind = S_DEREF;
+    Val index, limit;           // S_INDEX.
+    bool operator==(const Step &) const = default;
+};
+
+// Where something is: storage, or what a reference or slice value leads to,
+// and the steps from there. From a value there is at least one; a value alone
+// is a Val.
+struct Place {
+    bool onvalue = false;       // base is a value; else storage.
+    int base = -1;
+    vector<Step> steps;
+    bool operator==(const Place &) const = default;
+};
+
+struct StorageRef { int id = -1; bool operator==(const StorageRef &) const = default; };
+struct SinkRef { int id = -1; bool operator==(const SinkRef &) const = default; };
+struct Text { string s; bool operator==(const Text &) const = default; };
+using Operand = variant<Val, Place, StorageRef, SinkRef, Text>;
+
+// ---- Operations -------------------------------------------------------------
+
+// Every operation: its kind, its name in the text form, its operands, its
+// results and its flags.
+//
+// Operands, a letter each:
+//   v  a value or immediate          @  storage, whole
+//   p  a place                       $  a sink
+//   a  a place or a slice value      s  text, or a slice of bytes
+//   x  a value, a place or text      T  a type (Op::type, before the others)
+//   N  a result's number (Op::num)
+// Results: 0 none, 1 one, ? none or one, * as many as a callee or nothing.
+// Flags: R has a region which is written to through a sink, S has a syntax of
+// its own in the text form, E ends its block.
+#define GOOSE_HIR_OPS(X) \
+    /* Storage and memory. */ \
+    X(LOCAL,         "local",          "@",     '0', "S") \
+    X(LOAD,          "load",           "p",     '1', "") \
+    X(STORE,         "store",          "pv",    '0', "") \
+    X(REF,           "ref",            "p",     '1', "") \
+    X(LEN,           "len",            "a",     '1', "") \
+    X(SLICE,         "slice",          "avvv",  '1', "") \
+    /* Integers and booleans. */ \
+    X(ADD,           "add",            "vv",    '1', "") \
+    X(SUB,           "sub",            "vv",    '1', "") \
+    X(MUL,           "mul",            "vv",    '1', "") \
+    X(DIV,           "div",            "vv",    '1', "") \
+    X(MOD,           "mod",            "vv",    '1', "") \
+    X(AND,           "and",            "vv",    '1', "") \
+    X(OR,            "or",             "vv",    '1', "") \
+    X(XOR,           "xor",            "vv",    '1', "") \
+    X(SHL,           "shl",            "vv",    '1', "") \
+    X(SHR,           "shr",            "vv",    '1', "") \
+    X(NEG,           "neg",            "v",     '1', "") \
+    X(INV,           "inv",            "v",     '1', "") \
+    X(NOT,           "not",            "v",     '1', "") \
+    X(EQ,            "eq",             "vv",    '1', "") \
+    X(NE,            "ne",             "vv",    '1', "") \
+    X(LT,            "lt",             "vv",    '1', "") \
+    X(LE,            "le",             "vv",    '1', "") \
+    X(GT,            "gt",             "vv",    '1', "") \
+    X(GE,            "ge",             "vv",    '1', "") \
+    X(CONV,          "conv",           "Tv",    '1', "") \
+    X(WRAP,          "wrap",           "Tv",    '1', "") \
+    /* Checks: each aborts, or does nothing. */ \
+    X(CHECK_BOUNDS,  "check.bounds",   "vv",    '0', "") \
+    X(CHECK_SLICE,   "check.slice",    "vvv",   '0', "") \
+    X(CHECK_DIVISOR, "check.divisor",  "v",     '0', "") \
+    X(CHECK_POP,     "check.pop",      "v",     '0', "") \
+    X(CHECK_POP_N,   "check.pop_n",    "vv",    '0', "") \
+    X(CHECK_RESIZE,  "check.resize",   "v",     '0', "") \
+    X(CHECK_SHRINK,  "check.shrink",   "vv",    '0', "") \
+    X(CHECK_ASSERT,  "check.assert",   "v",     '0', "") \
+    /* Arrays that grow. */ \
+    X(PUSH,          "push",           "pv",    '?', "") \
+    X(POP,           "pop",            "p",     '?', "") \
+    X(TRUNCATE,      "truncate",       "pv",    '0', "") \
+    /* Building what is too large, or too long, to be a value. */ \
+    X(BUILD_INIT,    "build init",     "@",     '0', "R") \
+    X(BUILD_ASSIGN,  "build assign",   "p",     '0', "R") \
+    X(BUILD_APPEND,  "build append",   "p",     '0', "R") \
+    X(BUILD_RESULT,  "build result",   "N",     '0', "R") \
+    X(WRITE,         "write",          "$v",    '0', "") \
+    X(COPY,          "copy",           "$a",    '0', "") \
+    X(PRINT,         "print",          "",      '0', "R") \
+    X(RENDER,        "render",         "$x",    '0', "") \
+    /* Control. */ \
+    X(CALL,          "call",           "",      '*', "S") \
+    X(IF,            "if",             "v",     '?', "S") \
+    X(SCOPE,         "scope",          "",      '0', "S") \
+    X(BLOCK,         "block",          "",      '?', "S") \
+    X(LOOP,          "loop",           "",      '?', "S") \
+    X(FOR,           "for",            "a",     '0', "S") \
+    X(FOR_REF,       "for ref",        "a",     '0', "S") \
+    X(COUNT,         "count",          "vv",    '0', "S") \
+    X(DEFER,         "defer",          "",      '0', "S") \
+    X(PRODUCE,       "produce",        "",      '0', "SE") \
+    X(BREAK,         "break",          "",      '0', "SE") \
+    X(CONTINUE,      "continue",       "",      '0', "SE") \
+    X(RETURN,        "return",         "",      '0', "SE") \
+    X(RETURN_FROM,   "return from",    "",      '0', "SE") \
+    X(ABORT,         "abort",          "s",     '0', "E") \
+    X(EXIT,          "exit",           "v",     '0', "E") \
+    X(UNREACHABLE,   "unreachable",    "",      '0', "E")
+
+enum OpKind : uint8_t {
+#define X(kind, name, args, results, flags) OP_##kind,
+    GOOSE_HIR_OPS(X)
+#undef X
+    OP_COUNT_
+};
+
+struct OpInfo {
+    const char *name, *args;
+    char results;
+    const char *flags;
+    bool Has(char flag) const { return strchr(flags, flag) != nullptr; }
+};
+
+inline const OpInfo &Info(OpKind kind) {
+    static const OpInfo infos[] = {
+#define X(kind, name, args, results, flags) { name, args, results, flags },
+        GOOSE_HIR_OPS(X)
+#undef X
+    };
+    return infos[kind];
+}
+
+struct Op;
+
+// A list of operations, and the scope of the storage and defers in it. Its
+// binders are the values it is entered with (a loop's element and index), and
+// its sink what it builds.
+struct Block {
+    int id = -1;                // Unique in the function, never reused.
+    vector<int> binders;        // Values.
+    int sink = -1;
+    vector<Op> ops;
+};
+
+struct Op {
+    OpKind kind = OP_COUNT_;
+    int id = -1;                // Unique in the function, never reused.
+    int pos = -1;               // Module::positions.
+    vector<int> results;        // Values.
+    vector<Operand> args;       // A call's: values, then storage, then sinks.
+    vector<Block> blocks;
+    TypeId type = NOTYPE;       // conv and wrap: the type to convert to.
+    int num = -1;               // build result: which one, from 0.
+    int label = -1;             // block and loops: its name, or -1. break, continue: its target.
+    int callee = -1;            // call: Module::functions. return from: the function it leaves.
+};
+
+// ---- Functions and modules --------------------------------------------------
+
+struct Value { string name; TypeId type = NOTYPE; };
+
+// Where storage comes from. A nested function's captured variables and arrays
+// passed by value are storage that the caller hands over; an owned one is the
+// function's alone.
+enum StorageKind : uint8_t { L_LOCAL, L_CAPTURED, L_OWNED };
+struct Storage { string name; TypeId type = NOTYPE; StorageKind kind = L_LOCAL; };
+
+// What a region writes to: the elements of an array of the type given, or text.
+struct Sink { string name; TypeId type = NOTYPE; };
+
+struct Function {
+    string name;                // Unique in the module: one per specialization.
+    int pos = -1;
+    vector<int> params;         // Values.
+    vector<int> with;           // Storage it is handed.
+    vector<TypeId> results;
+    vector<Value> values;
+    vector<Storage> storage;
+    vector<Sink> sinks;
+    vector<string> labels;
+    Block body;
+    int nextop = 0, nextblock = 0;
+};
+
+// A failure in a library file is reported where the program called it (spec
+// §9.3).
+struct File { string name; bool library = false; };
+struct Pos {
+    int file = 0, line = 0;
+    auto operator<=>(const Pos &) const = default;
+};
+
+struct Module {
+    bool debug = false;         // Overflow, and conversions that lose bits, abort.
+    vector<File> files;
+    vector<Pos> positions;
+    deque<Type> types;          // Adding one leaves references to the others valid.
+    vector<Function> functions;
+
+    TypeId Intern(const Type &t) {
+        auto [it, fresh] = typeids.try_emplace(t, (TypeId)types.size());
+        if (fresh) types.push_back(t);
+        return it->second;
+    }
+    TypeId Bool() { return Intern({ T_BOOL }); }
+    TypeId Int(int bits, bool sign) { return Intern({ T_INT, sign, (uint8_t)bits }); }
+    TypeId I64() { return Int(64, true); }
+    TypeId Fixed(TypeId sub, int64_t count) { return Intern({ T_FIXED, false, 0, sub, count }); }
+    TypeId Grow(TypeId sub) { return Intern({ T_GROW, false, 0, sub }); }
+    TypeId Slice(TypeId sub) { return Intern({ T_SLICE, false, 0, sub }); }
+    TypeId Ref(TypeId sub) { return Intern({ T_REF, false, 0, sub }); }
+
+    // The low bits of `v` as an immediate: sign-extended from the type's width
+    // for a signed type, zero-extended for others.
+    Val Immediate(TypeId t, uint64_t v) const {
+        auto &ty = types[t];
+        auto unused = ty.kind == T_BOOL ? 63 : 64 - ty.bits;
+        v <<= unused;
+        return { -1, t, ty.sign ? (uint64_t)((int64_t)v >> unused) : v >> unused };
+    }
+
+    int AddPos(Pos p) {
+        auto [it, fresh] = posids.try_emplace(p, (int)positions.size());
+        if (fresh) positions.push_back(p);
+        return it->second;
+    }
+
+    int FindFunction(string_view name) const {
+        for (size_t i = 0; i < functions.size(); i++)
+            if (functions[i].name == name) return (int)i;
+        return -1;
+    }
+
+private:
+    map<Type, TypeId> typeids;
+    map<Pos, int> posids;
+};
+
+inline void TypeText(string &s, const Module &m, TypeId id) {
+    if (id < 0) { s += "?"; return; }
+    auto &t = m.types[id];
+    switch (t.kind) {
+        case T_BOOL:  s += "bool"; return;
+        case T_INT:   Append(s, t.sign ? "i" : "u", (int)t.bits); return;
+        case T_FIXED: TypeText(s, m, t.sub); Append(s, "[", t.count, "]"); return;
+        case T_GROW:  TypeText(s, m, t.sub); s += "[>..]"; return;
+        case T_SLICE: TypeText(s, m, t.sub); s += "[:]"; return;
+        case T_REF:   TypeText(s, m, t.sub); s += "&"; return;
+    }
+}
+inline string TypeText(const Module &m, TypeId id) {
+    string s;
+    TypeText(s, m, id);
+    return s;
+}
+
+// ---- What follows from the operands -----------------------------------------
+
+// The types that operands and operations have. The text form writes none of
+// them: the reader, the verifier and every pass ask here. Each gives NOTYPE,
+// and says why in `err`, where there is no such type. Asking may add a type to
+// the module.
+struct Typing {
+    Module &m;
+    const Function &f;
+    string err;
+
+    TypeId Fail(const string &why) {
+        if (err.empty()) err = why;
+        return NOTYPE;
+    }
+
+    TypeId Of(const Val &v) { return v.Immediate() ? v.type : f.values[v.id].type; }
+
+    TypeId Of(const Place &p) {
+        auto t = p.onvalue ? f.values[p.base].type : f.storage[p.base].type;
+        for (auto &s : p.steps) {
+            if (t < 0) return NOTYPE;
+            auto &ty = m.types[t];
+            if (s.kind == S_DEREF) {
+                if (ty.kind != T_REF) return Fail(cat(".* of ", TypeText(m, t), ", which is no reference"));
+            } else if (ty.kind != T_FIXED && ty.kind != T_GROW && ty.kind != T_SLICE) {
+                return Fail(cat("index into ", TypeText(m, t), ", which has no elements"));
+            }
+            t = ty.sub;
+        }
+        return t;
+    }
+
+    TypeId Of(const Operand &o) {
+        if (auto v = get_if<Val>(&o)) return Of(*v);
+        if (auto p = get_if<Place>(&o)) return Of(*p);
+        if (auto l = get_if<StorageRef>(&o)) return f.storage[l->id].type;
+        if (auto d = get_if<SinkRef>(&o)) return f.sinks[d->id].type;
+        return NOTYPE;
+    }
+
+    // The elements of the array or slice an operand is.
+    TypeId ElemOf(const Operand &o) {
+        auto t = Of(o);
+        if (t < 0) return NOTYPE;
+        auto &ty = m.types[t];
+        if (ty.kind == T_FIXED || ty.kind == T_GROW || ty.kind == T_SLICE) return ty.sub;
+        return Fail(cat(TypeText(m, t), " has no elements"));
+    }
+
+    TypeId RefTo(TypeId t) {
+        if (t < 0) return NOTYPE;
+        if (m.types[t].kind == T_REF)
+            return Fail(cat("a reference to ", TypeText(m, t), ": there are no references to references"));
+        return m.Ref(t);
+    }
+
+    // What binder i of a loop is.
+    TypeId Binder(const Op &op, size_t i) {
+        if (op.kind == OP_COUNT) return Of(op.args[0]);
+        if (i) return m.I64();
+        auto elem = ElemOf(op.args[0]);
+        return op.kind == OP_FOR_REF ? RefTo(elem) : elem;
+    }
+
+    // What the operation's result i is. A construct's value (if, block, loop)
+    // is not known from its operands, and is written.
+    TypeId Result(const Op &op, size_t i) {
+        switch (op.kind) {
+            case OP_LOAD:
+            case OP_NEG: case OP_INV: case OP_NOT:
+            case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: case OP_MOD:
+            case OP_AND: case OP_OR: case OP_XOR: case OP_SHL: case OP_SHR:
+                return Of(op.args[0]);
+            case OP_EQ: case OP_NE: case OP_LT: case OP_LE: case OP_GT: case OP_GE:
+                return m.Bool();
+            case OP_CONV: case OP_WRAP:
+                return op.type;
+            case OP_LEN:
+                return ElemOf(op.args[0]) < 0 ? NOTYPE : m.I64();
+            case OP_REF:
+                return RefTo(Of(op.args[0]));
+            case OP_SLICE: {
+                auto elem = ElemOf(op.args[0]);
+                return elem < 0 ? NOTYPE : m.Slice(elem);
+            }
+            case OP_PUSH:
+                return RefTo(ElemOf(op.args[0]));
+            case OP_POP:
+                return ElemOf(op.args[0]);
+            case OP_CALL:
+                for (auto r : m.functions[op.callee].results)
+                    if (m.types[r].kind != T_GROW && i-- == 0) return r;
+                return Fail(cat(m.functions[op.callee].name, " does not give so many values"));
+            default:
+                return Fail(cat(Info(op.kind).name, " gives no value"));
+        }
+    }
+};
+
+}  // namespace goose::hir

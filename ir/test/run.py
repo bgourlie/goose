@@ -1,0 +1,208 @@
+"""Tests of goose-ir (ir/README.md):
+
+    python ir/test/run.py --goose-ir build/ir/goose-ir
+
+Text form: each program in programs/ is written in the standard form, so
+printing what was read must give it back, comments and blank lines apart, and
+doing that again changes nothing. Every operation there is must occur in one
+of them. types.hir holds what `print --types` gives for it, with a value of
+each origin. Text laid out in other ways is read as well, and text that is not
+HIR gives the message and line expected."""
+import argparse
+import re
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from itertools import zip_longest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+HEAD = 'module debug\nfile 0 "a.goose"\n'
+
+# (name, input, expected output): what the reader accepts beside the standard
+# form.
+LAYOUTS = [
+    ("one line, comments, and escapes in text",
+     'module release file 0 "a\\\\b.goose" file 1 "std.goose" library // two files\n'
+     'fn f(%a:i64,%b:bool)with own@xs:u8[>..],@r:i64&->i64,bool!1:7{print as$t{render$t,"\\x41\\t\\"\\xff\\r\\n"}'
+     '%c=add %a,-1:i64!3 return %c,%b}\n',
+     'module release\nfile 0 "a\\\\b.goose"\nfile 1 "std.goose" library\n\n'
+     'fn f(%a: i64, %b: bool) with own @xs: u8[>..], @r: i64& -> i64, bool !1:7 {\n'
+     '    print as $t {\n        render $t, "A\\t\\"\\xff\\r\\n"\n    }\n'
+     '    %c = add %a, -1:i64 !3\n    return %c, %b\n}\n'),
+    ("types",
+     HEAD + "fn f(%a: i8, %b: u64[:][3], %c: i64[2]&[>..]&, %d: bool[:]) with @e: i16[4][>..]&[:] { return }\n",
+     HEAD + "\nfn f(%a: i8, %b: u64[:][3], %c: i64[2]&[>..]&, %d: bool[:]) with @e: i16[4][>..]&[:] {\n    return\n}\n"),
+    *((f"the ends of {t}", HEAD + f"fn f() {{ return {lo}:{t}, {hi}:{t} }}",
+       HEAD + f"\nfn f() {{\n    return {lo}:{t}, {hi}:{t}\n}}\n") for bits in (8, 16, 32, 64) for t, lo, hi in
+      ((f"u{bits}", 0, (1 << bits) - 1), (f"i{bits}", -(1 << bits - 1), (1 << bits - 1) - 1))),
+    ("nesting as deep as it may be",
+     HEAD + "fn f(%a: i64" + "[:]" * 500 + ") { " + "scope { " * 499 + "}" * 499 + " }",
+     HEAD + "\nfn f(%a: i64" + "[:]" * 500 + ") {\n" + "".join("    " * min(i, 40) + "scope {\n" for i in range(1, 500)) +
+     "".join("    " * min(i, 40) + "}\n" for i in range(499, -1, -1))),
+    ("an operation after a return",
+     HEAD + "fn f(%a: i64) -> i64, i64 { return %b, %c = call f(%a) return from f, %a, %a %d = add %b, %c }",
+     HEAD + "\nfn f(%a: i64) -> i64, i64 {\n    return\n    %b, %c = call f(%a)\n    return from f, %a, %a\n"
+     "    %d = add %b, %c\n}\n"),
+    ("a call of a later function, and empty blocks",
+     HEAD + "fn f(%c: bool) { if %c { } if %c { } else { } if %c { } else { return } %x = call g#2() return }\n"
+     "fn g#2() -> i64 { unreachable }\n",
+     HEAD + "\nfn f(%c: bool) {\n    if %c {\n    }\n    if %c {\n    }\n    if %c {\n    } else {\n        return\n    }\n"
+     "    %x = call g#2()\n    return\n}\n\nfn g#2() -> i64 {\n    unreachable\n}\n"),
+]
+
+# (input after HEAD or in place of it, line, message)
+ERRORS = [
+    ("", 3, None),
+    ("fn f() { frob }", 3, "unknown operation frob"),
+    ("fn f() { build it @x as $d { } }", 3, "unknown operation build it"),
+    ("fn f() {\n    %a = add %b, 1:i64\n}", 4, "unknown name %b"),
+    ("fn f() { store @a, 1:i64 }", 3, "unknown name @a"),
+    ("fn f() { write $d, 1:i64 }", 3, "unknown name $d"),
+    ("fn f() { break :l }", 3, "unknown name :l"),
+    ("fn f() { call g() }", 3, "unknown function g"),
+    ("fn f(%a: i64) {\n    %a = add 1:i64, 1:i64\n}", 4, "%a is already defined in f"),
+    ("fn f() { local @a: i64\n local @a: i64 }", 4, "@a is already defined in f"),
+    ("fn f() { loop :l { } loop :l { } }", 3, ":l is already defined in f"),
+    ("fn f() { return }\nfn f() { return }", 4, "function f is already defined"),
+    ("fn f(%a: i65) { return }", 3, "unknown type i65"),
+    ("fn f(%a: i08) { return }", 3, "unknown type i08"),
+    ("fn f(%a: f64) { return }", 3, "unknown type f64"),
+    ("fn f(%a: i64&&) { return }", 3, "there are no references to references"),
+    ("fn f(%a: i64[>..][2]) { return }", 3, "i64[>..] cannot be an element"),
+    *((f"fn f() {{ return {n}:{t} }}", 3, f"{n} does not fit in {t}") for bits in (8, 16, 32, 64) for n, t in
+      ((1 << bits, f"u{bits}"), (-1, f"u{bits}"), (1 << bits - 1, f"i{bits}"), (-(1 << bits - 1) - 1, f"i{bits}"))),
+    ("fn f() { return 1:bool }", 3, "1 cannot be a bool"),
+    ("fn f() { return 1 }", 3, "expected ':', found }"),
+    ("fn f(%a: i64&) { %b = load %a }", 3, "expected a place, found a value"),
+    ("fn f(%a: i64) { %b = load %a.* }", 3, "load: .* of i64, which is no reference"),
+    ("fn f(%a: i64&) { %b = load %a.*[0:i64 < 1:i64] }", 3, "load: index into i64, which has no elements"),
+    ("fn f(%a: i64[:]) { %b = load %a[0:i64] }", 3, "expected '<', found ]"),
+    ("fn f(%a: i64) { %n = len %a }", 3, "len: i64 has no elements"),
+    ("fn f() { local @a: i64[>..] %b = load @a }", 3, "i64[>..] cannot be a value"),
+    ("fn f(%a: i64[>..]) { return }", 3, "i64[>..] cannot be a value"),
+    ("fn f() { %a = if true -> i64[>..] { } }", 3, "i64[>..] cannot be a value"),
+    ("fn f() { local @a: i64& %b = ref @a }", 3,
+     "ref: a reference to i64&: there are no references to references"),
+    ("fn f() { local @a: i64&[>..] for ref %x in @a { } }", 3,
+     "for ref: a reference to i64&: there are no references to references"),
+    ("fn f(%a: i64) { add %a, %a }", 3, "add gives one value"),
+    ("fn f(%a: i64&) { %b = store %a.*, 1:i64 }", 3, "store gives no value"),
+    ("fn f() { %a, %b = if true { } }", 3, "if gives at most one value"),
+    ("fn f() { %a = if true { } }", 3, "if needs the type of its value"),
+    ("fn f() { loop -> i64 { } }", 3, "the value of loop has no name"),
+    ("fn f() { call g() }\nfn g() -> i64, i64[>..], bool { return }", 3, "g gives 2 values, not 0"),
+    ("fn f() { %a, %b, %c = call g() }\nfn g() -> i64, i64[>..], bool { return }", 3, "g gives 2 values, not 3"),
+    ("fn f() -> i64[>..] { build result 0 as $d { } }", 3, "build result is outside a return"),
+    ("fn f() -> i64[>..] { return { build result 1 as $d { } } }", 3, "f has no result 1"),
+    ("fn f() -> i64 { return { build result 0 as $d { } } }", 3, "result 0 of f is a value, which is not built"),
+    ("fn f() { local @a: i64 build init @a as $d { } }", 3, "build init: i64 has no elements"),
+    ("fn f(%a: i64[:]) { for %x, %i, %j in %a { } }", 3, "a for binds an element and an index"),
+    ("fn f() { count %i, %j = 0:i64, 1:i64 { } }", 3, "a count binds one value"),
+    ("fn f() { return !1:4 }", 3, "there is no file 1"),
+    ("fn f() { scope {\n return", 3, "a '{' has no '}'"),
+    ('fn f() { abort "a\n" }', 3, "text without an end"),
+    ('fn f() { abort "\\q" }', 3, "unknown escape \\q"),
+    ('fn f() { abort "\\x4" }', 3, "\\x needs two hexadecimal digits"),
+    ('fn f() { abort "\\x-1" }', 3, "\\x needs two hexadecimal digits"),
+    ('fn f() { abort "\\xf', 3, "\\x needs two hexadecimal digits"),
+    ("fn f() { ? }", 3, 'unexpected character "?"'),
+    ("fn f() { é }", 3, 'unexpected character "\\xc3"'),
+    ("fn f() { %+ = 1 }", 3, "a name must follow %"),
+    ("fn f() { %1 = 1 }", 3, "a name must follow %"),
+    ("fn 1() { return }", 3, "expected a function's name, found 1"),
+    ("fn f() { loop :a.b { } }", 3, "expected a label, found a.b"),
+    ("fn f(%a: i64) {\n %b = add %a\n %c = add %a, %a\n}", 4, "expected ',', found the end of the line"),
+    ("fn f(%a: i64) {\n %b = add %a, 2\n}", 4, "expected ':', found the end of the line"),
+    ("fn f(%a: i64) {\n return %a,\n}", 4, "expected a value, found the end of the line"),
+    ("fn f() {\n return 2:i64\n 1:i64\n}", 5, "expected an operation, found 1"),
+    ("fn f(%a: i64) { return %a { } }", 3, "expected an operation, found {"),
+    ("fn f(%a: i64) { return from f, %a { } }", 3, "expected an operation, found {"),
+    ("fn f() { " + "scope { " * 501 + "}" * 501 + " }", 3, "blocks nested too deeply"),
+    ("fn f(%a: i64" + "[:]" * 501 + ") { return }", 3, "a type nested too deeply"),
+    ("local", 3, "expected 'fn', found local"),
+    (("fn f() { return }\n",), 1, "expected 'module', found fn"),
+    (("module fast\n",), 1, "expected debug or release, found fast"),
+    (('module debug\nfile 1 "a"\n',), 2, "expected file 0"),
+]
+
+
+def lines(text):
+    """The lines that say something."""
+    return [s for s in text.splitlines() if s.strip() and not s.lstrip().startswith("//")]
+
+
+def differ(want, got):
+    for w, g in zip_longest(want, got, fillvalue="nothing"):
+        if w != g:
+            return f"expected: {w}\n     got: {g}"
+    return None
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--goose-ir", required=True, type=Path)
+    exe = ap.parse_args().goose_ir.resolve()
+
+    def ir(*args, text=None):
+        # Bytes, so that Windows changes no line ends.
+        r = subprocess.run([exe, *args], input=text.encode() if text is not None else None,
+                           capture_output=True, timeout=60)
+        return r.returncode, r.stdout.decode().replace("\r\n", "\n"), r.stderr.decode().replace("\r\n", "\n")
+
+    def program(path):
+        text = path.read_text(encoding="utf-8")
+        code, out, err = ir("print", path)
+        if code or err:
+            return f"exit code {code}: {err}"
+        return differ(lines(text), lines(out)) or (
+            None if ir("print", "-", text=out) == (0, out, "") else "printing it again changes it")
+
+    def types(path):
+        want = path.read_text(encoding="utf-8")
+        code, out, err = ir("print", "--types", path)
+        return differ(want.splitlines(), out.splitlines()) or (f"exit code {code}: {err}" if code or err else None)
+
+    def layout(text, want):
+        got = ir("print", "-", text=text)
+        return None if got == (0, want, "") else f"expected:\n{want}got:\n{got[1]}{got[2]}"
+
+    def error(text, line, message):
+        text = text[0] if isinstance(text, tuple) else HEAD + text
+        want = (1, "", f"-:{line}: error: {message}\n") if message else (0, HEAD, "")
+        got = ir("print", "-", text=text)
+        return None if got == want else f"expected: {want}\n     got: {got}"
+
+    programs = sorted((HERE / "programs").glob("*.hir"))
+    jobs = [(p.name, program, (p,)) for p in programs]
+    jobs.append(("types.hir", types, (HERE / "types.hir",)))
+    jobs += [(name, layout, (text, want)) for name, text, want in LAYOUTS]
+    jobs += [(message or "an empty module", error, (text, line, message)) for text, line, message in ERRORS]
+    with ThreadPoolExecutor() as pool:
+        results = list(pool.map(lambda j: j[1](*j[2]), jobs))
+    failed = 0
+    for (name, _, _), result in zip(jobs, results):
+        if result:
+            failed += 1
+            print(f"FAIL {name}\n     {result}")
+
+    used = set()
+    for p in programs:
+        for s in lines(p.read_text(encoding="utf-8")):
+            m = re.match(r"(?:%[^=]*= )?(build \w+|for ref|return from|[a-z_.]+)", s.strip())
+            if m:
+                used.add(m[1])
+    code, ops, _ = ir("ops")
+    unused = [op for op in ops.split("\n") if op and op not in used]
+    if code or "unreachable\n" not in ops:
+        failed += 1
+        print("FAIL goose-ir ops")
+    elif unused:
+        failed += 1
+        print("FAIL no program uses:", ", ".join(unused))
+    print(f"{len(jobs) + 1 - failed} passed, {failed} failed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,57 @@
+// test/optimizer/bce_receiver_push.goose. The push goes to the array that `r`
+// referred to before its argument ran, and the last line's index is -1.
+//
+//  2  fn main() {
+//  3      var a: i64[>..] = [1, 2, 3];
+//  4      var b: i64[>..] = [];
+//  5      var r .= a;
+//  6      fn change() -> i64 { r .= b; return 9; }
+//  7      r.push(change());
+//  8      print(a, " ", r.len);
+//  9      print(r[r.len - 1]); // bce:keep
+// 10  }
+module debug
+file 0 "test/optimizer/bce_receiver_push.goose"
+
+fn main() !2 {
+    local @a: i64[>..] !3
+    build init @a as $a !3 {
+        write $a, 1:i64
+        write $a, 2:i64
+        write $a, 3:i64
+    }
+    local @b: i64[>..] !4
+    build init @b as $b !4 {
+    }
+    local @r: i64[>..]& !5
+    %ra = ref @a !5
+    store @r, %ra !5
+    %recv = load @r !7
+    %e = call main.change() with @r, @b !7
+    push %recv.*, %e !7
+    print as $l1 !8 {
+        render $l1, @a !8
+        render $l1, " " !8
+        %r1 = load @r !8
+        %n1 = len %r1.* !8
+        render $l1, %n1 !8
+    }
+    print as $l2 !9 {
+        // `r` is read twice: for the element, and in the index.
+        %r2 = load @r !9
+        %n2 = len %r2.* !9
+        %r3 = load @r !9
+        %n3 = len %r3.* !9
+        %i = sub %n3, 1:i64 !9
+        check.bounds %i, %n2 !9
+        %v = load %r2.*[%i < %n2] !9
+        render $l2, %v !9
+    }
+    return
+}
+
+fn main.change() with @r: i64[>..]&, @b: i64[>..] -> i64 !6 {
+    %rb = ref @b !6
+    store @r, %rb !6
+    return 9:i64 !6
+}

@@ -1,0 +1,88 @@
+// append.goose. The elements of an append join the array in one step, when the
+// region ends; until then the array is what it was.
+module debug
+file 0 "append.goose"
+
+fn show(%xs: i64[>..]&) !2 {
+    print as $l !2 {
+        %n = len %xs.*
+        render $l, %n
+        render $l, " "
+        render $l, %xs.*
+    }
+    return
+}
+
+fn view(%xs: i64[>..]&) -> i64[>..] !3 {
+    call show(%xs) !4
+    return !5 {
+        build result 0 as $r !5 {
+            %n1 = len %xs.*
+            write $r, %n1
+            %n2 = len %xs.*
+            check.bounds 0:i64, %n2 !5
+            %x = load %xs.*[0:i64 < %n2]
+            write $r, %x
+            %n3 = len %xs.*
+            write $r, %n3
+        }
+    }
+}
+
+fn grow(%xs: i64[>..]&, %x: i64) -> i64 !7 {
+    push %xs.*, %x !8
+    return %x !9
+}
+
+fn partly(%xs: i64[>..]&, %stop: bool) !11 {
+    defer !12 {
+        call show(%xs) !12
+    }
+    // The elements come first, since one of them pushes to the same array. The
+    // return leaves that push in place.
+    %n1 = len %xs.* !13
+    %g = call grow(%xs, 50:i64) !13
+    %n2 = if %stop -> i64 !13 {
+        return !13
+    } else {
+        %n = len %xs.* !13
+        produce %n
+    }
+    build append %xs.* as $d !13 {
+        write $d, %n1
+        write $d, %g
+        write $d, %n2
+    }
+    return
+}
+
+fn main() !15 {
+    local @a: i64[>..] !16
+    build init @a as $a !16 {
+        write $a, 1:i64
+    }
+    %r = ref @a
+    build append @a as $d1 !17 {
+        call view(%r) into $d1 !17
+    }
+    // The defer runs when its block ends, which is before the append does.
+    build append @a as $d2 !18 {
+        scope !18 {
+            defer !18 {
+                call show(%r) !18
+            }
+            call view(%r) into $d2 !18
+        }
+    }
+    call partly(%r, true) !19
+    call partly(%r, false) !20
+    // The array may change inside the region until something is built.
+    build append @a as $d3 !21 {
+        %n = len @a
+        check.pop %n !21
+        pop @a !21
+        call view(%r) into $d3 !21
+    }
+    call show(%r) !22
+    return
+}

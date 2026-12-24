@@ -1,0 +1,61 @@
+// ending.goose.
+module debug
+file 0 "ending.goose"
+
+fn pick(%n: i64) -> i64 !3 {
+    %over = gt %n, 2:i64
+    if %over !4 {
+        // The checker knows that this call does not come back.
+        call stop(%n) !4
+        unreachable
+    } else {
+        return %n !4
+    }
+    unreachable
+}
+
+fn stop(%n: i64) !6 {
+    defer !7 {
+        print as $l1 !7 {
+            render $l1, "never"
+        }
+    }
+    print as $l2 !8 {
+        render $l2, "stop "
+        %over = gt %n, 3:i64
+        %m = if %over -> i64 !8 {
+            exit %n !8
+        } else {
+            produce %n
+        }
+        render $l2, %m
+    }
+    %three = eq %n, 3:i64
+    if %three !9 {
+        abort "three" !9
+    }
+    local @hi: u8[2] !10
+    build init @hi as $hi !10 {
+        write $hi, 72:u8
+        write $hi, 105:u8
+    }
+    %s = slice @hi, 0:i64, 2:i64, 2:i64
+    abort %s !11
+}
+
+fn main() !13 {
+    defer !14 {
+        print as $l1 !14 {
+            render $l1, "never"
+        }
+    }
+    %a = call pick(1:i64) !15
+    %one = eq %a, 1:i64
+    check.assert %one !15
+    print as $l2 !16 {
+        %b = call pick(2:i64) !16
+        render $l2, %b
+    }
+    %c = call pick(7:i64) !17
+    return
+}

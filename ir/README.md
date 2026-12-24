@@ -1,0 +1,390 @@
+# HIR reference
+
+HIR is the form a Goose program takes right after type checking. This file says
+what it consists of and what each operation means.
+[The design](../docs/design/ir.md) says why.
+
+| File | |
+|---|---|
+| [hir.h](hir.h) | the data structures, and the table of operations |
+| [hir_text.h](hir_text.h) | the text form: printer and reader |
+| [main.cpp](main.cpp) | `goose-ir`, the program that works on it |
+| [test/](test) | programs written in HIR by hand, and the test script |
+
+```sh
+cmake --build build --target goose-ir
+build/ir/goose-ir print ir/test/programs/receiver_push.hir     # --types adds types
+python ir/test/run.py --goose-ir build/ir/goose-ir
+```
+
+It covers part of the language so far: integers and booleans, locals, control
+flow, calls and captured variables, references and slices, fixed-size and
+grow-only arrays of fixed-size elements, `defer`, `return … from`, and `print`.
+Among what does not fit yet are text constants and default slices as values
+(both are slices of storage that never ends), `str` and `format`, and
+`check_length`, which depends on the size of the stacks.
+
+## A module
+
+```
+module debug
+file 0 "prog.goose"
+file 1 "stdlib/std.goose" library
+
+fn half(%n: i64) -> i64 !3 {
+    %h = div %n, 2:i64 !4      // !4: line 4 of file 0. !1:4 is line 4 of file 1.
+    return %h
+}
+```
+
+`debug` or `release` is part of the module, since it decides what overflow
+does. The program starts at `main`.
+
+A function is one specialization. Functions have unique names in a module, and
+values, storage, sinks and labels in their function, so two of the same name in
+the source get a suffix: `each#2`. A name starts with a letter or `_`, and goes
+on with letters, digits, `_` and `#`. A function's may be several of those,
+joined by dots.
+
+Layout and `//` comments mean nothing. The printer writes one operation a line.
+
+**Positions.** Every call has one, and every operation that can abort.
+
+**A failure** ends the program with exit code 1 and one line on standard error,
+`goose runtime error: MESSAGE (FILE:LINE)`. The position is the operation's. If
+that is in a `library` file, it is that of the innermost active call at a
+position in one of the program's own files
+([spec §9.3](../docs/goose_spec.md#93-what-the-runtime-still-checks)).
+Recursion without end fails as well, with `native call stack overflow` and no
+position.
+
+**A mistake** is what a right translation of a checked program never does, such
+as using a reference after what it refers to has ended. This text says of each
+that it may not happen. It is not a failure of the program, and the interpreter
+reports it as an error in the HIR.
+
+## Names
+
+| | |
+|---|---|
+| `%x` | A **value**. Given once, by an operation, a parameter or a binder. |
+| `@x` | **Storage**: a local, or storage the caller hands over. |
+| `$x` | A **sink**: an array or a line of text being built. |
+| `:x` | A label. |
+
+**Types** are written as in Goose: `bool`, `i8` to `u64`, `T[4]`, `T[>..]`,
+`T[:]`, `T&`. There is no `const`, which the checker has already enforced, and
+there are no references to references. A value has any type but `T[>..]`, which
+is only ever storage or being built. Immediates carry their type: `1:i64`,
+`true`. Indices, bounds and lengths are `i64`.
+
+**A value** can be used after its definition, up to the end of the block that
+the definition is in. If that is the block of a `build`, `print` or `scope`,
+which has no way on but through its end, the value can be used after it too, up
+to the end of the next block out, and so on. Every other block (of an `if`, a
+loop, a `block`, a `return`, a `defer`) keeps its values to itself, even where
+one could tell that the definition must have run.
+
+**Storage** begins where its `local` runs, without contents, and ends when the
+block holding the `local` is left. Running the `local` again, in the next
+iteration or a recursive call, makes new storage. Storage may not be read before
+it has contents.
+
+**A reference** is storage and a position in it. A slice is that and a length.
+Neither may be used, except to compare or copy it, once the storage has ended,
+or once an element it leads to has been removed. A later `push` in the same
+place makes a new element, and does not bring the old one back.
+
+**A sink** can be written, or handed to a call, inside the region that names
+it, but not in a `defer` there. It has no other use.
+
+## Places
+
+A place says where something is: `@a`, `@a[%i < %n]`, `%r.*`, `%r.*[%i < %n]`,
+`%s[%i < %n]`. It starts at storage, or at a value that is a reference or a
+slice. Each step goes through a reference (`.*`) or to an element.
+
+**Finding a place reads no memory.** So the only step through a reference or a
+slice is the first, from a value. To go further, load the next reference first.
+That keeps the order of evaluation visible:
+
+```
+%recv = load @r                           // r.push(change()): r is read first
+%e = call change() with @r, @b
+push %recv.*, %e
+```
+
+The one exception is the path of a `for` ([below](#loops)).
+
+**An index says what it was checked against.** In `@a[%i < %n]`, `< %n` is a
+claim and not a check: the check is an operation of its own, before it.
+
+```
+%n = len @a
+%i = call next()
+check.bounds %i, %n !7
+%v = load @a[%i < %n]
+```
+
+A claim that is false is a mistake, and so is an element that does not exist. If
+a pass removes a check that was needed, the claim fails, even where the array
+has grown in the meantime. Such a pass has to leave something in the check's
+place while it is tested, since the access may come later than the check, or
+never. For an array of a fixed size, the claim is that size.
+
+## Operations
+
+`P` is a place, and `%x` a value or an immediate. `A` is a place that holds an
+array, or a slice value: a slice in storage is loaded first.
+
+### Storage and memory
+
+| | |
+|---|---|
+| `local @x: T` | New storage, without contents. |
+| `%v = load P` | |
+| `store P, %v` | The first store to a local gives it its contents. |
+| `%r = ref P` | A reference to P. |
+| `%n = len A` | The number of elements. |
+| `%s = slice A, %lo, %hi, %n` | A view of the elements from `%lo` up to `%hi`. `%n` is the length they were checked against, a claim like an index's. |
+
+Storing a fixed-size array copies it whole, as if the value were complete
+first.
+
+### Integers and booleans
+
+Both operands have the same type, except in a shift. Arithmetic is done in that
+type, and gives it; comparisons give a `bool`. Signed overflow aborts in a debug
+build and wraps in a release build. Unsigned arithmetic wraps in both
+([spec §6.2](../docs/goose_spec.md#62-integer-semantics)).
+
+| | |
+|---|---|
+| `add` `sub` `mul` `neg` | `neg` only of a signed type. |
+| `div` | Rounds toward zero. The divisor may not be 0 (`check.divisor`). The smallest `i64` divided by -1 aborts in both builds; for narrower types that is an ordinary overflow. |
+| `mod` | Euclidean: from 0 up to the divisor's magnitude, whatever the signs. The divisor may not be 0. It never overflows. |
+| `and` `or` `xor` `inv` | On the bits of integers. |
+| `shl` `shr` | Of the first operand's type, and gives it. The count is of any integer type, and only its low bits count (`%n` and width - 1). `shl` drops the bits that leave the type, `shr` copies the sign bit of a signed type. They never abort. |
+| `not` | Of a `bool`. |
+| `eq` `ne` | Of integers, two bools, two references (the same storage and position) or two slices (that, and the same length). |
+| `lt` `le` `gt` `ge` | Of integers, signed or unsigned as their type is. |
+| `%w = conv T, %v` | Between integer types. Goose's `as`, and its implicit conversions: a value that does not fit aborts in a debug build and loses its high bits in a release build. A narrower signed value is sign-extended. |
+| `%w = wrap T, %v` | The same without the abort. Goose's `as!`. |
+
+| What aborts | Message |
+|---|---|
+| `add` `sub` `mul` `div`, in a debug build | `integer overflow (debug): 100 + 100 at i8` |
+| `neg`, in a debug build | `integer overflow (debug): -(-128) at i8` |
+| the smallest `i64` divided by -1 | `integer overflow in division` |
+| `conv`, in a debug build | `as conversion out of range (debug): 300 as u8` |
+
+### Checks
+
+Each aborts, or does nothing. A check can be removed once it is proven. The
+operands are `i64`, but `check.divisor` takes any integer and `check.assert` a
+`bool`.
+
+| | Aborts unless | Message |
+|---|---|---|
+| `check.bounds %i, %n` | 0 <= i < n | `index … out of bounds (length …)` |
+| `check.slice %lo, %hi, %n` | 0 <= lo <= hi <= n | `slice bounds out of range` |
+| `check.divisor %d` | d is not 0 | `division by zero` |
+| `check.pop %n` | n > 0 | `pop on empty array` |
+| `check.pop_n %k, %n` | 0 <= k <= n | `pop_n count negative or beyond the array's length` |
+| `check.resize %k` | 0 <= k | `resize to a negative length` |
+| `check.shrink %k, %n` | k <= n | `resize growth requires a fill value` |
+| `check.assert %c` | c | `assert failed` |
+
+### Arrays that grow
+
+| | |
+|---|---|
+| `push P, %v`, `%r = push P, %v` | Adds an element, and gives a reference to it. |
+| `pop P`, `%v = pop P` | Removes the last element, and gives it. The array may not be empty (`check.pop`). |
+| `truncate P, %n` | Keeps the first `%n` elements, of at least that many. |
+
+The elements of an array of references are references already, and there are
+none to those. So there `push` gives nothing, and `for ref` is not for them.
+Goose's `a.push(r)` then gives `r`, and its `for &e in a` is a plain `for`.
+
+### Building
+
+An array that is too long, or of a length not known, to be a value is built
+where it will stay, by a region that writes it from front to back:
+
+```
+build init @a as $a {
+    write $a, 1:i64
+    %x = call f()
+    write $a, %x
+}
+```
+
+| Region | When its end is reached |
+|---|---|
+| `build init @x as $d { … }` | The elements become the contents of the local. It had none. |
+| `build assign P as $d { … }` | They become the contents of P, **which was emptied when the region was entered**. |
+| `build append P as $d { … }` | They join P, all at once. |
+| `build result 1 as $d { … }` | They become that result of the [return](#calls-and-returns) around it. |
+
+| In the region | |
+|---|---|
+| `write $d, %v` | Adds an element. |
+| `copy $d, A` | Adds the elements of an array or slice. |
+| `call f() into $d` | Adds the elements of an array that a call returns. |
+
+**What a region has built is its own until its end is reached.** An exit that
+leaves it (`return`, `break`, `continue`, a `return … from` that passes
+through) drops that, and does nothing else. What was done before stays done: P
+was emptied by a `build assign`, and may have changed before the first `write`
+of a `build append`.
+
+A `build init`, `build assign` or `build result` may have another region for the
+same target in it. That is for an exit that brings a value of its own. In
+`x = block { [1, if c { break [7, 8]; } else { 2 }] }`, the inner region ends and
+x is `[7, 8]`. Then the `break` leaves the outer region, and drops its `[1]`. In
+the end a local has had contents built once, and each result of a return as
+well, whichever way was taken.
+
+* `build init` is also how a fixed-size array is made, with exactly as many
+  elements as its type says. The others are for a `T[>..]`.
+* While a `build assign` is open, nothing but another such region may use P.
+* While a `build append` is open, P is an ordinary array without the new
+  elements. But from the first `write`, `copy` or `call … into` on, P may not
+  grow or shrink until the region ends: the new elements are being built behind
+  it.
+
+### Printing
+
+```
+print as $t {
+    render $t, @a
+    render $t, " "
+    %n = len @a
+    render $t, %n
+}
+```
+
+`print` builds a line of text, and writes it with a newline when the region
+ends. An exit out of it writes nothing. Each `render` adds the text of a
+value, of what is at a place of any type, or a constant, as it is at that
+moment: in `print(a, " ", grow())`, a push in `grow` comes too late to show. The
+text is that of [spec §3.7](../docs/goose_spec.md#37-text): a reference shows
+what it refers to, and an array of `u8` its bytes, or a quoted text where it is
+an element.
+
+### Calls and returns
+
+```
+%p, %q = call f(%a, 1:i64) with @c into $d
+```
+
+* In parentheses, a value for each parameter.
+* `with`: storage, for the storage the function lists after its own `with`.
+  That is a variable of an enclosing function which this one names, or which
+  one that it calls needs in turn. Or, marked `own`, it is a `T[>..]` passed by
+  value. The caller builds that in a local when the argument's turn comes, and
+  does not touch it again.
+* `into`: a sink for each result that is a `T[>..]`, in order.
+* On the left, a name for each of the other results, in order.
+
+```
+return %x, 2:i64                    // no result is a T[>..]
+return {                            // -> i64[>..], i64
+    build result 0 as $r { … }
+    produce %x                      // the other results, in order
+}
+return from f, %x                   // both forms, for another function
+```
+
+`return from f` leaves the innermost active call of `f`, and gives that call its
+results.
+
+**A return owns its results.** Those built in its region are for that return
+alone. If another exit leaves the region, they are dropped, finished or not. In
+`return [1], if c { return [7, 8], 9; } else { 2 };`, the inner return finishes
+its two results and then leaves the outer one, whose `[1]` goes with it.
+
+### Control
+
+| | |
+|---|---|
+| `if %c { … } else { … }` | `%v = if %c -> T { … }`: each branch that reaches its end has a `produce`. |
+| `scope { … }` | Only a scope. |
+| `block :l { … }` | Can be left with `break :l`. `%v = block :l -> T { … }`: its end has a `produce`, and each break a value. |
+| `loop :l { … }` | Repeats until it is left. `%v = loop :l -> T { … }`: each break has a value. |
+| `produce %v` | Ends the block it is in, as the value of the `if`, `block` or `return` around it. |
+| `break :l`, `break :l, %v` | Out of any loop or a `block`. |
+| `continue :l` | On to the next iteration. |
+| `defer { … }` | Runs the block when the block that the `defer` is in is left. No exit may leave it, `return … from` in a function it calls included. It may end the program. |
+| `abort "text"`, `abort %s` | The text of an abort may be a slice of `u8`. |
+| `exit %c` | Ends the program with that code. |
+| `unreachable` | Ends a block that the checker knows is not reached to its end: after a call that never returns, or a loop without a break. It may not be reached. |
+
+`produce`, `break`, `continue`, `abort`, `exit`, `unreachable` and the returns
+**end their block**: nothing follows them. A function's body ends in one of
+them, and so does every block that has to produce a value.
+
+**Leaving a block.** Every block is a scope. When its end is reached, the defers
+it has come past run, the latest first. Then its storage ends, and what it
+built goes to where it belongs.
+
+An exit first completes its value, or its results. Then it leaves one block
+after another, from the innermost out to its target. For each, the defers run,
+what the block was building is dropped, and its storage ends. Only then does
+the target have the value.
+
+`abort`, any other failure and `exit` leave no block: no defer runs, or goes on
+running, and an open `print` writes nothing.
+
+### Loops
+
+| | |
+|---|---|
+| `for %x in A :l { … }` | A copy of each element. `for %x, %i in …` also binds the index. |
+| `for ref %x in A :l { … }` | A reference to each element. |
+| `count %i = %lo, %hi :l { … }` | From `%lo` up to `%hi`, which is not included. None if `%lo >= %hi`. All three have one integer type. |
+
+`for` takes a **path**: a place that may read memory on its way (`@r.*`,
+`@s` where that holds a slice, `@rows[%i < %n].*`), or a slice value. Before each
+iteration it follows the path again and compares the index with the length it
+finds. So pushes in the body extend the loop, and a body that points `r`
+elsewhere continues it there, at the next index. To walk what `r` refers to at
+the start, load `r` and use the value.
+
+The indices on a path are not evaluated again, and are not checked again
+either. So a path may not have an index after a step that reads memory, unless
+the array there has a fixed size. The other loops are written out:
+
+`for x in r[f()]`, where `r` is a variable that is a reference, first evaluates
+`r[f()]` as anywhere else, with its check: `r` is loaded, then its length, then
+`f` runs. After that comes a `loop`, which for every iteration, the first
+included, loads `r`, checks the same index against the length there, and
+compares its own count with the length of what it finds. (The loops at the end
+of [loops.hir](test/programs/loops.hir) leave out the first check, since nothing
+can happen between it and the second.)
+
+## Written out
+
+What Goose has and HIR does not, in the terms above.
+[expansions.hir](test/programs/expansions.hir) and
+[refs.hir](test/programs/refs.hir) have an example of each.
+
+| Goose | HIR |
+|---|---|
+| `while c { … }` | A `loop` that begins with the condition, and a `break`. |
+| `a && b`, `a \|\| b` | An `if` with a value. |
+| `xs, ys = f()` | The call builds into new locals. Then each target is assigned, in order. |
+| `for i: u8 in 0..256` | A `count` in a wider type, and a `wrap` in the loop. |
+| `for i, k in lo..hi` | A `count` from 0, and `%i` computed from it. |
+| `xs = block { … break [1]; … }` | `truncate xs, 0`, then a `build assign` for each value, inside the block. |
+| `a = [x, y]`, of a fixed size | A local with `build init`, a `load` and a `store`. |
+| `[v; n]` | A `count` that writes. |
+| `xs.resize(n, v)`, `xs.resize(n)`, `xs.pop_n(n)`, `xs.clear()` | The arguments first, then the length, the checks, and a `build append` or a `truncate`. |
+| `a == b`, of arrays or slices | A slice of each, a comparison of the lengths, and a loop. Elements that are references or slices compare with `eq`. |
+| `a + b`, `-a`, `a * s`, of fixed-size arrays | A loop over the elements. |
+| an operand of these that is a fixed-size array | Like any value, it is loaded when its turn comes, and put in a local to be walked: in `a == f()`, `f` may change `a`. A `T[>..]` or a slice is only viewed. |
+| `x[..^k]` | The end is computed in `u64` and wrapped back, so that no `k` overflows. |
+| an index or bound of another type | `wrap i64`, never `conv`: a `u64` too large becomes negative, and fails the check as it should. |
+| the elements of an `append`ed literal | Evaluated before the first `write`, since they may push to the array. |
+| a temporary | A local at the start of a `scope` around its statement, or of the loop's block for one in the condition of a `while`. Its `build init` stays where the value is made. |

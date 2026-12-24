@@ -1,0 +1,154 @@
+// calls.goose.
+module debug
+file 0 "calls.goose"
+
+// An array passed by value is storage that the function owns.
+fn total(%k: i64) with own @xs: i64[>..] -> i64 !3 {
+    push @xs, %k !4
+    local @n: i64 !5
+    store @n, 0:i64 !5
+    for %x in @xs !6 {
+        %n0 = load @n
+        %n1 = add %n0, %x !6
+        store @n, %n1
+    }
+    %n = load @n !7
+    return %n !7
+}
+
+fn mixed(%n: i64) -> i64, i64[>..], bool !9 {
+    return !9 {
+        build result 1 as $r !9 {
+            write $r, %n
+            %m = add %n, 1:i64 !9
+            write $r, %m
+        }
+        %over = gt %n, 2:i64
+        produce %n, %over
+    }
+}
+
+fn forward(%n: i64) -> i64, i64[>..], bool !10 {
+    return !10 {
+        build result 1 as $r !10 {
+            %a, %b = call mixed(%n) into $r !10
+        }
+        produce %a, %b
+    }
+}
+
+// `each` for the block that `find` passes. It hands on what the block names.
+fn each#1(%xs: i64[:]) with @want: i64 !11 {
+    for %x in %xs !11 {
+        call find.block(%x) with @want !11
+    }
+    return
+}
+
+fn find(%xs: i64[:], %want: i64) -> i64 !12 {
+    local @want: i64
+    store @want, %want
+    call each#1(%xs) with @want !13
+    return -1:i64 !14
+}
+
+// The return leaves the function that the block is written in.
+fn find.block(%x: i64) with @want: i64 !13 {
+    %w = load @want !13
+    %same = eq %x, %w !13
+    if %same !13 {
+        %v = mul %x, 10:i64 !13
+        return from find, %v !13
+    }
+    return
+}
+
+// The return leaves the innermost of the calls of `depth`.
+fn depth(%n: i64) -> i64 !16 {
+    %zero = eq %n, 0:i64 !18
+    if %zero !18 {
+        call depth.out(100:i64) !18
+        unreachable
+    }
+    %m = sub %n, 1:i64 !19
+    %d = call depth(%m) !19
+    %v = add %d, 1:i64 !19
+    return %v !19
+}
+
+fn depth.out(%v: i64) !17 {
+    return from depth, %v !17
+}
+
+fn main() !21 {
+    local @a: i64[>..] !22
+    build init @a as $a !22 {
+        write $a, 1:i64
+        write $a, 2:i64
+    }
+    scope !23 {
+        local @arg1: i64[>..]
+        local @arg2: i64[>..]
+        print as $l1 !23 {
+            build init @arg1 as $arg1 !23 {
+                copy $arg1, @a
+            }
+            %t1 = call total(5:i64) with @arg1 !23
+            render $l1, %t1
+            render $l1, " "
+            build init @arg2 as $arg2 !23 {
+                write $arg2, 4:i64
+            }
+            %n = len @a
+            %t2 = call total(%n) with @arg2 !23
+            render $l1, %t2
+            render $l1, " "
+            render $l1, @a
+        }
+    }
+    local @y: i64[>..] !24
+    build init @y as $y !24 {
+        %x, %z = call forward(3:i64) into $y !24
+    }
+    print as $l2 !25 {
+        render $l2, %x
+        render $l2, " "
+        render $l2, @y
+        render $l2, " "
+        render $l2, %z
+    }
+    print as $l3 !26 {
+        %n1 = len @a
+        %s1 = slice @a, 0:i64, %n1, %n1
+        %f1 = call find(%s1, 2:i64) !26
+        render $l3, %f1
+        render $l3, " "
+        %n2 = len @a
+        %s2 = slice @a, 0:i64, %n2, %n2
+        %f2 = call find(%s2, 9:i64) !26
+        render $l3, %f2
+    }
+    print as $l4 !27 {
+        %d = call depth(3:i64) !27
+        render $l4, %d
+    }
+    local @count: i64 !28
+    store @count, 0:i64 !28
+    %unused = call main.bump(2:i64) with @count !30
+    print as $l5 !31 {
+        %b = call main.bump(3:i64) with @count !31
+        render $l5, %b
+        render $l5, " "
+        %c = load @count
+        render $l5, %c
+    }
+    return
+}
+
+fn main.bump(%by: i64) with @count: i64 -> i64 !29 {
+    %c0 = load @count !29
+    %c1 = add %c0, %by !29
+    store @count, %c1 !29
+    %c2 = load @count !29
+    return %c2 !29
+}

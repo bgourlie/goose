@@ -270,3 +270,5 @@ if(GOOSE_BUILD_LSP_TESTS)
     add_test(NAME lsp_call_hierarchy COMMAND goose_lsp_test
         "${CMAKE_CURRENT_SOURCE_DIR}/stdlib" "${CMAKE_CURRENT_BINARY_DIR}/lsp_calls.goose")
 endif()
+
+add_subdirectory(ir EXCLUDE_FROM_ALL)  # goose-ir (docs/design/ir.md)
