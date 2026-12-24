@@ -1,0 +1,202 @@
+module debug
+file 0 "forms.goose"
+
+fn main() !32 {
+    print as $l !33 {
+        %v = call values(3:i32, 4:i64) !33
+        render $l, %v !33
+        %v#2 = call arms(7:i64) !33
+        render $l, %v#2 !33
+    }
+    call loops(2:i64) !34
+    call never() !35
+    unreachable !35
+}
+
+fn values(%a: i32, %b: i64) -> i64 !6 {
+    local @b: i64 !6
+    store @b, %b !6
+    %v = add %a, 1:i32 !7
+    local @c: i32 !7
+    store @c, %v !7
+    %v#2 = load @b !8
+    %v#3 = load @c !8
+    %v#4 = conv i64, %v#3 !8
+    %v#5 = add %v#2, %v#4 !8
+    store @b, %v#5 !8
+    %v#6 = shl 1:i64, 3:i64 !9
+    %v#7 = conv u8, %v#6 !9
+    local @d: u8 !9
+    store @d, %v#7 !9
+    %v#8, %v#9 = call both() !10
+    local @e: i64 !10
+    store @e, %v#8 !10
+    local @f: bool !10
+    store @f, %v#9 !10
+    %v#10 = load @f !11
+    %v#13 = if %v#10 -> bool !11 {
+        %v#11 = load @b !11
+        %v#12 = gt %v#11, 2:i64 !11
+        produce %v#12 !11
+    } else {
+        produce false !11
+    }
+    %v#16 = if %v#13 -> bool !11 {
+        produce true !11
+    } else {
+        %v#14 = load @f !11
+        %v#15 = not %v#14 !11
+        produce %v#15 !11
+    }
+    local @g: bool !11
+    store @g, %v#16 !11
+    print as $l !12 {
+        render $l, "g " !12
+        %v#17 = load @g !12
+        render $l, %v#17 !12
+        %v#18 = load @d !12
+        %v#19 = wrap i8, %v#18 !12
+        render $l, %v#19 !12
+    }
+    %v#20 = load @g !13
+    %v#25 = if %v#20 -> i64 !13 {
+        %v#21 = load @e !13
+        %v#22 = load @b !13
+        check.divisor %v#22 !13
+        %v#23 = div %v#21, %v#22 !13
+        produce %v#23 !13
+    } else {
+        %v#24 = conv i64, %a !13
+        produce %v#24 !13
+    }
+    return %v#25 !13
+}
+
+fn arms(%n: i64) -> i64 !16 {
+    block :arms !17 {
+        %v = eq %n, 1:i64 !17
+        if %v !17 {
+            print as $l !17 {
+                render $l, "one" !17
+            }
+            break :arms !17
+        }
+        %v#2 = eq %n, 2:i64 !17
+        if %v#2 !17 {
+            return 2:i64 !17
+        }
+        print as $l#2 !17 {
+            render $l#2, "more" !17
+        }
+    }
+    %v#9 = block :arms#2 -> i64 !18 {
+        %v#3 = eq %n, 0:i64 !18
+        if %v#3 !18 {
+            break :arms#2, 5:i64 !18
+        }
+        %v#4 = ge %n, 2:i64 !18
+        %v#6 = if %v#4 -> bool !18 {
+            %v#5 = le %n, 3:i64 !18
+            produce %v#5 !18
+        } else {
+            produce false !18
+        }
+        %v#8 = if %v#6 -> bool !18 {
+            produce true !18
+        } else {
+            %v#7 = eq %n, 7:i64 !18
+            produce %v#7 !18
+        }
+        if %v#8 !18 {
+            return 1:i64 !18
+        }
+        produce %n !18
+    }
+    return %v#9 !16
+}
+
+fn loops(%n: i64) !21 {
+    %v = gt %n, 0:i64 !22
+    if %v !22 {
+    } else {
+        return !22
+    }
+    local @i: i64 !23
+    store @i, 0:i64 !23
+    loop :loop !24 {
+        %v#2 = load @i !24
+        %v#3 = lt %v#2, %n !24
+        if %v#3 !24 {
+        } else {
+            break :loop !24
+        }
+        %v#4 = load @i !24
+        %v#5 = add %v#4, 1:i64 !24
+        store @i, %v#5 !24
+        %v#6 = load @i !24
+        %v#7 = eq %v#6, 3:i64 !24
+        if %v#7 !24 {
+            continue :loop !24
+        }
+    }
+    count %k = 250:i64, 256:i64 :loop#2 !25 {
+        %v#8 = wrap u8, %k !25
+        %v#9 = conv i64, %v#8 !25
+        %v#10 = eq %v#9, %n !25
+        if %v#10 !25 {
+            break :loop#2 !25
+        }
+    }
+    %v#11 = neg %n !26
+    %v#12 = lt %v#11, %n !26
+    if %v#12 !26 {
+        %v#13 = wrap u64, %v#11 !26
+        %v#14 = wrap u64, %n !26
+        %v#15 = sub %v#14, %v#13 !26
+        count %u = 0:u64, %v#15 !26 {
+            %v#16 = wrap i64, %u !26
+            %v#17 = add %v#13, %u !26
+            %v#18 = wrap i64, %v#17 !26
+            print as $l !26 {
+                render $l, %v#18 !26
+                render $l, %v#16 !26
+            }
+        }
+    }
+    %v#24 = loop :loop#3 -> i64 !27 {
+        %v#19 = load @i !27
+        %v#20 = gt %v#19, 9:i64 !27
+        if %v#20 !27 {
+            %v#21 = load @i !27
+            break :loop#3, %v#21 !27
+        }
+        %v#22 = load @i !27
+        %v#23 = mul %v#22, 2:i64 !27
+        store @i, %v#23 !27
+    }
+    local @last: i64 !27
+    store @last, %v#24 !27
+    %v#28 = block :block -> i64 !28 {
+        %v#25 = load @last !28
+        %v#26 = eq %v#25, 10:i64 !28
+        if %v#26 !28 {
+            break :block, 0:i64 !28
+        }
+        %v#27 = load @last !28
+        produce %v#27 !28
+    }
+    local @same: i64 !28
+    store @same, %v#28 !28
+    %v#29 = load @same !29
+    %v#30 = ne %v#29, 5:i64 !29
+    check.assert %v#30 !29
+    return !21
+}
+
+fn never() !4 {
+    abort "no" !4
+}
+
+fn both() -> i64, bool !3 {
+    return 1:i64, true !3
+}

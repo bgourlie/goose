@@ -10,15 +10,19 @@ what it consists of and what each operation means.
 | [hir_text.h](hir_text.h) | the text form: printer and reader |
 | [verify.h](verify.h) | the verifier: whether a module is what this file says |
 | [interp.h](interp.h) | the interpreter: runs a module, and checks what the verifier cannot |
+| [translate.h](translate.h) | the translator: makes HIR of a program that the type checker has accepted |
+| [from_goose.cpp](from_goose.cpp) | from a file to HIR: the compiler's parser and checker, then the translator |
 | [main.cpp](main.cpp) | `goose-ir`, the program that works on it |
-| [test/](test) | programs written in HIR by hand, and the test script |
+| [test/](test) | programs written in HIR by hand and in Goose, and the test scripts |
 
 ```sh
-cmake --build build --target goose-ir goose-ir-shape
+cmake --build build --target goose goose-ir goose-ir-shape
 build/ir/goose-ir print ir/test/programs/receiver_push.hir     # --types adds types
 build/ir/goose-ir verify ir/test/programs/receiver_push.hir    # says what is wrong
 build/ir/goose-ir run ir/test/programs/receiver_push.hir       # does what the program does
+build/ir/goose-ir print --debug samples/07_sieve.goose         # the same with a Goose program
 python ir/test/run.py --goose-ir build/ir/goose-ir
+python ir/test/compare.py --goose-ir build/ir/goose-ir --goose build/goose    # every test, both ways
 ```
 
 It covers part of the language so far: integers and booleans, locals, control
@@ -27,6 +31,10 @@ grow-only arrays of fixed-size elements, `defer`, `return … from`, and `print`
 Among what does not fit yet are text constants and default slices as values
 (both are slices of storage that never ends), `str` and `format`, and
 `check_length`, which depends on the size of the stacks.
+
+The translator covers less than that: integers and booleans, locals, control
+flow, calls, `print`, `assert`, `abort` and `exit`. A program with anything else
+is given up as a whole, with what was in the way after `not covered: `.
 
 ## A module
 
@@ -422,11 +430,21 @@ can happen between it and the second.)
 
 What Goose has and HIR does not, in the terms above.
 [expansions.hir](test/programs/expansions.hir) and
-[refs.hir](test/programs/refs.hir) have an example of each.
+[refs.hir](test/programs/refs.hir) have an example of each, and
+[forms.hir](test/goose/forms.hir) is what the translator makes of
+[forms.goose](test/goose/forms.goose).
 
 | Goose | HIR |
 |---|---|
+| a local variable | Storage, also for a `let`. A parameter or the binder of a loop is a value, unless it is a `var`, is captured or is referred to: then its value is stored in a local first. |
+| a constant that is a global | An immediate, in the type that is wanted where it is used. |
+| `x += v` | `x` is loaded, `v` is computed, and then the sum is stored. |
+| `a / b`, `a % b` | `check.divisor` comes first, even if `b` is a constant. |
+| a call that never returns | `unreachable` follows. The rest of the block is left out, as it is after any other exit. |
+| a call with several results, where one value is wanted | The first is used. |
 | `while c { … }` | A `loop` that begins with the condition, and a `break`. |
+| `guard c else { … }`, where that leaves | An `if` with nothing in its first block. What follows stays in the block that the `guard` is in. |
+| `match n { 1 => …, 2..5 => …, _ => … }`, of an integer | As `if … else if …`, below. `n` is evaluated once. |
 | `a && b`, `a \|\| b` | An `if` with a value. |
 | `xs, ys = f()` | The call builds into new locals. Then each target is assigned, in order. |
 | `for i: u8 in 0..256` | A `count` in a wider type, and a `wrap` in the loop. |

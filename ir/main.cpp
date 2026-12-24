@@ -1,12 +1,12 @@
 // goose-ir — the program that works on Goose's intermediate representation
 // (docs/design/ir.md). It is not part of `goose`.
 //
-//   goose-ir print [--types] FILE.hir
-//       Reads HIR, and prints it in its standard form; with the types of its
-//       values, and the numbers of its operations and blocks, as comments.
-//   goose-ir verify FILE.hir
+//   goose-ir print [--types] FILE
+//       Prints HIR in its standard form; with the types of its values, and the
+//       numbers of its operations and blocks, as comments.
+//   goose-ir verify FILE
 //       Says what is wrong with it, a line each. Nothing, if it is right.
-//   goose-ir run FILE.hir
+//   goose-ir run FILE
 //       Runs it, as the program it was made from would run. If something is
 //       wrong with it, it says so on standard error: after `mistake: `, with
 //       exit code 2, whether that shows before it runs or only then. If it has
@@ -14,13 +14,18 @@
 //   goose-ir ops
 //       The name of every operation, one a line.
 //
-// A FILE of - is standard input.
+// A FILE that ends in .goose is a program, which is made into HIR first, with
+// --debug as in a debug build. --stdlib DIR says where the standard library is,
+// as for `goose`. If the program has something that HIR, or the translation, has
+// no form for yet, it says what after `not covered: `, with exit code 4. Any
+// other FILE is HIR in its text form, and one of - is that on standard input.
 #include "../src/includes.h"
 #include "../src/utils.h"
 #include "hir.h"
 #include "hir_text.h"
 #include "verify.h"
 #include "interp.h"
+#include "from_goose.h"
 
 #ifdef _WIN32
     #include <fcntl.h>
@@ -30,7 +35,8 @@
 using namespace goose;
 
 static int Usage() {
-    fputs("usage: goose-ir print [--types] FILE.hir\n       goose-ir verify FILE.hir\n       goose-ir run FILE.hir\n       goose-ir ops\n", stderr);
+    fputs("usage: goose-ir print [--types] FILE\n       goose-ir verify FILE\n       goose-ir run FILE\n       goose-ir ops\n"
+          "FILE is HIR, or a .goose program, which takes [--debug] [--stdlib DIR]\n", stderr);
     return 2;
 }
 
@@ -70,30 +76,50 @@ int main(int argc, char **argv) {
     #ifdef _WIN32
         for (auto f : { stdin, stdout, stderr }) _setmode(_fileno(f), _O_BINARY);
     #endif
-    vector<string> args(argv + 1, argv + argc);
-    if (args.size() == 1 && args[0] == "ops") {
+    string command, path, stdlib;
+    auto types = false, debug = false;
+    for (int i = 1; i < argc; i++) {
+        string arg = argv[i];
+        if (arg == "--types") types = true;
+        else if (arg == "--debug") debug = true;
+        else if (arg == "--stdlib" && i + 1 < argc) stdlib = argv[++i];
+        else if (command.empty()) command = arg;
+        else if (path.empty()) path = arg;
+        else return Usage();
+    }
+    auto goose = path.ends_with(".goose");
+    if ((types && command != "print") || (!goose && (debug || !stdlib.empty()))) return Usage();
+    if (command == "ops" && path.empty()) {
         string names;
         for (int i = 0; i < hir::OP_COUNT_; i++) Append(names, hir::Info((hir::OpKind)i).name, "\n");
         return WriteOut(names) ? 0 : 1;
     }
-    auto verify = args.size() == 2 && args[0] == "verify", run = args.size() == 2 && args[0] == "run";
-    auto types = args.size() == 3 && args[0] == "print" && args[1] == "--types";
-    if (types) args.erase(args.begin() + 1);
-    if (args.size() != 2 || (args[0] != "print" && !verify && !run)) return Usage();
-    string text;
-    if (!ReadFile(args[1], text)) {
-        fprintf(stderr, "cannot read %s\n", args[1].c_str());
-        return 1;
+    if (path.empty() || (command != "print" && command != "verify" && command != "run")) return Usage();
+    hir::Module m;
+    if (goose) {
+        auto made = hir::TranslateFile(path, stdlib, argv[0], debug);
+        if (!made.accepted) return 1;
+        if (!made.notcovered.empty()) {
+            fprintf(stderr, "not covered: %s\n", made.notcovered.c_str());
+            return 4;
+        }
+        m = std::move(made.module);
+    } else {
+        string text;
+        if (!ReadFile(path, text)) {
+            fprintf(stderr, "cannot read %s\n", path.c_str());
+            return 1;
+        }
+        try {
+            m = hir::ReadModule(text);
+        } catch (hir::ReadError &e) {
+            fprintf(stderr, "%s:%d: error: %s\n", path.c_str(), e.line, e.message.c_str());
+            return 1;
+        }
     }
-    try {
-        auto m = hir::ReadModule(text);
-        if (run) return Run(m);
-        if (!verify) return WriteOut(hir::PrintModule(m, types)) ? 0 : 1;
-        string found;
-        for (auto &p : hir::Verify(m)) Append(found, hir::ProblemText(m, p), "\n");
-        return WriteOut(found) && found.empty() ? 0 : 1;
-    } catch (hir::ReadError &e) {
-        fprintf(stderr, "%s:%d: error: %s\n", args[1].c_str(), e.line, e.message.c_str());
-        return 1;
-    }
+    if (command == "run") return Run(m);
+    if (command == "print") return WriteOut(hir::PrintModule(m, types)) ? 0 : 1;
+    string found;
+    for (auto &p : hir::Verify(m)) Append(found, hir::ProblemText(m, p), "\n");
+    return WriteOut(found) && found.empty() ? 0 : 1;
 }

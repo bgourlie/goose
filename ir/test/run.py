@@ -17,11 +17,15 @@ Interpreter: each of programs/ gives what its .out holds, which is what the
 program prints, then its error and its exit code unless that is 0. runs.py has
 small programs with what they print and how they end. And goose-ir-shape runs
 what the verifier lets through, and expects the same from it when it has been
-printed and read."""
+printed and read.
+
+Translation: forms.hir is the HIR of goose/forms.goose, and what is refused or
+not covered is said to be. What the translation does is compare.py's to test."""
 import argparse
 import re
 import subprocess
 import sys
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from itertools import zip_longest
 from pathlib import Path
@@ -30,6 +34,7 @@ import runs
 from wrong import FLOW, OTHERS, RIGHT, TYPES
 
 HERE = Path(__file__).resolve().parent
+STDLIB = ("--stdlib", HERE.parents[1] / "stdlib")
 HEAD = 'module debug\nfile 0 "a.goose"\n'
 
 # (name, input, expected output): what the reader accepts beside the standard
@@ -140,6 +145,23 @@ ERRORS = [
 ]
 
 
+# Programs that there is no HIR for: exit code, and what is said.
+WITHOUT = [
+    ("fn main() {\n    print(x);\n}", 1, "a.goose:2: error: unknown identifier: x\n"),
+    ("fn f() {}", 1, "program needs exactly one global fn main()\n"),
+    ("fn main() {\n    let x = 1.5;\n}", 4, "not covered: a.goose:2: a float\n"),
+    # It prints, though its value is known.
+    ("let N = { print(1); 2 };\nfn main() { print(N); }", 4, "not covered: a.goose:1: a global variable\n"),
+    ("let ZERO = 0;\nlet N = 1 / ZERO;\nfn main() { }", 4, "not covered: a.goose:2: a global variable\n"),
+    ("var xs: u8[..] = [..4];\nfn main() { }", 4, "not covered: a.goose:1: a global variable\n"),
+    ("let xs: u8[>..] = [0; 9000000000000];\nfn main() { }", 4, "not covered: a.goose:1: a global variable\n"),
+    ("fn f(c: bool) { " + "if c { " * 1000 + "}" * 1001 + "\nfn main() { f(true); }", 4, "not covered: a.goose:1: blocks nested this deeply\n"),
+    ("fn f(c: bool) { " + "if c { " * 999 + "}" * 1000 + "\nfn main() { f(true); }", 0, ""),
+    ("fn f() { }\nfn main() {\n    f;\n}", 4, "not covered: a.goose:3: a function value\n"),
+    ("var n = 1;\nfn main() {\n    print(n);\n}", 4, "not covered: a.goose:3: a global variable\n"),
+]
+
+
 def lines(text):
     """The lines that say something."""
     return [s for s in text.splitlines() if s.strip() and not s.lstrip().startswith("//")]
@@ -158,10 +180,10 @@ def main():
     exe = ap.parse_args().goose_ir.resolve()
     shapes = exe.with_name("goose-ir-shape" + exe.suffix)
 
-    def ir(*args, text=None):
+    def ir(*args, text=None, cwd=None):
         # Bytes, so that Windows changes no line ends.
         r = subprocess.run([exe, *args], input=text.encode() if text is not None else None,
-                           capture_output=True, timeout=60)
+                           capture_output=True, timeout=60, cwd=cwd)
         return r.returncode, r.stdout.decode().replace("\r\n", "\n"), r.stderr.decode().replace("\r\n", "\n")
 
     def program(path):
@@ -225,6 +247,17 @@ def main():
         want = (f", a.goose:{line[1]}" if line else "") + f": {where}: {message}\n"
         return None if (code, out, got) == (2, "", want) else f"expected: {want}     got: {code} {out} {err}"
 
+    def translated(path):
+        code, out, err = ir("print", "--debug", *STDLIB, path.name, cwd=path.parent)
+        return differ(path.with_suffix(".hir").read_text(encoding="utf-8").splitlines(), out.splitlines()) or (
+            f"exit code {code}: {err}" if code or err else None)
+
+    def without(text, code, message):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "a.goose").write_text(text)
+            got = ir("run", *STDLIB, "a.goose", cwd=folder)
+        return None if got[:2] == (code, "") and got[2].startswith(message) else f"expected: {code} {message}\n     got: {got}"
+
     def shape(*args):
         r = subprocess.run([shapes, *args], capture_output=True, text=True, timeout=60)
         return None if r.returncode == 0 else f"exit code {r.returncode}: {r.stdout}{r.stderr}"
@@ -241,6 +274,8 @@ def main():
     jobs += [(text, ends, (text, out, end)) for text, out, end in runs.RESULTS]
     jobs += [(text, stops, (text, code, message)) for text, code, message in runs.ENDS]
     jobs += [(text, mistaken, (text, where, message)) for text, where, message in runs.MISTAKES]
+    jobs += [("translate " + p.name, translated, (p,)) for p in [HERE / "goose" / "forms.goose"]]
+    jobs += [(text, without, (text, code, message)) for text, code, message in WITHOUT]
     jobs += [("modules damaged in known ways", shape, ()), ("modules damaged at random", shape, ("300", *programs))]
     with ThreadPoolExecutor() as pool:
         results = list(pool.map(lambda j: j[1](*j[2]), jobs))
