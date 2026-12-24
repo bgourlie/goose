@@ -45,8 +45,50 @@ fn arrays(n: i64, xs: i64[>..]) -> i64[>..] {
     return block { if n == 6 { return pair(n); } copy(ys) };
 }
 
+fn next(xs: i64[>..]&, i: i64) -> i64& { return xs[i]; }
+fn name(n: i64) -> const u8[:] { return if n == 0 { "none" } else { "some" }; }
+
+fn references(r: i64&, xs: i64[>..]&, view: i64[:]) {
+    r -= 1;
+    let e .= xs.push(7);
+    e = view[1];
+    xs[0]++;
+    let f .= next(xs, 1);
+    f++;
+    var s = view[1..^1];
+    s = s[r..];
+    var held: i64&[2] = [r, xs[0]];
+    held[1] .= e;
+    held[1] = view[^2..].len;
+    xs.append(s);
+    print(r .== e, s == view, held, name(r));
+    for &x in xs { x = r; }
+    for x in s { print(x); }
+    for q in held { q = 1; }
+    for &x, i in xs[..2] { x += i; }
+}
+
+fn captures(n: i64) -> i64 {
+    var total = 0;
+    var row = [1, 2];
+    fn add(k: i64) { total += k * n; }
+    fn twice(k: i64) { add(k); add(k); }
+    twice(row[1]);
+    // The way to the row reads what the body can change.
+    var rows .= row;
+    var held: i64[2]&[1] = [rows];
+    for x in held[0] { total += x; }
+    var many: i64[2][>..] = [row];
+    var all .= many;
+    for &x, i in all[0] { x = i; }
+    return total;
+}
+
 fn main() {
     print(values(3, 4), arms(7), arrays(1, [8, 9]));
     loops(2);
+    var x = 1; var xs: i64[>..] = [2, 3];
+    references(x, xs, [4, 5, 6]);
+    print(captures(x));
     never();
 }

@@ -48,6 +48,7 @@ struct Interpreter {
         string name;
         TypeId type = NOTYPE;
         bool there = false, filled = false;
+        bool text = false;      // That is written in the program.
         uint64_t born = 0;
         Cells cells;
         vector<uint64_t> added; // Of a T[>..]: the time when each element came.
@@ -63,6 +64,7 @@ struct Interpreter {
     deque<Object> objects;
     Object never;               // Where the elements of a fixed-size array refer to before they are stored.
     vector<Object *> unused;
+    map<string, Object> texts;
 
     struct Spot { Object *o; int64_t at; TypeId type; uint64_t when; };
 
@@ -287,6 +289,18 @@ struct Interpreter {
     void Add(Object &o, const Cells &cells) {
         Extend(o.cells, cells.data(), cells.size());
         o.added.resize(o.cells.size() / sizes[Ty(o.type).sub], ++now);
+    }
+
+    // What is written in the program is there as long as it runs, once.
+    Object *Written(const string &text, TypeId byte) {
+        auto &o = texts[text];
+        if (!o.there) {
+            o.name = "text";
+            o.type = byte;
+            o.there = o.filled = o.text = true;
+            for (auto c : text) o.cells.push_back({ (uint8_t)c });
+        }
+        return &o;
     }
 
     // The array at a place, whose length is to change.
@@ -697,6 +711,7 @@ struct Interpreter {
                 break;
             case OP_STORE: {
                 auto p = Find(o.args[0], true);
+                if (p.o->text) Mistake("text is never changed");
                 auto value = Read(o.args[1]);
                 if (!p.o->filled && get<Place>(o.args[0]).steps.empty()) {
                     p.o->filled = true;
@@ -720,6 +735,11 @@ struct Interpreter {
                 if (lo < 0 || lo > hi || hi > limit) Mistake(cat("it claims that ", lo, " to ", hi, " are bounds up to ", limit));
                 if (hi > v.len) Mistake(cat("there are no elements up to ", hi, ": the length is ", v.len));
                 Set(o.results[0], Cell { (uint64_t)Element(v, lo).at, hi - lo, v.o, v.when });
+                break;
+            }
+            case OP_TEXT: {
+                auto to = Written(get<hir::Text>(o.args[0]).s, Ty(fr->f->values[o.results[0]].type).sub);
+                Set(o.results[0], Cell { 0, (int64_t)to->cells.size(), to, now });
                 break;
             }
             case OP_EQ:

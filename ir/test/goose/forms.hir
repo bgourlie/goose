@@ -1,28 +1,52 @@
 module debug
 file 0 "forms.goose"
 
-fn main() !48 {
-    scope !49 {
-        local @tmp: i64[>..] !49
-        local @tmp#2: i64[>..] !49
-        print as $l !49 {
-            %v = call values(3:i32, 4:i64) !49
-            render $l, %v !49
-            %v#2 = call arms(7:i64) !49
-            render $l, %v#2 !49
-            build init @tmp as $tmp !49 {
-                build init @tmp#2 as $tmp_2 !49 {
-                    write $tmp_2, 8:i64 !49
-                    write $tmp_2, 9:i64 !49
+fn main() !87 {
+    scope !88 {
+        local @tmp: i64[>..] !88
+        local @tmp#2: i64[>..] !88
+        print as $l !88 {
+            %v = call values(3:i32, 4:i64) !88
+            render $l, %v !88
+            %v#2 = call arms(7:i64) !88
+            render $l, %v#2 !88
+            build init @tmp as $tmp !88 {
+                build init @tmp#2 as $tmp_2 !88 {
+                    write $tmp_2, 8:i64 !88
+                    write $tmp_2, 9:i64 !88
                 }
-                call arrays(1:i64) with @tmp#2 into $tmp !49
+                call arrays(1:i64) with @tmp#2 into $tmp !88
             }
-            render $l, @tmp !49
+            render $l, @tmp !88
         }
     }
-    call loops(2:i64) !50
-    call never() !51
-    unreachable !51
+    call loops(2:i64) !89
+    local @x: i64 !90
+    store @x, 1:i64 !90
+    local @xs: i64[>..] !90
+    build init @xs as $xs !90 {
+        write $xs, 2:i64 !90
+        write $xs, 3:i64 !90
+    }
+    scope !91 {
+        local @tmp#3: i64[3] !91
+        %v#3 = ref @x !91
+        %v#4 = ref @xs !91
+        build init @tmp#3 as $tmp_3 !91 {
+            write $tmp_3, 4:i64 !91
+            write $tmp_3, 5:i64 !91
+            write $tmp_3, 6:i64 !91
+        }
+        %v#5 = slice @tmp#3, 0:i64, 3:i64, 3:i64 !91
+        call references(%v#3, %v#4, %v#5) !91
+    }
+    print as $l#2 !92 {
+        %v#6 = load @x !92
+        %v#7 = call captures(%v#6) !92
+        render $l#2, %v#7 !92
+    }
+    call never() !93
+    unreachable !93
 }
 
 fn values(%a: i32, %b: i64) -> i64 !6 {
@@ -148,11 +172,11 @@ fn arrays(%n: i64) with own @xs: i64[>..] -> i64[>..] !35 {
     scope !38 {
         local @tmp#2: i64[2] !38
         local @tmp#3: i64[2] !38
+        %v#3 = load @a !38
+        store @tmp#2, %v#3 !38
+        %v#4 = call pair(%n) !38
+        store @tmp#3, %v#4 !38
         build init @b as $b !38 {
-            %v#3 = load @a !38
-            store @tmp#2, %v#3 !38
-            %v#4 = call pair(%n) !38
-            store @tmp#3, %v#4 !38
             count %i = 0:i64, 2:i64 !38 {
                 %v#5 = load @tmp#2[%i < 2:i64] !38
                 %v#6 = load @tmp#3[%i < 2:i64] !38
@@ -340,6 +364,186 @@ fn loops(%n: i64) !21 {
     return !21
 }
 
+fn references(%r: i64&, %xs: i64[>..]&, %view: i64[:]) !51 {
+    %v = load %r.* !52
+    %v#2 = sub %v, 1:i64 !52
+    store %r.*, %v#2 !52
+    %v#3 = push %xs.*, 7:i64 !53
+    local @e: i64& !53
+    store @e, %v#3 !53
+    %v#4 = load @e !54
+    %v#5 = len %view !54
+    check.bounds 1:i64, %v#5 !54
+    %v#6 = load %view[1:i64 < %v#5] !54
+    store %v#4.*, %v#6 !54
+    %v#7 = len %xs.* !55
+    check.bounds 0:i64, %v#7 !55
+    %v#8 = load %xs.*[0:i64 < %v#7] !55
+    %v#9 = add %v#8, 1:i64 !55
+    store %xs.*[0:i64 < %v#7], %v#9 !55
+    %v#10 = call next(%xs, 1:i64) !56
+    local @f: i64& !56
+    store @f, %v#10 !56
+    %v#11 = load @f !57
+    %v#12 = load %v#11.* !57
+    %v#13 = add %v#12, 1:i64 !57
+    store %v#11.*, %v#13 !57
+    %v#14 = len %view !58
+    %v#15 = wrap u64, %v#14 !58
+    %v#16 = wrap u64, 1:i64 !58
+    %v#17 = sub %v#15, %v#16 !58
+    %v#18 = wrap i64, %v#17 !58
+    check.slice 1:i64, %v#18, %v#14 !58
+    %v#19 = slice %view, 1:i64, %v#18, %v#14 !58
+    local @s: i64[:] !58
+    store @s, %v#19 !58
+    %v#20 = load @s !59
+    %v#21 = len %v#20 !59
+    %v#22 = load %r.* !59
+    check.slice %v#22, %v#21, %v#21 !59
+    %v#23 = slice %v#20, %v#22, %v#21, %v#21 !59
+    store @s, %v#23 !59
+    local @held: i64&[2] !60
+    build init @held as $held !60 {
+        write $held, %r !60
+        %v#24 = len %xs.* !60
+        check.bounds 0:i64, %v#24 !60
+        %v#25 = ref %xs.*[0:i64 < %v#24] !60
+        write $held, %v#25 !60
+    }
+    check.bounds 1:i64, 2:i64 !61
+    %v#26 = load @e !61
+    store @held[1:i64 < 2:i64], %v#26 !61
+    check.bounds 1:i64, 2:i64 !62
+    %v#27 = load @held[1:i64 < 2:i64] !62
+    %v#28 = len %view !62
+    %v#29 = wrap u64, %v#28 !62
+    %v#30 = wrap u64, 2:i64 !62
+    %v#31 = sub %v#29, %v#30 !62
+    %v#32 = wrap i64, %v#31 !62
+    check.slice %v#32, %v#28, %v#28 !62
+    %v#33 = slice %view, %v#32, %v#28, %v#28 !62
+    %v#34 = len %v#33 !62
+    store %v#27.*, %v#34 !62
+    build append %xs.* as $a !63 {
+        %v#35 = load @s !63
+        copy $a, %v#35 !63
+    }
+    print as $l !64 {
+        %v#36 = load @e !64
+        %v#37 = eq %r, %v#36 !64
+        render $l, %v#37 !64
+        %v#38 = load @s !64
+        %v#39 = len %v#38 !64
+        %v#40 = len %view !64
+        %v#41 = eq %v#39, %v#40 !64
+        %v#46 = if %v#41 -> bool !64 {
+            %v#45 = block :arms -> bool !64 {
+                count %i = 0:i64, %v#39 !64 {
+                    %v#42 = load %v#38[%i < %v#39] !64
+                    %v#43 = load %view[%i < %v#40] !64
+                    %v#44 = eq %v#42, %v#43 !64
+                    if %v#44 !64 {
+                    } else {
+                        break :arms, false !64
+                    }
+                }
+                produce true !64
+            }
+            produce %v#45 !64
+        } else {
+            produce false !64
+        }
+        render $l, %v#46 !64
+        render $l, @held !64
+        %v#47 = load %r.* !64
+        %v#48 = call name(%v#47) !64
+        render $l, %v#48 !64
+    }
+    for ref %x in %xs.* !65 {
+        %v#49 = load %r.* !65
+        store %x.*, %v#49 !65
+    }
+    for %x#2 in @s !66 {
+        print as $l#2 !66 {
+            render $l#2, %x#2 !66
+        }
+    }
+    for %q in @held !67 {
+        store %q.*, 1:i64 !67
+    }
+    %v#50 = len %xs.* !68
+    check.slice 0:i64, 2:i64, %v#50 !68
+    %v#51 = slice %xs.*, 0:i64, 2:i64, %v#50 !68
+    for ref %x#3, %i#2 in %v#51 !68 {
+        %v#52 = load %x#3.* !68
+        %v#53 = add %v#52, %i#2 !68
+        store %x#3.*, %v#53 !68
+    }
+    return !51
+}
+
+fn captures(%n: i64) -> i64 !71 {
+    local @n: i64 !71
+    store @n, %n !71
+    local @total: i64 !72
+    store @total, 0:i64 !72
+    local @row: i64[2] !73
+    build init @row as $row !73 {
+        write $row, 1:i64 !73
+        write $row, 2:i64 !73
+    }
+    check.bounds 1:i64, 2:i64 !76
+    %v = load @row[1:i64 < 2:i64] !76
+    call captures.twice(%v) with @total, @n !76
+    %v#2 = ref @row !78
+    local @rows: i64[2]& !78
+    store @rows, %v#2 !78
+    local @held: i64[2]&[1] !79
+    build init @held as $held !79 {
+        %v#3 = load @rows !79
+        write $held, %v#3 !79
+    }
+    check.bounds 0:i64, 1:i64 !80
+    for %x in @held[0:i64 < 1:i64].* !80 {
+        %v#4 = load @total !80
+        %v#5 = add %v#4, %x !80
+        store @total, %v#5 !80
+    }
+    local @many: i64[2][>..] !81
+    build init @many as $many !81 {
+        %v#6 = load @row !81
+        write $many, %v#6 !81
+    }
+    %v#7 = ref @many !82
+    local @all: i64[2][>..]& !82
+    store @all, %v#7 !82
+    scope !83 {
+        local @tmp: i64 !83
+        %v#8 = load @all !83
+        %v#9 = len %v#8.* !83
+        check.bounds 0:i64, %v#9 !83
+        store @tmp, 0:i64 !83
+        loop :loop !83 {
+            %v#10 = load @all !83
+            %v#11 = len %v#10.* !83
+            check.bounds 0:i64, %v#11 !83
+            %v#12 = load @tmp !83
+            %v#13 = lt %v#12, 2:i64 !83
+            if %v#13 !83 {
+            } else {
+                break :loop !83
+            }
+            %v#14 = add %v#12, 1:i64 !83
+            store @tmp, %v#14 !83
+            %v#15 = ref %v#10.*[0:i64 < %v#11][%v#12 < 2:i64] !83
+            store %v#15.*, %v#12 !83
+        }
+    }
+    %v#16 = load @total !84
+    return %v#16 !84
+}
+
 fn never() !4 {
     abort "no" !4
 }
@@ -368,4 +572,38 @@ fn grown(%n: i64) -> i64[>..] !32 {
             write $r, %n !32
         }
     }
+}
+
+fn next(%xs: i64[>..]&, %i: i64) -> i64& !48 {
+    %v = len %xs.* !48
+    check.bounds %i, %v !48
+    %v#2 = ref %xs.*[%i < %v] !48
+    return %v#2 !48
+}
+
+fn name(%n: i64) -> u8[:] !49 {
+    %v = eq %n, 0:i64 !49
+    %v#4 = if %v -> u8[:] !49 {
+        %v#2 = text "none" !49
+        produce %v#2 !49
+    } else {
+        %v#3 = text "some" !49
+        produce %v#3 !49
+    }
+    return %v#4 !49
+}
+
+fn captures.twice(%k: i64) with @total: i64, @n: i64 !75 {
+    call captures.add(%k) with @total, @n !75
+    call captures.add(%k) with @total, @n !75
+    return !75
+}
+
+fn captures.add(%k: i64) with @total: i64, @n: i64 !74 {
+    %v = load @total !74
+    %v#2 = load @n !74
+    %v#3 = mul %k, %v#2 !74
+    %v#4 = add %v, %v#3 !74
+    store @total, %v#4 !74
+    return !74
 }

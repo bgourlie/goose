@@ -126,6 +126,10 @@ RESULTS = [
     ("local @s: u8[5] build init @s as $s { write $s, 97:u8 write $s, 34:u8 write $s, 92:u8 write $s, 10:u8 write $s, 9:u8 } "
      "local @n: u8[5][1] %v = load @s build init @n as $n { write $n, %v } " + show("@s", '"|"', "%v", '"|"', "@n") + "return",
      'a"\\\n\t|a"\\\n\t|["a\\"\\\\\\n\\t"]\n', None),
+    ('%s = text "a\\x00\\"" %t = text "" %n = len %s %c = load %s[1:i64 < 3:i64] ' + show("%s", '" "', "%t", "%n", '" "', "%c") + "return",
+     'a\0" 3 0\n', None),
+    ('%s = text "ab" %t = text "ab" %u = slice %t, 0:i64, 1:i64, 2:i64 %w = text "a" %b = eq %s, %t %c = eq %u, %w ' + show("%b", "%c") + "return",
+     "truefalse\n", None),
     (A + "%r = ref @a[1:i64 < 3:i64] %q = ref @a %s = slice @a, 1:i64, 3:i64, 3:i64 " + show("%r", '" "', "%q", '" "', "%s", '" "', "@a")
      + "return", "2 [1, 2, 3] [2, 3] [1, 2, 3]\n", None),
     ("local @e: i64[0] build init @e as $e { } " + show("@e", "true", "-1:i8", "18446744073709551615:u64") + "return",
@@ -204,6 +208,8 @@ MISTAKES = [
      "there is no element 1: the length is 1"),
     (A + "%s = slice @a, 2:i64, 1:i64, 3:i64 return", "%s = slice @a, 2:i64, 1:i64, 3:i64", "it claims that 2 to 1 are bounds up to 3"),
     (A + "%s = slice @a, 0:i64, 4:i64, 4:i64 return", "%s = slice @a, 0:i64, 4:i64, 4:i64", "there are no elements up to 4: the length is 3"),
+    ('%s = text "ab" store %s[0:i64 < 2:i64], 1:u8 return', "store %s[0:i64 < 2:i64], 1:u8", "text is never changed"),
+    ('%s = text "ab" %r = ref %s[1:i64 < 2:i64] store %r.*, 1:u8 return', "store %r.*, 1:u8", "text is never changed"),
     ("%v = div 1:i64, 0:i64 !3 return", "%v = div 1:i64, 0:i64 !3", "it divides by 0"),
     ("%v = mod 1:u8, 0:u8 return", "%v = mod 1:u8, 0:u8", "it divides by 0"),
     (A + "truncate @a, 0:i64 pop @a return", "pop @a", "the array is empty"),

@@ -109,6 +109,7 @@ ERRORS = [
     ("fn f(%a: i64) { add %a, %a }", 3, "add gives one value"),
     ("fn f(%a: i64&) { %b = store %a.*, 1:i64 }", 3, "store gives no value"),
     ("fn f() { %a, %b = if true { } }", 3, "if gives at most one value"),
+    ("fn f() { %a = text 1:i64 }", 3, "expected text, found 1"),
     ("fn f() { %a = if true { } }", 3, "if needs the type of its value"),
     ("fn f() { loop -> i64 { } }", 3, "the value of loop has no name"),
     ("fn f() { call g() }\nfn g() -> i64, i64[>..], bool { return }", 3, "g gives 2 values, not 0"),
@@ -165,6 +166,7 @@ WITHOUT = [
     ("var n = 1;\nfn main() {\n    print(n);\n}", 4, "not covered: a.goose:3: a global variable\n"),
 ]
 
+# Program, output, and what it ends with if it fails.
 WRONG = [
     # A result is given up for one that comes later.
     ("fn f(n: i64) -> i64[>..], i64[>..] { return [1, 2], block { return [3], "
@@ -172,10 +174,31 @@ WRONG = [
      "for n in 3 { let a, b = f(n); print(a, b); }", "[1, 2][4]\n[6][7]\n[3][5, 8]\n"),
     # A variable changes after it was returned.
     ("fn f() -> i64[>..], i64 { var xs: i64[>..] = [1, 2]; return xs, block { xs[0] = 9; 4 }; } let a, b = f(); print(a, b);", "[1, 2]4\n"),
-    # An array operation where an array that grows is assigned.
+    # An array operation where an array that grows is assigned, or a slice is wanted.
     ("var a: i64[>..] = [1]; let b = [1]; a = b + b; print(a);", "[2]\n"),
+    ("let a = [1, 2]; fn f(s: i64[:]) { print(s); } f(a + a); f(-a);", "[2, 4]\n[-1, -2]\n"),
+    ("let a = [[1, 2], [3, 4]]; fn f(s: i64[2][:]) { print(s); } f(a + a);", "[[2, 4], [6, 8]]\n"),
+    # A reference in an array leads to one that has grown.
+    ("var g: i64[>..] = [7]; var r: i64[>..]&[1] = [g]; fn f() { g.push(8); print(r); } f();", "[[7, 8]]\n"),
+    # Two failures in one expression, of which the first counts.
+    ("var a = [[1, 2], [3, 4]]; var g: i64[>..] = [5]; a[g[0]][g[1]] = 1;", "",
+     1, "goose runtime error: index 5 out of bounds (length 2) (a.goose:1)\n"),
     # What was built is dropped when the loop goes on.
     ("var k = 0; let v: i64[>..] = loop { k++; break [k, if k < 3 { continue; } else { 99 }]; }; print(v);", "[3, 99]\n"),
+    # A `for` over an element, where the array is another one in the next iteration.
+    ("var c = [[1, 2], [3, 4]]; var d = [[5, 6], [7, 8]]; var t = c[..]; for x in t[0] { print(x); t = d[..]; }", "1\n6\n"),
+    ("var c: i64[2][>..] = [[1, 2], [3, 4]]; var d: i64[2][>..] = [[5, 6]]; var r .= c; let i = c.len - 1;\n"
+     "for x in r[i] { print(x); r .= d; }", "3\n", 1, "goose runtime error: index 1 out of bounds (length 1) (a.goose:2)\n"),
+    # A `for` over the value of an `if`, which is a copy.
+    ("var a = [1, 2]; var s = a[..]; let t = a[1..]; for x in (if a.len > 1 { s } else { t }) { print(x); s = t[..0]; }", "1\n2\n"),
+    # An index that is not checked, where all that is needed is a length.
+    ("var rows: i64[2][>..] = []; let i = 3; print(rows[i].len);", "", 1, "goose runtime error: index 3 out of bounds (length 0) (a.goose:1)\n"),
+    # A slice whose bounds are not checked,
+    ("var a: i64[>..] = [1, 2, 3]; var k = 0; let s = a[^1..k]; print(s.len);", "",
+     1, "goose runtime error: slice bounds out of range (a.goose:1)\n"),
+    ("var a = [1, 2]; var i = 3; let r .= i; print(a[i..].len);", "", 1, "goose runtime error: slice bounds out of range (a.goose:1)\n"),
+    # and one of an array that has ended.
+    ("var a = [1, 2]; let s = (a + a)[..]; print(s);", "", 2, "mistake: in main, a.goose:1: "),
 ]
 
 
@@ -275,11 +298,12 @@ def main():
             got = ir("run", *STDLIB, "a.goose", cwd=folder)
         return None if got[:2] == (code, "") and got[2].startswith(message) else f"expected: {code} {message}\n     got: {got}"
 
-    def right(text, out):
+    def right(text, out, code=0, message=""):
         with tempfile.TemporaryDirectory() as folder:
             (Path(folder) / "a.goose").write_text(f"fn main() {{ {text} }}\n")
             got = [ir("run", *how, *STDLIB, "a.goose", cwd=folder) for how in ((), ("--debug",))]
-        return None if got == [(0, out, "")] * 2 else f"expected: {out}\n     got: {got}"
+        fine = all(g[:2] == (code, out) and g[2].startswith(message) and bool(g[2]) == bool(message) for g in got)
+        return None if fine else f"expected: {code} {out}{message}\n     got: {got}"
 
     def shape(*args):
         r = subprocess.run([shapes, *args], capture_output=True, text=True, timeout=60)
@@ -299,7 +323,7 @@ def main():
     jobs += [(text, mistaken, (text, where, message)) for text, where, message in runs.MISTAKES]
     jobs += [("translate " + p.name, translated, (p,)) for p in [HERE / "goose" / "forms.goose"]]
     jobs += [(text, without, (text, code, message)) for text, code, message in WITHOUT]
-    jobs += [(text, right, (text, out)) for text, out in WRONG]
+    jobs += [(wrong[0], right, wrong) for wrong in WRONG]
     jobs += [("modules damaged in known ways", shape, ()), ("modules damaged at random", shape, ("300", *programs))]
     with ThreadPoolExecutor() as pool:
         results = list(pool.map(lambda j: j[1](*j[2]), jobs))

@@ -50,6 +50,13 @@ PROGRAMS += [
     "fn main() {\n    var xs: i64[>..] = [1];\n    xs.resize(\n        -1, 5);\n}\n",
     # What comes first: the length, the index, the value, then the check.
     "fn main() {\n    var xs: i64[>..] = [1, 2];\n    print(xs[\n        block { xs.push(5); 2 }]);\n}\n",
+    "fn main() {\n    var g: i64[>..] = [1, 2, 3];\n    fn grow() -> i64 { g.push(4); 4 }\n    print(g[\n        0..grow()]);\n}\n",
+    "fn main() {\n    var c: i64[2][2][>..] = [[[1, 2], [3, 4]]];\n    fn grow() -> i64 { c.push([[5, 6], [7, 8]]); 1 }\n"
+    "    for x in c[\n        grow()][0] { print(x); }\n}\n",
+    # The line of a check is that of the bracket.
+    *(f"fn main() {{\n    let a = [[1], [2]];\n    let n = {n};\n    {what}\n}}\n" for n in (1, 5) for what in (
+        "print(\n        a\n        [\n        n\n        ]);", "print(\n        a\n        [\n        n\n        ..\n        ]);",
+        "for x in\n        a\n        [\n        n\n        ] { print(x); }")),
     "fn f() -> i64 { print(\"f\"); return 3; }\nfn main() {\n    var xs: i64[>..] = [1];\n    xs.resize(\n        -1, f());\n}\n",
     "fn main() {\n    var xs: i64[>..] = [1];\n    xs[0] /=\n        xs.len - 1;\n}\n",
     "fn f(a: i8[2], b: i8[2]) {\n    print(a +\n        b);\n    print(-\n        a);\n    print(a /\n        b);\n}\n"
@@ -58,6 +65,9 @@ PROGRAMS += [
     "fn main() {\n    let a: i8[2] = [1, -128];\n    print(\n        -a);\n}\n",
     "fn main() {\n    var a = [1, 2];\n    a /=\n        [1, 0];\n}\n",
     "fn main() {\n    let a = [\n        [1, 2],\n        [3, 4]];\n    var i = 0;\n    while a[\n        i] != [0, 0] { i++; }\n}\n",
+    # Text that is not there as a slice.
+    *(f"fn main() {{\n    var a{t} = \"a line\\n\";\n    {more}\n}}\n" for t in (": u8[7]", ": u8[>..]", "") for more in (
+        "abort(\n        a);", "let r .= a;\n    abort(\n        r);")),
     # What never returns can stand for a value of any type.
     "fn stop() -> i64[>..] { abort(\"stop\"); }\nfn main() {\n    let a: bool[>..] =\n        stop();\n    print(a);\n}\n",
     "fn stop() -> i64[>..], i64 { abort(\"stop\"); }\nfn main() {\n    let a, b =\n        stop();\n    print(a, b);\n}\n",

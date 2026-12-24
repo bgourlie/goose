@@ -554,7 +554,9 @@ struct Reader {
                 return ReadPlaceOrVal();
             case 'x':
             case 's':
+            case 't':
                 if (Cur().kind == K_TEXT) return Text { toks[at++].s };
+                if (kind == 't') Expected("text");
                 if (kind == 's') return ReadVal();
                 return ReadPlaceOrVal();
             case '@':

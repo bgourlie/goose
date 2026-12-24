@@ -86,7 +86,8 @@ using Operand = variant<Val, Place, StorageRef, SinkRef, Text>;
 // Operands, a letter each:
 //   v  a value or immediate          @  storage, whole
 //   p  a place                       $  a sink
-//   a  a place or a slice value      s  text, or a slice of bytes
+//   a  a place or a slice value      t  text
+//   s  text, or a slice of bytes
 //   x  a value, a place or text      T  a type (Op::type, before the others)
 //   N  a result's number (Op::num)
 // Results: 0 none, 1 one, ? none or one, * as many as a callee or nothing.
@@ -100,6 +101,7 @@ using Operand = variant<Val, Place, StorageRef, SinkRef, Text>;
     X(REF,           "ref",            "p",     '1', "") \
     X(LEN,           "len",            "a",     '1', "") \
     X(SLICE,         "slice",          "avvv",  '1', "") \
+    X(TEXT,          "text",           "t",     '1', "") \
     /* Integers and booleans. */ \
     X(ADD,           "add",            "vv",    '1', "") \
     X(SUB,           "sub",            "vv",    '1', "") \
@@ -413,6 +415,8 @@ struct Typing {
                 auto elem = ElemOf(op.args[0]);
                 return elem < 0 ? NOTYPE : m.Slice(elem);
             }
+            case OP_TEXT:
+                return m.Slice(m.Int(8, false));
             case OP_PUSH:
                 return RefTo(ElemOf(op.args[0]));
             case OP_POP:

@@ -263,6 +263,7 @@ struct Shape : Checks {
             case 'a': return value || place;
             case 'x': return value || place || text;
             case 's': return value || text;
+            case 't': return text;
             case '@': return holds_alternative<StorageRef>(o);
             case '$': return holds_alternative<SinkRef>(o);
             default:  return false;
@@ -713,7 +714,7 @@ struct Types : Checks {
             case OP_EXIT:
                 Want(o, 0, i64, "the code");
                 break;
-            case OP_LOCAL: case OP_LOAD: case OP_REF: case OP_SCOPE: case OP_BLOCK: case OP_LOOP: case OP_DEFER:
+            case OP_LOCAL: case OP_LOAD: case OP_REF: case OP_TEXT: case OP_SCOPE: case OP_BLOCK: case OP_LOOP: case OP_DEFER:
             case OP_UNREACHABLE: case OP_COUNT_:
                 break;
         }

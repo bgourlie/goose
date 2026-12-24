@@ -118,5 +118,17 @@ fn main() !3 {
     print as $l5 !21 {
         render $l5, @a
     }
+    %word = text "none" !22
+    print as $l6 !23 {
+        render $l6, %word
+        render $l6, " "
+        %n9 = len %word
+        check.slice 1:i64, %n9, %n9 !23
+        %s5 = slice %word, 1:i64, %n9, %n9
+        render $l6, %s5
+        render $l6, " "
+        %n10 = len %word
+        render $l6, %n10
+    }
     return
 }

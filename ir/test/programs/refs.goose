@@ -19,4 +19,6 @@ fn main() {
     let last .= a.push(5);
     last = 50;
     print(a);
+    let word = "none";
+    print(word, " ", word[1..], " ", word.len);
 }

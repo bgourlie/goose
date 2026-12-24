@@ -20,83 +20,84 @@ fn f(%k: i16) -> i32[>..], i64 {  // block 0
     %b4 = ref %b3.*[3:i64 < 4:i64]  // op 11: %b4: u16[2]&
     %s1 = slice @b, 0:i64, 1:i64, 4:i64  // op 12: %s1: u16[2][:]
     %s2 = slice %s1[0:i64 < 1:i64], 0:i64, 1:i64, 2:i64  // op 13: %s2: u16[:]
-    %n = len @a  // op 14: %n: i64
-    %n2 = len %s2  // op 15: %n2: i64
-    %o1 = add %b2, 1:u16  // op 16: %o1: u16
-    %o2 = sub %k, %k  // op 17: %o2: i16
-    %o3 = mul 1:i8, 2:i8  // op 18: %o3: i8
-    %o4 = div 1:u32, 2:u32  // op 19: %o4: u32
-    %o5 = mod 1:u64, 2:u64  // op 20: %o5: u64
-    %o6 = and 1:i32, 2:i32  // op 21: %o6: i32
-    %o7 = or 1:u8, 2:u8  // op 22: %o7: u8
-    %o8 = xor 1:u8, 2:u8  // op 23: %o8: u8
-    %o9 = shl 1:i16, 2:u64  // op 24: %o9: i16
-    %o10 = shr 1:u32, 2:i8  // op 25: %o10: u32
-    %o11 = neg %k  // op 26: %o11: i16
-    %o12 = inv %b2  // op 27: %o12: u16
-    %l1 = not true  // op 28: %l1: bool
-    %l2 = eq %b3, %b3  // op 29: %l2: bool
-    %l3 = ne %s1, %s1  // op 30: %l3: bool
-    %l4 = lt %k, %k  // op 31: %l4: bool
-    %l5 = le 1:u8, 1:u8  // op 32: %l5: bool
-    %l6 = gt 1:u8, 1:u8  // op 33: %l6: bool
-    %l7 = ge 1:u8, 1:u8  // op 34: %l7: bool
-    %c1 = conv i64, %k  // op 35: %c1: i64
-    %c2 = wrap u8, %k  // op 36: %c2: u8
-    %v1 = push @i64s, 1:i64  // op 37: %v1: i64&
-    %v2 = pop @a  // op 38: %v2: i64[3]&
-    build append @i64s as $e1 {  // op 39 block 1: $e1: i64
-        build append @i8s as $e2 {  // op 40 block 2: $e2: i8
-            %m1, %m2, %m3 = call many(%o7, %r1, %s2) with @c, @i32s into $e1, $e2  // op 41: %m1: bool, %m2: u16[:], %m3: i64[3]&
-            %z = load %m3.*  // op 42: %z: i64[3]
+    %s3 = text "ab"  // op 14: %s3: u8[:]
+    %n = len @a  // op 15: %n: i64
+    %n2 = len %s2  // op 16: %n2: i64
+    %o1 = add %b2, 1:u16  // op 17: %o1: u16
+    %o2 = sub %k, %k  // op 18: %o2: i16
+    %o3 = mul 1:i8, 2:i8  // op 19: %o3: i8
+    %o4 = div 1:u32, 2:u32  // op 20: %o4: u32
+    %o5 = mod 1:u64, 2:u64  // op 21: %o5: u64
+    %o6 = and 1:i32, 2:i32  // op 22: %o6: i32
+    %o7 = or 1:u8, 2:u8  // op 23: %o7: u8
+    %o8 = xor 1:u8, 2:u8  // op 24: %o8: u8
+    %o9 = shl 1:i16, 2:u64  // op 25: %o9: i16
+    %o10 = shr 1:u32, 2:i8  // op 26: %o10: u32
+    %o11 = neg %k  // op 27: %o11: i16
+    %o12 = inv %b2  // op 28: %o12: u16
+    %l1 = not true  // op 29: %l1: bool
+    %l2 = eq %b3, %b3  // op 30: %l2: bool
+    %l3 = ne %s1, %s1  // op 31: %l3: bool
+    %l4 = lt %k, %k  // op 32: %l4: bool
+    %l5 = le 1:u8, 1:u8  // op 33: %l5: bool
+    %l6 = gt 1:u8, 1:u8  // op 34: %l6: bool
+    %l7 = ge 1:u8, 1:u8  // op 35: %l7: bool
+    %c1 = conv i64, %k  // op 36: %c1: i64
+    %c2 = wrap u8, %k  // op 37: %c2: u8
+    %v1 = push @i64s, 1:i64  // op 38: %v1: i64&
+    %v2 = pop @a  // op 39: %v2: i64[3]&
+    build append @i64s as $e1 {  // op 40 block 1: $e1: i64
+        build append @i8s as $e2 {  // op 41 block 2: $e2: i8
+            %m1, %m2, %m3 = call many(%o7, %r1, %s2) with @c, @i32s into $e1, $e2  // op 42: %m1: bool, %m2: u16[:], %m3: i64[3]&
+            %z = load %m3.*  // op 43: %z: i64[3]
         }
     }
-    build init @b as $e3 {  // op 43 block 3: $e3: u16[2]
-        write $e3, %b1  // op 44
+    build init @b as $e3 {  // op 44 block 3: $e3: u16[2]
+        write $e3, %b1  // op 45
     }
-    build assign @a as $e4 {  // op 45 block 4: $e4: i64[3]&
-        write $e4, %v2  // op 46
+    build assign @a as $e4 {  // op 46 block 4: $e4: i64[3]&
+        write $e4, %v2  // op 47
     }
-    print as $t {  // op 47 block 5: $t: text
-        render $t, "x"  // op 48
+    print as $t {  // op 48 block 5: $t: text
+        render $t, "x"  // op 49
     }
-    %i1 = if %l1 -> u16[:] {  // op 49 block 6: %i1: u16[:]
-        produce %s2  // op 50
+    %i1 = if %l1 -> u16[:] {  // op 50 block 6: %i1: u16[:]
+        produce %s2  // op 51
     } else {  // block 7
-        unreachable  // op 51
+        unreachable  // op 52
     }
-    %i2 = block :l1 -> i64[3]& {  // op 52 block 8: %i2: i64[3]&
-        break :l1, %v2  // op 53
+    %i2 = block :l1 -> i64[3]& {  // op 53 block 8: %i2: i64[3]&
+        break :l1, %v2  // op 54
     }
-    %i3 = loop :l2 -> i8 {  // op 54 block 9: %i3: i8
-        break :l2, %o3  // op 55
+    %i3 = loop :l2 -> i8 {  // op 55 block 9: %i3: i8
+        break :l2, %o3  // op 56
     }
-    for %f1, %f2 in @b {  // op 56 block 10: %f1: u16[2], %f2: i64
+    for %f1, %f2 in @b {  // op 57 block 10: %f1: u16[2], %f2: i64
     }
-    for %f3 in %s2 {  // op 57 block 11: %f3: u16
+    for %f3 in %s2 {  // op 58 block 11: %f3: u16
     }
-    for ref %f4, %f5 in @b {  // op 58 block 12: %f4: u16[2]&, %f5: i64
+    for ref %f4, %f5 in @b {  // op 59 block 12: %f4: u16[2]&, %f5: i64
     }
-    for %f6 in @a {  // op 59 block 13: %f6: i64[3]&
+    for %f6 in @a {  // op 60 block 13: %f6: i64[3]&
     }
-    count %f7 = 0:u8, %o7 {  // op 60 block 14: %f7: u8
+    count %f7 = 0:u8, %o7 {  // op 61 block 14: %f7: u8
     }
-    scope {  // op 61 block 15
-        defer {  // op 62 block 16
+    scope {  // op 62 block 15
+        defer {  // op 63 block 16
         }
     }
-    if %l1 {  // op 63 block 17
-        return from many {  // op 64 block 18
-            build result 0 as $e5 {  // op 65 block 19: $e5: i64
+    if %l1 {  // op 64 block 17
+        return from many {  // op 65 block 18
+            build result 0 as $e5 {  // op 66 block 19: $e5: i64
             }
-            build result 3 as $e6 {  // op 66 block 20: $e6: i8
+            build result 3 as $e6 {  // op 67 block 20: $e6: i8
             }
-            produce %l1, %s2, %v2  // op 67
+            produce %l1, %s2, %v2  // op 68
         }
     }
-    return {  // op 68 block 22
-        build result 0 as $e7 {  // op 69 block 23: $e7: i32
+    return {  // op 69 block 22
+        build result 0 as $e7 {  // op 70 block 23: $e7: i32
         }
-        produce %n  // op 70
+        produce %n  // op 71
     }
 }

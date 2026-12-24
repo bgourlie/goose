@@ -27,14 +27,16 @@ python ir/test/compare.py --goose-ir build/ir/goose-ir --goose build/goose    # 
 
 It covers part of the language so far: integers and booleans, locals, control
 flow, calls and captured variables, references and slices, fixed-size arrays and
-those that grow, of fixed-size elements, `defer`, `return … from`, and `print`.
-Among what does not fit yet are text constants and default slices as values
-(both are slices of storage that never ends), `str` and `format`, and
-`check_length`, which depends on the size of the stacks.
+those that grow, of fixed-size elements, `defer`, `return … from`, text
+constants and `print`. Among what does not fit yet are the default value of a
+slice, `str` and `format`, and `check_length`, which depends on the size of the
+stacks.
 
 The translator covers less than that: integers and booleans, both kinds of
-arrays, locals, control flow, calls, `print`, `assert`, `abort` and `exit`. A program with anything else
-is given up as a whole, with what was in the way after `not covered: `.
+arrays, references and slices, locals and captured variables, control flow,
+calls, text constants, `print`, `assert`, `abort` and `exit`. A program with
+anything else is given up as a whole, with what was in the way after
+`not covered: `.
 
 ## A module
 
@@ -191,6 +193,7 @@ array, or a slice value: a slice in storage is loaded first.
 | `%r = ref P` | A reference to P. |
 | `%n = len A` | The number of elements. |
 | `%s = slice A, %lo, %hi, %n` | A view of the elements from `%lo` up to `%hi`. `%n` is the length they were checked against, a claim like an index's. |
+| `%s = text "…"` | A `u8[:]` of these bytes, which are there as long as the program runs, and never change. The same bytes are in the same place, whichever `text` gives them. |
 
 Storing a fixed-size array copies it whole, as if the value were complete
 first.
@@ -437,8 +440,13 @@ What Goose has and HIR does not, in the terms above.
 
 | Goose | HIR |
 |---|---|
-| a local variable | Storage, also for a `let`. A parameter or the binder of a loop is a value, unless it is a `var`, has elements, is captured or is referred to: then its value is stored in a local first. |
-| a constant that is a global | An immediate, in the type that is wanted where it is used. |
+| a local variable | Storage, also for a `let`. A parameter or the binder of a loop is a value, unless it is a `var`, has elements itself, is captured or is referred to: then its value is stored in a local first. |
+| a captured variable | Storage that the function has after `with`: what it names, and what the functions that it calls need, apart from its own variables. |
+| `r`, a reference, where its value is wanted | The reference, if it is in storage, is loaded, and then what it leads to. |
+| `r = v`, `r .= x`, `r .== s` | A `store` through the reference that was in `r` before `v` was evaluated, one of a reference in `r`, and an `eq` of two references. |
+| `f(x)`, `f(a)`, where a reference or a slice is wanted | `ref @x`, and `slice @a, 0, %n, %n`, each when its turn comes. |
+| `"text"`, where a slice is wanted | `text`. Where it is the contents of an array, that is copied. |
+| a global that is an integer or boolean constant | An immediate, in the type that is wanted where it is used. |
 | `x += v` | `x` is loaded, `v` is computed, and then the sum is stored. |
 | `a / b`, `a % b` | `check.divisor` comes first, even if `b` is a constant. |
 | a call that never returns | `unreachable` follows. The rest of the block is left out, as it is after any other exit. |
@@ -456,9 +464,10 @@ What Goose has and HIR does not, in the terms above.
 | `xs.resize(n, v)`, `xs.resize(n)`, `xs.pop_n(n)` | The arguments first, then the length, the checks, and a `build append` or a `truncate`. |
 | `xs.clear()` | `truncate xs, 0` |
 | `a == b`, of arrays or slices | A comparison of the lengths, if those can differ, and a loop, which a `break` leaves at the first difference. Elements that are references or slices compare with `eq`. |
-| `a + b`, `-a`, `a * s`, of fixed-size arrays | A loop over the elements. |
+| `a + b`, `-a`, `a * s`, of fixed-size arrays | The operands, and then a loop over their elements. |
 | an operand of these that is a fixed-size array | Like any value, it is as it was when its turn came: in `a == f()`, where `f` may change `a`, it is loaded and put in a local first. |
 | an operand that is a `T[>..]` or a slice, or that is compared with one | It is only viewed: its length is that of when its turn came, but what changes in its elements later does count. |
+| `x[lo..hi]` | The length is found before `lo` and `hi`, and there is a `check.slice` unless both are left out. |
 | `x[..^k]` | The end is computed in `u64` and wrapped back, so that no `k` overflows. |
 | an index or bound of another type | `wrap i64`, never `conv`: a `u64` too large becomes negative, and fails the check as it should. |
 | `if a { … } else if b { … } …` | A `block` with an `if` for each, which ends in a `break` out of it. One in the other, a long chain would be nested too deeply. |
@@ -467,4 +476,5 @@ What Goose has and HIR does not, in the terms above.
 | `return block { … }` | Each value has its `build result` in the block. But if there is another `return` in it, with a `break` in that which has a value, then it is built in a local: in there, `build result` is that other `return`'s. |
 | a result `i64[2]` of a call, where an `i64[>..]` is wanted | The value goes to a local, and is copied from there. |
 | `default<T>()` | A zero or `false`; of an array, a `count` that writes the default of its elements. |
-| a temporary | A local at the start of a `scope` around its statement, or of the loop's block for one in the condition of a `while`. Its `build init` stays where the value is made. |
+| `for x in a[i]` | A `for`, if it can take the path that leads there. Otherwise a `loop`, as [above](#loops). |
+| a temporary | A local at the start of a `scope` around its statement. For one in the condition of a `while`, that is a `scope` around the whole iteration. Its `build init` stays where the value is made. |

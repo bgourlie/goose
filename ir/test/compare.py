@@ -27,7 +27,7 @@ from failures import PROGRAMS
 ROOT = Path(__file__).resolve().parents[2]
 MADE, REFUSED, STOPPED, NOT_COVERED = 0, 1, 3, 4
 SECONDS = 60
-LEAST = 102  # Runs of programs in test/ and samples/ that are the same. To be raised with each part.
+LEAST = 204  # Runs of programs in test/ and samples/ that are the same. To be raised with each part.
 
 
 class TooMuch(Exception):
