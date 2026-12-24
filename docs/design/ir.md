@@ -27,6 +27,7 @@
 - [8. What stays in the type checker](#8-what-stays-in-the-type-checker)
 - [9. The first users](#9-the-first-users)
 - [10. Order of work](#10-order-of-work)
+  - [10.1 Where the code lives](#101-where-the-code-lives)
 - [11. How to tell whether it works](#11-how-to-tell-whether-it-works)
 - [12. Costs and risks](#12-costs-and-risks)
 - [13. Alternatives](#13-alternatives)
@@ -684,8 +685,8 @@ branches with a constant condition is a smaller step to take first.
 
 ## 10. Order of work
 
-**Stage 1: HIR, its verifier and the interpreter.** Behind a flag, changing no
-output.
+**Stage 1: HIR, its verifier and the interpreter.** In a program of its own, so
+that `goose` itself does not change ([10.1](#101-where-the-code-lives)).
 
 * Features: integers and booleans, locals, control flow, calls and captured
   variables, references and slices, grow-only arrays of fixed-size elements
@@ -732,6 +733,39 @@ nothing uses it. This is by far the largest stage. BCE alone is about 5,500
 lines, and the `checkfree` errors it reports are part of the language, so the
 new one must reach the same verdict on every program.
 
+### 10.1 Where the code lives
+
+To keep merges from master easy, the IR's code stays out of existing files for
+as long as it can. In stage 1 that means entirely, apart from one line in
+`CMakeLists.txt`:
+
+* **A folder of its own**, `ir/`, holds the translator, verifier, interpreter,
+  tests and a small `goose-ir` program.
+* **The program reuses the compiler by including it.** It includes `main.cpp`
+  with its `main` renamed, as `test/lsp_server.cpp` does for the language
+  server's tests, and then calls the parser and checker itself. A throwaway
+  version read the milestone tests this way, before the optimizer, without a
+  change to any existing file.
+* **No new methods on tree nodes.** The checker, optimizer and codegen each
+  declare theirs on every node type in `ast.h`. The translator tests a node's
+  kind from its own code instead, and lists every kind, so that the C++
+  compiler can point out a new one.
+* **The comparison runs from outside.** A script runs the ordinary `goose` and
+  compares its output with the interpreter's.
+
+Later stages need more. This part is a guess, not yet tried:
+
+| Stage | Changes to existing files |
+|---|---|
+| 2 | a few hooks where codegen prints a function |
+| 3 | none beyond stage 2's |
+| 4 | large: the old generator, optimizer and BCE are replaced |
+
+Two costs come with this. Rules that live inside codegen, such as evaluation
+order, are stated a second time rather than shared. And a change on master can
+still break the IR without a merge conflict: a renamed field stops it
+compiling, but a change of meaning shows only in the comparison.
+
 ## 11. How to tell whether it works
 
 The test is whether **a new user of the IR can rely on rules that the others
@@ -775,8 +809,8 @@ whether the IR is worth having.
   `codegen*.h` changed in 112 commits and `typecheck*.h` in 162. Three habits
   keep that manageable:
   * merge master often, at least weekly, so that conflicts stay small;
-  * keep the IR in files of its own, with few hooks in existing ones. Stage 1
-    can do this almost entirely;
+  * keep the IR in files of its own, with few hooks in existing ones
+    ([10.1](#101-where-the-code-lives));
   * after each merge, run the interpreter comparison again. A feature whose
     meaning changed on master then shows up as a mismatch, if a test covers
     it.
