@@ -722,7 +722,8 @@ Milestones for these two stages, all existing tests under `test/`:
 **Stage 3: one optimization on HIR**, as above.
 
 **Decision point.** Apply [section 11](#11-how-to-tell-whether-it-works) before
-going further.
+going further, and weigh what keeping up with master has cost since stage 2
+([section 12](#12-costs-and-risks)).
 
 **Stage 4: widen.** Variable-size data first, since nearly every real program
 uses it, then relative references, pools, `par for`, `simd for` and coroutines.
@@ -768,11 +769,21 @@ whether the IR is worth having.
   operand is read, captured variables and destinations while it writes text.
   The translation to HIR has to state all of that again, separately.
 * **Two paths for a while.** From stage 2 until stage 4 ends, a change to a
-  feature the IR covers has to be made in both generators. In the 30 days
-  before this was written, `codegen*.h` changed in 112 commits and
-  `typecheck*.h` in 162. Stages 2 to 4 therefore need agreement from the
-  project and are a poor fit for a long-lived branch. Stage 1 has less of this
-  cost.
+  feature the IR covers has to be made in both generators.
+* **Keeping up with master.** The work is planned on a long-running branch,
+  while master moves quickly: in the 30 days before this was written,
+  `codegen*.h` changed in 112 commits and `typecheck*.h` in 162. Three habits
+  keep that manageable:
+  * merge master often, at least weekly, so that conflicts stay small;
+  * keep the IR in files of its own, with few hooks in existing ones. Stage 1
+    can do this almost entirely;
+  * after each merge, run the interpreter comparison again. A feature whose
+    meaning changed on master then shows up as a mismatch, if a test covers
+    it.
+
+  From stage 2 on this is not enough: a change to today's generator for a
+  covered feature has to be carried over by hand. That cost belongs in the
+  decision after stage 3.
 * **The checker changes too**, once roots on temporaries are needed. Recording
   final facts touches code that is hard to change safely.
 * **Memory and time.** The tree and HIR exist together until the old path is
