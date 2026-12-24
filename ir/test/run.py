@@ -159,6 +159,8 @@ WITHOUT = [
     ("let xs: u8[>..] = [0; 9000000000000];\nfn main() { }", 4, "not covered: a.goose:1: a global variable\n"),
     ("fn f(c: bool) { " + "if c { " * 1000 + "}" * 1001 + "\nfn main() { f(true); }", 4, "not covered: a.goose:1: blocks nested this deeply\n"),
     ("fn f(c: bool) { " + "if c { " * 999 + "}" * 1000 + "\nfn main() { f(true); }", 0, ""),
+    *(("fn main() { let a0 = [1];" + "".join(f" let a{i} = [a{i - 1}];" for i in range(1, n)) + " }", *what)
+      for n, what in ((1001, (4, "not covered: a.goose:1: types nested this deeply\n")), (1000, (0, "")))),
     ("fn f() { }\nfn main() {\n    f;\n}", 4, "not covered: a.goose:3: a function value\n"),
     ("var n = 1;\nfn main() {\n    print(n);\n}", 4, "not covered: a.goose:3: a global variable\n"),
 ]

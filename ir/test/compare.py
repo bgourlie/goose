@@ -125,9 +125,13 @@ def main():
     for reason, n in reasons.most_common():
         print(f"{n:6} not covered: {reason}")
     print(", ".join(f"{ways[w]} {w}" for w in ("same", "different", "too much", "not covered", "refused")))
+    if missing:
+        print(f"{missing} in goose/ and failures.py that are not the same")
     if least > 0:
         print(f"{least} fewer than there were in test/ and samples/")
-    return 1 if ways["different"] or missing or least > 0 else 0
+    failed = ways["different"] or missing or least > 0
+    print("FAILED" if failed else "passed")
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

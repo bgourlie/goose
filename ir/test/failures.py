@@ -51,8 +51,6 @@ PROGRAMS += [
     # What comes first: the length, the index, the value, then the check.
     "fn main() {\n    var xs: i64[>..] = [1, 2];\n    print(xs[\n        block { xs.push(5); 2 }]);\n}\n",
     "fn f() -> i64 { print(\"f\"); return 3; }\nfn main() {\n    var xs: i64[>..] = [1];\n    xs.resize(\n        -1, f());\n}\n",
-    # Types nested more deeply than HIR can have.
-    "fn main() {\n    let a0 = [1];\n" + "".join(f"    let a{i} = [a{i - 1}];\n" for i in range(1, 1003)) + "    print(1);\n}\n",
     "fn main() {\n    var xs: i64[>..] = [1];\n    xs[0] /=\n        xs.len - 1;\n}\n",
     "fn f(a: i8[2], b: i8[2]) {\n    print(a +\n        b);\n    print(-\n        a);\n    print(a /\n        b);\n}\n"
     "fn main() {\n    f([1, 2], [3, 4]);\n    f([1, 2], [3, 0]);\n}\n",
