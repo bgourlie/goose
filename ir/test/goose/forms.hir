@@ -1,16 +1,28 @@
 module debug
 file 0 "forms.goose"
 
-fn main() !32 {
-    print as $l !33 {
-        %v = call values(3:i32, 4:i64) !33
-        render $l, %v !33
-        %v#2 = call arms(7:i64) !33
-        render $l, %v#2 !33
+fn main() !48 {
+    scope !49 {
+        local @tmp: i64[>..] !49
+        local @tmp#2: i64[>..] !49
+        print as $l !49 {
+            %v = call values(3:i32, 4:i64) !49
+            render $l, %v !49
+            %v#2 = call arms(7:i64) !49
+            render $l, %v#2 !49
+            build init @tmp as $tmp !49 {
+                build init @tmp#2 as $tmp_2 !49 {
+                    write $tmp_2, 8:i64 !49
+                    write $tmp_2, 9:i64 !49
+                }
+                call arrays(1:i64) with @tmp#2 into $tmp !49
+            }
+            render $l, @tmp !49
+        }
     }
-    call loops(2:i64) !34
-    call never() !35
-    unreachable !35
+    call loops(2:i64) !50
+    call never() !51
+    unreachable !51
 }
 
 fn values(%a: i32, %b: i64) -> i64 !6 {
@@ -115,6 +127,141 @@ fn arms(%n: i64) -> i64 !16 {
     return %v#9 !16
 }
 
+fn arrays(%n: i64) with own @xs: i64[>..] -> i64[>..] !35 {
+    local @a: i64[2] !36
+    build init @a as $a !36 {
+        write $a, %n !36
+        write $a, 2:i64 !36
+    }
+    scope !37 {
+        local @tmp: i64[2] !37
+        build init @tmp as $tmp !37 {
+            check.bounds 1:i64, 2:i64 !37
+            %v = load @a[1:i64 < 2:i64] !37
+            write $tmp, %v !37
+            write $tmp, 7:i64 !37
+        }
+        %v#2 = load @tmp !37
+        store @a, %v#2 !37
+    }
+    local @b: i64[2] !38
+    scope !38 {
+        local @tmp#2: i64[2] !38
+        local @tmp#3: i64[2] !38
+        build init @b as $b !38 {
+            %v#3 = load @a !38
+            store @tmp#2, %v#3 !38
+            %v#4 = call pair(%n) !38
+            store @tmp#3, %v#4 !38
+            count %i = 0:i64, 2:i64 !38 {
+                %v#5 = load @tmp#2[%i < 2:i64] !38
+                %v#6 = load @tmp#3[%i < 2:i64] !38
+                %v#7 = add %v#5, %v#6 !38
+                write $b, %v#7 !38
+            }
+        }
+    }
+    local @ys: i64[>..] !39
+    build init @ys as $ys !39 {
+        count %i#2 = 0:i64, 3:i64 !39 {
+            write $ys, %n !39
+        }
+    }
+    check.bounds %n, 2:i64 !40
+    %v#8 = load @b[%n < 2:i64] !40
+    push @ys, %v#8 !40
+    scope !41 {
+        local @tmp#4: i64[>..] !41
+        %v#9 = gt %n, 0:i64 !41
+        if %v#9 !41 {
+            build init @tmp#4 as $tmp_4 !41 {
+                copy $tmp_4, @xs !41
+            }
+        } else {
+            build init @tmp#4 as $tmp_4#2 !41 {
+                call grown(2:i64) into $tmp_4#2 !41
+            }
+        }
+        build append @ys as $ys#2 !41 {
+            copy $ys#2, @tmp#4 !41
+        }
+    }
+    truncate @ys, 0:i64 !42
+    block :block !42 {
+        %v#10 = eq %n, 5:i64 !42
+        if %v#10 !42 {
+            build assign @ys as $ys#3 !42 {
+                write $ys#3, 5:i64 !42
+            }
+            break :block !42
+        }
+        build assign @ys as $ys#4 !42 {
+            write $ys#4, %n !42
+            write $ys#4, 4:i64 !42
+        }
+    }
+    %v#11 = len @ys !43
+    %v#12 = eq %v#11, 2:i64 !43
+    %v#17 = if %v#12 -> bool !43 {
+        %v#16 = block :arms -> bool !43 {
+            count %i#3 = 0:i64, %v#11 !43 {
+                %v#13 = load @ys[%i#3 < %v#11] !43
+                %v#14 = load @b[%i#3 < 2:i64] !43
+                %v#15 = eq %v#13, %v#14 !43
+                if %v#15 !43 {
+                } else {
+                    break :arms, false !43
+                }
+            }
+            produce true !43
+        }
+        produce %v#16 !43
+    } else {
+        produce false !43
+    }
+    if %v#17 !43 {
+        %v#18 = len @ys !43
+        check.resize %n !43
+        %v#19 = gt %n, %v#18 !43
+        if %v#19 !43 {
+            build append @ys as $ys#5 !43 {
+                count %i#4 = %v#18, %n !43 {
+                    write $ys#5, 0:i64 !43
+                }
+            }
+        } else {
+            truncate @ys, %n !43
+        }
+    }
+    for %y, %i#5 in @ys !44 {
+        print as $l !44 {
+            render $l, %y !44
+            render $l, %i#5 !44
+        }
+    }
+    return !45 {
+        block !45 {
+            %v#20 = eq %n, 6:i64 !45
+            if %v#20 !45 {
+                scope !45 {
+                    local @tmp#5: i64[2] !45
+                    return !45 {
+                        build result 0 as $r !45 {
+                            %v#21 = call pair(%n) !45
+                            store @tmp#5, %v#21 !45
+                            copy $r, @tmp#5 !45
+                        }
+                    }
+                }
+                unreachable !45
+            }
+            build result 0 as $r#2 !45 {
+                copy $r#2, @ys !45
+            }
+        }
+    }
+}
+
 fn loops(%n: i64) !21 {
     %v = gt %n, 0:i64 !22
     if %v !22 {
@@ -199,4 +346,26 @@ fn never() !4 {
 
 fn both() -> i64, bool !3 {
     return 1:i64, true !3
+}
+
+fn pair(%n: i64) -> i64[2] !33 {
+    scope !33 {
+        local @tmp: i64[2] !33
+        build init @tmp as $tmp !33 {
+            write $tmp, %n !33
+            write $tmp, 2:i64 !33
+        }
+        %v = load @tmp !33
+        return %v !33
+    }
+    unreachable !33
+}
+
+fn grown(%n: i64) -> i64[>..] !32 {
+    return !32 {
+        build result 0 as $r !32 {
+            write $r, %n !32
+            write $r, %n !32
+        }
+    }
 }

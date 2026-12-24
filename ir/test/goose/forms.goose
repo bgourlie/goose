@@ -29,8 +29,24 @@ fn loops(n: i64) {
     assert(same != 5);
 }
 
+fn grown(n: i64) -> i64[>..] { return [n, n]; }
+fn pair(n: i64) -> i64[2] { return [n, 2]; }
+
+fn arrays(n: i64, xs: i64[>..]) -> i64[>..] {
+    var a = [n, 2];
+    a = [a[1], 7];
+    let b = a + pair(n);
+    var ys: i64[>..] = [n; 3];
+    ys.push(b[n]);
+    ys.append(if n > 0 { copy(xs) } else { grown(2) });
+    ys = block { if n == 5 { break [5]; } [n, 4] };
+    if ys == b { ys.resize(n, 0); }
+    for y, i in ys { print(y, i); }
+    return block { if n == 6 { return pair(n); } copy(ys) };
+}
+
 fn main() {
-    print(values(3, 4), arms(7));
+    print(values(3, 4), arms(7), arrays(1, [8, 9]));
     loops(2);
     never();
 }

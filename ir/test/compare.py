@@ -10,7 +10,7 @@ HIR also has to be the same after it was printed and read. Programs that the
 compiler refuses are left out, and so are those with something that HIR or the
 translation does not cover yet, which are counted by what it is. Those in goose/
 and failures.py have to be covered. A program that takes too long, one way or the
-other, is no failure, but is named. Of test/ and samples/, no fewer may be covered
+other, or that is too much for the interpreter, is no failure, but is named. Of test/ and samples/, no fewer may be covered
 than there were: see LEAST.
 """
 import argparse
@@ -25,12 +25,12 @@ from pathlib import Path
 from failures import PROGRAMS
 
 ROOT = Path(__file__).resolve().parents[2]
-MADE, REFUSED, NOT_COVERED = 0, 1, 4
+MADE, REFUSED, STOPPED, NOT_COVERED = 0, 1, 3, 4
 SECONDS = 60
-LEAST = 36  # Runs of programs in test/ and samples/ that are the same. To be raised with each part.
+LEAST = 102  # Runs of programs in test/ and samples/ that are the same. To be raised with each part.
 
 
-class TooSlow(Exception):
+class TooMuch(Exception):
     pass
 
 
@@ -40,7 +40,7 @@ def run(argv, text=None):
         r = subprocess.run(argv, input=text, capture_output=True, timeout=SECONDS, cwd=ROOT)
         return r.returncode, r.stdout, r.stderr
     except subprocess.TimeoutExpired:
-        raise TooSlow(Path(argv[0]).name) from None
+        raise TooMuch(f"{Path(argv[0]).name} did not end") from None
 
 
 def shown(result):
@@ -49,11 +49,11 @@ def shown(result):
 
 
 def compare(args, file, debug):
-    """What came of it (same, refused, not covered, too slow, different), and the details."""
+    """What came of it (same, refused, not covered, too much, different), and the details."""
     try:
         return outcome(args, file, debug)
-    except TooSlow as e:
-        return "too slow", str(e)
+    except TooMuch as e:
+        return "too much", str(e)
 
 
 def outcome(args, file, debug):
@@ -72,6 +72,8 @@ def outcome(args, file, debug):
     if again != (0, hir, b""):
         return "different", "printed and read: " + shown(again)
     ours, theirs = run([args.goose_ir, "run", *flags]), run([args.goose, "-O0", *flags])
+    if ours[0] == STOPPED and b"\nstopped: " in b"\n" + ours[2]:
+        raise TooMuch(ours[2].splitlines()[-1].decode())
     if theirs[:2] == (1, b"") and b": error: " in theirs[2]:
         return "refused", "after the type checker"
     if ours != theirs or ours[0] < 0:
@@ -118,11 +120,11 @@ def main():
             lacks = f in must and way != "same"
             missing += lacks
             least -= f not in must and way == "same"
-            if lacks or way in ("different", "too slow") or (args.v and way == "same"):
+            if lacks or way in ("different", "too much") or (args.v and way == "same"):
                 print(f"{way}: {near[f]}{' --debug' if debug else ''}\n{detail}".rstrip(), flush=True)
     for reason, n in reasons.most_common():
         print(f"{n:6} not covered: {reason}")
-    print(", ".join(f"{ways[w]} {w}" for w in ("same", "different", "too slow", "not covered", "refused")))
+    print(", ".join(f"{ways[w]} {w}" for w in ("same", "different", "too much", "not covered", "refused")))
     if least > 0:
         print(f"{least} fewer than there were in test/ and samples/")
     return 1 if ways["different"] or missing or least > 0 else 0

@@ -16,6 +16,19 @@ namespace goose::hir {
 // Something that HIR, or this, has no form for yet.
 struct NotCovered { string what; Line line; };
 
+// What becomes of what an expression gives. NOTHING: it is not used, or there
+// is none. VALUE: it is a value of the type. The others are for an array, which
+// is built where it stays: in a local without contents, in place of what an
+// array holds, behind that, or as a result of the return around it.
+struct Want {
+    enum Kind { NOTHING, VALUE, INIT, ASSIGN, APPEND, RESULT } kind = NOTHING;
+    TypeId type = NOTYPE;
+    Place place;
+    int num = -1;               // The result's.
+    // The type of the value that an operation gives for it.
+    TypeId Given() const { return kind == VALUE ? type : NOTYPE; }
+};
+
 struct Translator {
     Ast &ast;
     Module m;
@@ -28,6 +41,9 @@ struct Translator {
         auto sf = ast.MainFunction();
         Declare(sf->specs[0], sf->line);
         for (size_t i = 0; i < made.size(); i++) Define(made[i], (int)i);
+        vector<int> depth;
+        for (auto &t : m.types) depth.push_back(t.sub < 0 ? 0 : depth[t.sub] + 1);
+        for (auto d : depth) if (d > MAXDEPTH) throw NotCovered { "types nested this deeply", sf->line };
     }
 
 private:
@@ -42,10 +58,14 @@ private:
     // block of the program's.
     struct Target {
         enum Of { LOOP, BLOCK, ARMS } of;
-        TypeId want;                // What a break gives it, or NOTYPE.
+        Want want;                  // What becomes of what a break gives.
         int label = -1;             // None until one is needed.
         bool broken = false;
     };
+
+    // An operand of what is done to each element: an array with its length, one of
+    // its elements, or a value that is the same for each.
+    struct Part { Place place; Val n; bool same = false; };
 
     // Thrown where a block has come to its end before the source has: what
     // follows in it never runs. In() catches it.
@@ -55,7 +75,8 @@ private:
     Function fn;
     Block *to = nullptr;            // Where operations go.
     unordered_map<const VarDef *, Home> homes;
-    vector<Target> targets;
+    deque<Target> targets;          // One stays where it is while others are put behind it.
+    vector<int> temps;              // Storage for the statement that is being made.
     map<string, int> names[4];      // How often each was given, for values, storage, sinks and labels.
 
     vector<FnSpec *> made;          // By index in Module::functions.
@@ -100,7 +121,13 @@ private:
             case TY_STRUCT:  throw NotCovered { "a struct", l };
             case TY_ENUM:
             case TY_VARIANT: throw NotCovered { "an enum", l };
-            case TY_ARRAY:   throw NotCovered { "an array", l };
+            case TY_ARRAY: {
+                // T[>..] and T[>..<] are one: what may shrink, the checker has seen to.
+                auto a = t->arr;
+                if (a->akind == A_VAR || a->akind == A_LIMITED) throw NotCovered { "an array of another kind", l };
+                auto sub = TypeOf(a->sub, l);
+                return a->akind == A_FIXED ? m.Fixed(sub, a->size) : m.Grow(sub);
+            }
             case TY_SLICE:   throw NotCovered { "a slice", l };
             case TY_REF:     throw NotCovered { "a reference", l };
             case TY_FN: case TY_GENERIC: case TY_CONSTARG: case TY_UNRESOLVED: case TY_VOID:
@@ -114,8 +141,11 @@ private:
         return n->exprtype && n->exprtype->kind != TY_VOID ? TypeOf(n->exprtype, n->line) : NOTYPE;
     }
 
-    TypeId TypeOf(const Val &v) { return Typing { m, fn, {} }.Of(v); }
-    bool IsInt(TypeId t) const { return m.types[t].kind == T_INT; }
+    TypeId TypeOf(const Operand &o) { return Typing { m, fn, {} }.Of(o); }
+    TypeId ElemOf(TypeId t) const { return m.types[t].sub; }
+    bool IsKind(TypeId t, TypeKind kind) const { return t >= 0 && m.types[t].kind == kind; }
+    bool IsArray(TypeId t) const { return IsKind(t, T_FIXED) || IsKind(t, T_GROW); }
+    static bool IsArray(const Node *n) { return n->exprtype && n->exprtype->kind == TY_ARRAY; }
 
     // ---- Operations -----------------------------------------------------------
 
@@ -187,6 +217,26 @@ private:
         return v;
     }
 
+    // What a statement does, in a scope with the temporaries that this needs, if
+    // it needs any. Values that it gives can be used after it.
+    template<typename F> void InScope(F fill, Line l) {
+        auto outer = exchange(temps, {});
+        auto b = In(fill);
+        auto mine = exchange(temps, std::move(outer));
+        auto goes = Goes(b);
+        if (mine.empty()) {
+            to->ops.insert(to->ops.end(), make_move_iterator(b.ops.begin()), make_move_iterator(b.ops.end()));
+            if (!goes) throw Ended {};
+            return;
+        }
+        vector<Op> locals;
+        for (auto id : mine) locals.push_back(Start(OP_LOCAL, { StorageRef { id } }, l));
+        b.ops.insert(b.ops.begin(), make_move_iterator(locals.begin()), make_move_iterator(locals.end()));
+        auto o = Start(OP_SCOPE, {}, l);
+        o.blocks.push_back(std::move(b));
+        Put(std::move(o), goes, NOTYPE, l);
+    }
+
     // ---- Functions ------------------------------------------------------------
 
     string NameOf(const SFunction *sf) {
@@ -222,12 +272,27 @@ private:
         fn = m.functions[index];
         homes.clear();
         for (auto &n : names) n.clear();
-        for (auto p : sp->params) fn.params.push_back(NewValue(p->name, TypeOf(p->type, p->line)).id);
+        vector<pair<VarDef *, Val>> values;
+        for (auto p : sp->params) {
+            auto t = TypeOf(p->type, p->line);
+            if (IsKind(t, T_GROW)) {
+                fn.with.push_back(NewStorage(p->name, t, L_OWNED));
+                homes[p] = { fn.with.back(), {} };
+            } else {
+                values.push_back({ p, NewValue(p->name, t) });
+                fn.params.push_back(values.back().second.id);
+            }
+        }
         fn.body = In([&] {
-            for (size_t i = 0; i < sp->params.size(); i++) Bind(sp->params[i], { fn.params[i], NOTYPE, 0 }, sp->params[i]->line);
-            auto one = fn.results.size() == 1;
-            auto v = Contents(sp->body, one ? fn.results[0] : NOTYPE);
-            End(OP_RETURN, one ? vector<Operand> { v } : vector<Operand> {}, sp->sf->line);
+            for (auto &[p, v] : values) Bind(p, v, p->line);
+            for (auto s : sp->body->stmts) Statement(s);
+            // Only one result can come from a tail.
+            if (auto tail = sp->body->tail) {
+                if (fn.results.size() == 1) InScope([&] { Results({ tail }, sp->sf->line); }, tail->line);
+                else Statement(tail);
+            }
+            if (!fn.results.empty()) Wrong("a function that ends without its results", sp->sf->line);
+            End(OP_RETURN, {}, sp->sf->line);
         });
         if (DepthOf(fn.body) > MAXDEPTH) throw NotCovered { "blocks nested this deeply", sp->sf->line };
         m.functions[index] = std::move(fn);
@@ -241,26 +306,41 @@ private:
 
     // ---- Variables --------------------------------------------------------------
 
-    // Whether a parameter or binder has to be in storage, as every other
-    // variable is.
-    static bool InStorage(const VarDef *vd) { return vd->isvar || vd->captured || vd->refwrite; }
+    int NewStorage(string_view name, TypeId t, StorageKind kind) {
+        fn.storage.push_back({ Unique(names[STORAGE], name), t, kind });
+        return (int)fn.storage.size() - 1;
+    }
 
-    int NewStorage(VarDef *vd, TypeId t, Line l) {
-        if (vd->reusable) throw NotCovered { "a reusable array", l };
-        fn.storage.push_back({ Unique(names[STORAGE], vd->name), t, L_LOCAL });
-        auto id = (int)fn.storage.size() - 1;
+    int Local(string_view name, TypeId t, Line l) {
+        auto id = NewStorage(name, t, L_LOCAL);
         Do(OP_LOCAL, { StorageRef { id } }, l);
+        return id;
+    }
+
+    int Declared(VarDef *vd, TypeId t, Line l) {
+        if (vd->reusable) throw NotCovered { "a reusable array", l };
+        auto id = Local(vd->name, t, l);
         homes[vd] = { id, {} };
         return id;
     }
 
-    void Store(VarDef *vd, Val v, Line l) {
-        auto id = NewStorage(vd, TypeOf(v), l);
-        Do(OP_STORE, { Place { false, id, {} }, v }, l);
+    int Temporary(TypeId t) {
+        temps.push_back(NewStorage("tmp", t, L_LOCAL));
+        return temps.back();
     }
 
+    static Place Spot(int storage) { return { false, storage, {} }; }
+    Want Init(int storage) const { return { Want::INIT, fn.storage[storage].type, Spot(storage), -1 }; }
+
+    void Store(VarDef *vd, Val v, Line l) {
+        auto id = Declared(vd, TypeOf(v), l);
+        Do(OP_STORE, { Spot(id), v }, l);
+    }
+
+    // A parameter or binder. It is in storage, as every other variable is, only if
+    // something can change it or refer to it, or if it has elements.
     void Bind(VarDef *vd, Val v, Line l) {
-        if (InStorage(vd)) Store(vd, v, l);
+        if (vd->isvar || vd->captured || vd->refwrite || IsArray(TypeOf(v))) Store(vd, v, l);
         else homes[vd] = { -1, v };
     }
 
@@ -309,21 +389,28 @@ private:
     // The value of an expression, as the type wanted. If that is NOTYPE, there is
     // none: what the expression does ends the block.
     Val Value(Node *n, TypeId want) {
-        auto v = IsConstruct(n) ? Construct(n, want) : Fit(Own(n), want, n->line);
+        // The checker can refer to what is an argument, also where it is copied.
+        if (auto u = Is<Unary>(n); u && u->op == T_BITAND && want >= 0 && !IsKind(want, T_REF)) return Value(u->child, want);
+        Val v;
+        if (IsConstruct(n)) v = Construct(n, { want < 0 ? Want::NOTHING : Want::VALUE, want, {}, -1 });
+        else if (Builds(n)) v = Give(OP_LOAD, { Spot(Kept(n)) }, n->line);
+        else v = Own(n);
         if (want < 0) Wrong("a value that nothing wants", n->line);
-        return v;
+        return Fit(v, want, n->line);
     }
 
     // The checker's implicit conversions, which lose nothing.
     Val Fit(Val v, TypeId want, Line l) {
         auto have = TypeOf(v);
         if (want < 0 || have == want) return v;
-        if (!IsInt(have) || !IsInt(want)) Wrong(cat("a ", TypeText(m, have), " where a ", TypeText(m, want), " is wanted"), l);
+        if (IsKind(have, T_REF)) return Fit(Give(OP_LOAD, { Place { true, v.id, { { S_DEREF, {}, {} } } } }, l), want, l);
+        if (!IsKind(have, T_INT) || !IsKind(want, T_INT)) Wrong(cat("a ", TypeText(m, have), " where a ", TypeText(m, want), " is wanted"), l);
         if (v.Immediate()) return m.Immediate(want, v.bits);
         return Give(OP_CONV, { v }, l, want);
     }
 
-    // The value of an expression, as the type that it computes.
+    // The value of an expression that is no construct and no array that it builds,
+    // as the type that it computes.
     Val Own(Node *n) {
         switch (n->nkind) {
             case NK_IntLit:
@@ -344,18 +431,19 @@ private:
                 if (vs.empty()) Wrong("a call that gives no value", n->line);
                 return vs[0];
             }
-            case NK_Block: case NK_IfExpr: case NK_MatchExpr: case NK_EarlyBlock: case NK_LoopExpr:
-                return Construct(n, Slot(n));
+            case NK_Index:
+                return Give(OP_LOAD, { At(n) }, n->line);
+            case NK_Dot: {
+                auto x = Is<Dot>(n);
+                if (x->member != B_LEN) throw NotCovered { x->member >= 0 ? "an array of another kind" : "a struct", n->line };
+                return Whole(At(x->obj), n->line).n;
+            }
             // They can stand for a value only where they never come to an end.
             case NK_Return: case NK_Break: case NK_Continue: case NK_While: case NK_ForLoop:
                 Statement(n);
                 Wrong("a statement that goes on, where a value is wanted", n->line);
             case NK_FltLit:    throw NotCovered { "a float", n->line };
-            case NK_StrLit:    throw NotCovered { "a slice", n->line };
-            case NK_ArrayLit:  throw NotCovered { "an array", n->line };
             case NK_StructLit: throw NotCovered { "a struct", n->line };
-            case NK_Dot:       throw NotCovered { Is<Dot>(n)->member >= 0 ? "an array" : "a struct", n->line };
-            case NK_Index:     throw NotCovered { "an array", n->line };
             case NK_SliceExpr: throw NotCovered { "a slice", n->line };
             case NK_NullLit:   throw NotCovered { "an optional", n->line };
             case NK_SelfRef:   throw NotCovered { "a relative reference", n->line };
@@ -364,6 +452,8 @@ private:
             case NK_ConstQuery: case NK_ConstAssert: case NK_Defer: case NK_FunVal: case NK_VarDecl:
             case NK_Assign: case NK_IncDec: case NK_InlineBlock: case NK_FnDecl: case NK_StructDecl:
             case NK_EnumDecl: case NK_AliasDecl:
+            case NK_Block: case NK_IfExpr: case NK_MatchExpr: case NK_EarlyBlock: case NK_LoopExpr:
+            case NK_ArrayLit: case NK_StrLit:
                 break;
         }
         Wrong("a statement where a value is wanted", n->line);
@@ -377,7 +467,7 @@ private:
         if (auto it = constants.find(id->vdef); it != constants.end()) return Fit(it->second, Slot(id), id->line);
         auto &home = HomeOf(id->vdef, id->line);
         if (home.storage < 0) return home.value;
-        return Give(OP_LOAD, { Place { false, home.storage, {} } }, id->line);
+        return Give(OP_LOAD, { Spot(home.storage) }, id->line);
     }
 
     Val UnaryOf(Unary *u) {
@@ -425,7 +515,7 @@ private:
 
     // The right operand: of the left one's type, but for a shift's count.
     Val Right(OpKind op, Node *n, TypeId left) {
-        return op == OP_SHL || op == OP_SHR ? Own(n) : Value(n, left);
+        return Value(n, op == OP_SHL || op == OP_SHR ? Slot(n) : left);
     }
 
     Val Compute(OpKind op, Val a, Val b, Line l) {
@@ -441,6 +531,12 @@ private:
         }
         auto op = OpOf(b->op);
         if (op == OP_COUNT_) throw NotCovered { "a reference", b->line };
+        auto IsView = [](const Node *n) { return Is<SliceExpr>(n) || Is<StrLit>(n); };
+        if (IsArray(b->left) || IsView(b->left) || IsView(b->right)) {
+            auto x = PartOf(b->left, b->right);
+            auto same = Equal(x, PartOf(b->right), b->line);
+            return op == OP_EQ ? same : Give(OP_NOT, { same }, b->line);
+        }
         auto t = Slot(b->left);
         auto left = Value(b->left, t);
         auto right = Right(op, b->right, t);
@@ -469,32 +565,74 @@ private:
 
     // ---- Calls --------------------------------------------------------------------
 
-    vector<Val> CallOf(Call *c) {
+    // Gives the results that are values. Those that are arrays that grow go into
+    // the sinks, then to where they are wanted. What is left is not used, and so
+    // goes to temporaries. `unused`: so are all the others.
+    vector<Val> CallOf(Call *c, vector<int> sinks = {}, vector<Want> wants = {}, bool unused = false) {
         if (c->lowered) throw NotCovered { "a coroutine", c->line };
         if (!c->dispatch.empty()) throw NotCovered { "an enum", c->line };
-        if (c->defaultinit) return { Value(c->defaultinit, Slot(c->defaultinit)) };
         if (c->fvbody) throw NotCovered { "a function value", c->line };
-        if (c->builtin >= 0) return Builtin(c);
+        if (c->builtin >= 0) return Builtin(c, unused);
+        if (!c->spec) Wrong("a call of nothing", c->line);
+        auto callee = Declare(c->spec, c->line);
+        // What never returns can stand for a value of any type, and builds its own.
+        if (!c->spec->record.mayreturn) { sinks.clear(); wants.clear(); }
+        auto n = sinks.size() + wants.size();
+        for (auto t : m.functions[callee].results)
+            if (IsKind(t, T_GROW) && !(n && n--)) wants.push_back(Init(Temporary(t)));
+        vector<Val> vs;
+        Regions(wants, 0, sinks, [&] { vs = CallInto(c, callee, sinks); }, c->line);
+        return vs;
+    }
+
+    // Puts each result of a call where it is wanted. Those that are wanted as
+    // values are given.
+    vector<Val> Several(Call *c, const vector<Want> &wants, Line l) {
+        vector<Want> grow;
+        for (size_t i = 0; i < wants.size(); i++) if (IsKind(TypeOf(c->rettypes[i], l), T_GROW)) grow.push_back(wants[i]);
+        auto vs = CallOf(c, {}, grow);
+        auto v = vs.begin();
+        vector<Val> values;
+        for (size_t i = 0; i < wants.size(); i++) {
+            if (IsKind(TypeOf(c->rettypes[i], l), T_GROW)) continue;
+            if (wants[i].kind == Want::VALUE) { values.push_back(Fit(*v++, wants[i].type, l)); continue; }
+            // An array of a fixed size, for one that grows.
+            auto id = Aside(*v++, l);
+            Region(wants[i], [&](int sink) { Do(OP_COPY, { SinkRef { sink }, Spot(id) }, l); }, l);
+        }
+        return values;
+    }
+
+    vector<Val> CallInto(Call *c, int callee, const vector<int> &sinks) {
         auto sp = c->spec;
-        if (!sp) Wrong("a call of nothing", c->line);
         auto nodes = c->ValueArgNodes();
         if (nodes.size() != sp->params.size()) Wrong("a call with other arguments than the function has", c->line);
-        auto callee = Declare(sp, c->line);
-        vector<Operand> args;
-        for (size_t i = 0; i < nodes.size(); i++)
-            args.push_back(Value(nodes[i], TypeOf(sp->params[i]->type, nodes[i]->line)));
+        vector<Operand> args, with;
+        for (size_t i = 0; i < nodes.size(); i++) {
+            auto t = TypeOf(sp->params[i]->type, nodes[i]->line);
+            if (IsKind(t, T_GROW)) {
+                auto id = Temporary(t);
+                Into(nodes[i], Init(id));
+                with.push_back(StorageRef { id });
+            } else {
+                args.push_back(Value(nodes[i], t));
+            }
+        }
+        args.insert(args.end(), with.begin(), with.end());
+        for (auto s : sinks) args.push_back(SinkRef { s });
         auto o = Start(OP_CALL, std::move(args), c->line);
         o.callee = callee;
         vector<Val> vs;
-        for (auto t : m.functions[callee].results) vs.push_back(NewValue("v", t));
+        for (auto t : m.functions[callee].results) if (!IsKind(t, T_GROW)) vs.push_back(NewValue("v", t));
         for (auto &v : vs) o.results.push_back(v.id);
         to->ops.push_back(std::move(o));
         if (!sp->record.mayreturn) End(OP_UNREACHABLE, {}, c->line);
         return vs;
     }
 
-    vector<Val> Builtin(Call *c) {
+    vector<Val> Builtin(Call *c, bool unused) {
         auto args = c->ArgNodes();
+        auto l = c->line;
         switch (c->builtin) {
             case B_PRINT:
                 Print(c, args);
@@ -513,6 +651,42 @@ private:
             }
             case B_LINE:
                 return { m.Immediate(m.I64(), c->line.line) };
+            case B_DEFAULT:
+                return { Default(TypeOf(c->rettypes[0], l), l) };
+            case B_COPY:
+                return { Value(args[0], Slot(args[0])) };
+            case B_PUSH: {
+                auto p = At(args[0]);
+                auto v = Value(args[1], ElemOf(TypeOf(p)));
+                if (unused) { Do(OP_PUSH, { p, v }, l); return {}; }
+                return { Give(OP_PUSH, { p, v }, l) };
+            }
+            case B_POP: {
+                auto p = At(args[0]);
+                Do(OP_CHECK_POP, { Give(OP_LEN, { p }, l) }, l);
+                if (!unused) return { Give(OP_POP, { p }, l) };
+                Do(OP_POP, { p }, l);
+                return {};
+            }
+            case B_POP_N: {
+                auto p = At(args[0]);
+                auto k = IndexOf(args[1]);
+                auto n = Give(OP_LEN, { p }, l);
+                Do(OP_CHECK_POP_N, { k, n }, l);
+                Do(OP_TRUNCATE, { p, Give(OP_SUB, { n, k }, l) }, l);
+                return {};
+            }
+            case B_CLEAR:
+                Do(OP_TRUNCATE, { At(args[0]), m.Immediate(m.I64(), 0) }, l);
+                return {};
+            case B_RESIZE:
+                Resize(args, l);
+                return {};
+            case B_APPEND: {
+                auto p = At(args[0]);
+                Into(args[1], { Want::APPEND, TypeOf(p), p, -1 });
+                return {};
+            }
             default:
                 throw NotCovered { cat(builtindefs[c->builtin].name, "()"), c->line };
         }
@@ -525,42 +699,334 @@ private:
         auto sink = (int)fn.sinks.size() - 1;
         o.blocks.push_back(In([&] {
             for (auto a : args) {
-                if (auto s = Is<StrLit>(a)) Do(OP_RENDER, { SinkRef { sink }, Text { s->val } }, a->line);
-                else Do(OP_RENDER, { SinkRef { sink }, Value(a, Slot(a)) }, a->line);
+                Operand what;
+                if (auto s = Is<StrLit>(a)) what = Text { s->val };
+                else if (IsArray(a)) what = At(a);
+                else what = Value(a, Slot(a));
+                Do(OP_RENDER, { SinkRef { sink }, what }, a->line);
             }
         }, {}, sink));
         auto goes = Goes(o.blocks[0]);
         Put(std::move(o), goes, NOTYPE, c->line);
     }
 
+    // ---- Where arrays are ------------------------------------------------------------
+
+    static bool IsPath(const Node *n) { return Is<goose::Index>(n) || Is<Ident>(n); }
+
+    // Where an array or an element is: the place that the expression names, or a
+    // temporary with what it gives.
+    Place At(Node *n) {
+        // Of what a reference is made to, the place is asked for.
+        if (auto u = Is<Unary>(n); u && u->op == T_BITAND) return At(u->child);
+        if (auto x = Is<goose::Index>(n)) {
+            auto a = Whole(At(x->obj), x->line);
+            auto i = IndexOf(x->idx);
+            Do(OP_CHECK_BOUNDS, { i, a.n }, x->line);
+            return Step(a, i);
+        }
+        auto id = Is<Ident>(n);
+        if (!id) return Spot(Kept(n));
+        auto &home = HomeOf(id->vdef, n->line);
+        if (home.storage < 0) Wrong(cat("no place for ", id->name, ", which is a value"), n->line);
+        return Spot(home.storage);
+    }
+
+    // The array at a place, with the length that it has now.
+    Part Whole(Place p, Line l) {
+        auto &t = m.types[TypeOf(p)];
+        auto n = t.kind == T_FIXED ? m.Immediate(m.I64(), (uint64_t)t.count) : Give(OP_LEN, { p }, l);
+        return { std::move(p), n };
+    }
+
+    static Place Step(const Part &a, Val i) {
+        auto p = a.place;
+        p.steps.push_back({ S_INDEX, i, a.n });
+        return p;
+    }
+
+    // An index, bound or count, as the i64 that its check takes. What is too large
+    // for that becomes negative.
+    Val IndexOf(Node *n) {
+        auto v = Value(n, Slot(n));
+        if (TypeOf(v) == m.I64()) return v;
+        return v.Immediate() ? m.Immediate(m.I64(), v.bits) : Give(OP_WRAP, { v }, n->line, m.I64());
+    }
+
+    // The array that an expression gives, in a temporary.
+    int Kept(Node *n) {
+        auto t = ArrayOf(n);
+        if (!IsArray(t)) Wrong("no array where one is wanted", n->line);
+        if (IsKind(t, T_GROW) || Builds(n)) {
+            auto id = Temporary(t);
+            Into(n, Init(id));
+            return id;
+        }
+        return Aside(Value(n, t), n->line);
+    }
+    int Aside(Val v, Line l) {
+        auto id = Temporary(TypeOf(v));
+        Do(OP_STORE, { Spot(id), v }, l);
+        return id;
+    }
+
+    // The type of the array that an expression gives. That of the place it goes to
+    // can be another: i64[>..] for a call that gives an i64[2], or a slice for a
+    // literal.
+    TypeId ArrayOf(Node *n) {
+        if (auto c = Is<Call>(n); c && !c->rettypes.empty()) return TypeOf(c->rettypes[0], n->line);
+        auto a = Is<ArrayLit>(n);
+        auto s = Is<StrLit>(n);
+        if (!(a || s) || n->exprtype->kind != TY_SLICE) return Slot(n);
+        auto count = s ? s->val.size() : a->fillval ? (size_t)Is<IntLit>(a->fillcount)->val : a->elems.size();
+        return m.Fixed(TypeOf(n->exprtype->sub, n->line), (int64_t)count);
+    }
+
+    // ---- Building arrays ---------------------------------------------------------------
+
+    // Whether an expression gives an array that it makes element by element.
+    static bool Builds(const Node *n) {
+        if (Is<ArrayLit>(n) || Is<StrLit>(n)) return true;
+        if (auto c = Is<Call>(n)) return c->builtin == B_DEFAULT && IsArray(n);
+        if (auto u = Is<Unary>(n)) return u->op == T_MINUS && IsArray(u->child);
+        auto b = Is<Binary>(n);
+        return b && IsArray(b) && (IsArray(b->left) || IsArray(b->right));
+    }
+
+    // Builds the array that an expression gives, where it is wanted. A construct
+    // hands that on to whatever gives it its value.
+    void Into(Node *n, const Want &want) {
+        auto l = n->line;
+        auto append = want.kind == Want::APPEND;
+        if (auto u = Is<Unary>(n); u && u->op == T_BITAND) return Into(u->child, want);
+        if (!IsConstruct(n)) {
+            Region(want, [&](int sink) { Elements(n, sink, append); }, l);
+        } else if (append || (want.kind == Want::RESULT && Has(n, [](const Node *c) { return Is<goose::Return>(c) && Gives(c); }))) {
+            // What is appended to can change until the construct has been left, in
+            // a function that it calls or a defer. And the exit that gives a result
+            // can be in a return that has one of its own. (An exit found here may
+            // give something else, and then this is a copy more than it takes.)
+            auto id = Temporary(want.type);
+            Construct(n, Init(id));
+            Region(want, [&](int sink) { Do(OP_COPY, { SinkRef { sink }, Spot(id) }, l); }, l);
+        } else {
+            Construct(n, want);
+        }
+    }
+
+    // Whether an expression, or any in it, is such a one.
+    template<typename F> static bool Has(const Node *n, F is) {
+        auto has = is(n);
+        n->Children([&](Node *c) { has = has || Has(c, is); });
+        return has;
+    }
+    // Whether there is a break with a value in it.
+    static bool Gives(const Node *n) {
+        return Has(n, [](const Node *c) { return Is<Break>(c) && Is<Break>(c)->val; });
+    }
+
+    // The operation that builds what is wanted.
+    template<typename F> void Region(const Want &want, F fill, Line l) {
+        auto result = want.kind == Want::RESULT;
+        auto o = Start(result ? OP_BUILD_RESULT : want.kind == Want::INIT ? OP_BUILD_INIT :
+                       want.kind == Want::ASSIGN ? OP_BUILD_ASSIGN : OP_BUILD_APPEND, {}, l);
+        if (result) o.num = want.num;
+        else if (want.kind == Want::INIT) o.args = { StorageRef { want.place.base } };
+        else o.args = { want.place };
+        fn.sinks.push_back({ Unique(names[SINKS], result ? "r" : fn.storage[want.place.base].name), ElemOf(want.type) });
+        auto sink = (int)fn.sinks.size() - 1;
+        o.blocks.push_back(In([&] { fill(sink); }, {}, sink));
+        auto goes = Goes(o.blocks[0]);
+        Put(std::move(o), goes, NOTYPE, l);
+    }
+
+    // One in the other, from the i-th on.
+    template<typename F> void Regions(const vector<Want> &wants, size_t i, vector<int> &sinks, F fill, Line l) {
+        if (i == wants.size()) return fill();
+        Region(wants[i], [&](int sink) {
+            sinks.push_back(sink);
+            Regions(wants, i + 1, sinks, fill, l);
+        }, l);
+    }
+
+    void Write(int sink, Val v, Line l) { Do(OP_WRITE, { SinkRef { sink }, v }, l); }
+
+    // `apart`: the elements of a literal are all evaluated before the first is
+    // written, since they can change the array that they are appended to.
+    void Elements(Node *n, int sink, bool apart) {
+        auto l = n->line;
+        auto elem = fn.sinks[sink].type;
+        auto call = Is<Call>(n);
+        if (auto a = Is<ArrayLit>(n)) {
+            if (a->capexpr) throw NotCovered { "an array of another kind", l };
+            if (a->fillval) return Fill(sink, Value(a->fillval, elem), m.Immediate(m.I64(), 0), IndexOf(a->fillcount), l);
+            vector<Val> kept;
+            for (auto e : a->elems) {
+                auto v = Value(e, elem);
+                if (apart) kept.push_back(v);
+                else Write(sink, v, e->line);
+            }
+            for (auto v : kept) Write(sink, v, l);
+        } else if (auto s = Is<StrLit>(n)) {
+            for (auto c : s->val) Write(sink, m.Immediate(elem, (uint8_t)c), l);
+        } else if (call && call->builtin == B_COPY) {
+            Do(OP_COPY, { SinkRef { sink }, At(call->ArgNodes()[0]) }, l);
+        } else if (call && call->builtin == B_DEFAULT) {
+            Defaults(sink, ArrayOf(n), l);
+        } else if (call && IsKind(ArrayOf(n), T_GROW)) {
+            CallOf(call, { sink });
+        } else if (auto u = Is<Unary>(n); u && Builds(n)) {
+            Elementwise(sink, OP_NEG, { PartOf(u->child) }, l);
+        } else if (auto b = Is<Binary>(n); b && Builds(n)) {
+            auto x = PartOf(b->left, b->right);
+            Elementwise(sink, OpOf(b->op), { x, PartOf(b->right) }, l);
+        } else if (IsPath(n) || IsKind(ArrayOf(n), T_FIXED)) {
+            Do(OP_COPY, { SinkRef { sink }, At(n) }, l);
+        } else {
+            Own(n);
+            Wrong("an array that is no place and is not built", l);
+        }
+    }
+
+    // Does something for every index from lo up to hi.
+    template<typename F> void Count(Val lo, Val hi, F fill, Line l) {
+        auto o = Start(OP_COUNT, { lo, hi }, l);
+        auto i = NewValue("i", m.I64());
+        o.blocks.push_back(In([&] { fill(i); }, { i.id }));
+        to->ops.push_back(std::move(o));
+    }
+
+    void Fill(int sink, Val v, Val lo, Val hi, Line l) {
+        Count(lo, hi, [&](Val) { Write(sink, v, l); }, l);
+    }
+
+    // The value that a type has before anything is written to it.
+    Val Default(TypeId t, Line l) {
+        if (!IsArray(t)) return m.Immediate(t, 0);
+        auto id = Temporary(t);
+        Region(Init(id), [&](int sink) { Defaults(sink, t, l); }, l);
+        return Give(OP_LOAD, { Spot(id) }, l);
+    }
+    void Defaults(int sink, TypeId t, Line l) {
+        Fill(sink, Default(ElemOf(t), l), m.Immediate(m.I64(), 0), m.Immediate(m.I64(), (uint64_t)m.types[t].count), l);
+    }
+
+    void Resize(const vector<Node *> &args, Line l) {
+        auto p = At(args[0]);
+        auto k = IndexOf(args[1]);
+        Val v;
+        auto grows = args.size() > 2;
+        if (grows) v = Value(args[2], ElemOf(TypeOf(p)));
+        auto n = Give(OP_LEN, { p }, l);
+        Do(OP_CHECK_RESIZE, { k }, l);
+        if (!grows) {
+            Do(OP_CHECK_SHRINK, { k, n }, l);
+            Do(OP_TRUNCATE, { p, k }, l);
+            return;
+        }
+        auto o = Start(OP_IF, { Give(OP_GT, { k, n }, l) }, l);
+        o.blocks.push_back(In([&] { Region({ Want::APPEND, TypeOf(p), p, -1 }, [&](int sink) { Fill(sink, v, n, k, l); }, l); }));
+        o.blocks.push_back(In([&] { Do(OP_TRUNCATE, { p, k }, l); }));
+        Put(std::move(o), true, NOTYPE, l);
+    }
+
+    // ---- What is done to each element ---------------------------------------------------
+
+    // Whether anything that an expression does can change what was found before it.
+    static bool Acts(const Node *n) {
+        return Has(n, [](const Node *c) { return Is<Call>(c) || IsConstruct(c); });
+    }
+
+    // An operand, and `after`, which is evaluated next. An array of a fixed size is
+    // a value like any other: if it can still change, it is put aside. An array
+    // that grows is only viewed: it has the length that it had when its turn came,
+    // but what changes in its elements does count. And so it is for both where the
+    // checker compares arrays of two types, for which it takes slices of them.
+    Part PartOf(Node *n, const Node *after = nullptr) {
+        if (auto u = Is<Unary>(n); u && u->op == T_BITAND) return PartOf(u->child, after);
+        auto s = Is<SliceExpr>(n);
+        if (s && !s->cmpview) throw NotCovered { "a slice", n->line };
+        if (s) return Whole(At(s->obj), n->line);
+        if (!IsArray(n) && !Is<StrLit>(n)) return { {}, Value(n, Slot(n)), true };
+        auto p = At(n);
+        if (IsPath(n) && IsKind(TypeOf(p), T_FIXED) && after && Acts(after)) p = Aside(p, n->line);
+        return Whole(p, n->line);
+    }
+    Place Aside(const Place &p, Line l) { return Spot(Aside(Give(OP_LOAD, { p }, l), l)); }
+
+    // What it is for the element at an index.
+    Part PartAt(const Part &x, Val i, Line l) {
+        if (x.same) return x;
+        auto p = Step(x, i);
+        if (IsArray(TypeOf(p))) return Whole(p, l);
+        return { {}, Give(OP_LOAD, { p }, l), true };
+    }
+
+    Val Equal(const Part &x, const Part &y, Line l) {
+        auto Each = [&] {
+            return Leavable(Target::ARMS, OP_BLOCK, l, { Want::VALUE, m.Bool(), {}, -1 }, [&] {
+                Count(m.Immediate(m.I64(), 0), x.n, [&](Val i) {
+                    auto a = PartAt(x, i, l), b = PartAt(y, i, l);
+                    auto o = Start(OP_IF, { a.same ? Give(OP_EQ, { a.n, b.n }, l) : Equal(a, b, l) }, l);
+                    o.blocks.push_back(In([] {}));
+                    o.blocks.push_back(In([&] { Leave(targets.back(), m.Immediate(m.Bool(), 0), l); }));
+                    Put(std::move(o), true, NOTYPE, l);
+                }, l);
+                End(OP_PRODUCE, { m.Immediate(m.Bool(), 1) }, l);
+            });
+        };
+        if (x.n.Immediate() && x.n == y.n) return Each();
+        return And(Give(OP_EQ, { x.n, y.n }, l), Each, l);
+    }
+
+    // Writes what an operation gives for each element of its operands.
+    void Elementwise(int sink, OpKind op, const vector<Part> &parts, Line l) {
+        auto elem = fn.sinks[sink].type;
+        auto &whole = parts[0].same ? parts[1] : parts[0];
+        Count(m.Immediate(m.I64(), 0), whole.n, [&](Val i) {
+            vector<Part> at;
+            for (auto &p : parts) at.push_back(PartAt(p, i, l));
+            Val v;
+            if (IsArray(elem)) {
+                auto id = Local("tmp", elem, l);
+                Region(Init(id), [&](int inner) { Elementwise(inner, op, at, l); }, l);
+                v = Give(OP_LOAD, { Spot(id) }, l);
+            } else {
+                v = at.size() == 1 ? Give(op, { at[0].n }, l) : Compute(op, at[0].n, at[1].n, l);
+            }
+            Write(sink, v, l);
+        }, l);
+    }
+
     // ---- Constructs -----------------------------------------------------------------
 
     // The statements of a block, and its value, if one is wanted.
-    Val Contents(goose::Block *b, TypeId want) {
+    Val Contents(goose::Block *b, const Want &want = {}) {
         for (auto s : b->stmts) Statement(s);
         if (b->tail) return Branch(b->tail, want);
-        if (want >= 0) Wrong("a block without a value", b->line);
+        if (want.kind) Wrong("a block without a value", b->line);
         return {};
     }
 
     // What an arm, a tail or a break gives. A block needs no scope of its own: it
     // ends where the HIR block does that it is in.
-    Val Branch(Node *n, TypeId want) {
+    Val Branch(Node *n, const Want &want) {
         if (auto b = Is<goose::Block>(n)) return Contents(b, want);
-        if (want >= 0) return Value(n, want);
-        Statement(n);
+        if (want.kind == Want::VALUE) return Value(n, want.type);
+        if (want.kind) Into(n, want);
+        else Statement(n);
         return {};
     }
 
     // The same, as the end of a block that it is the value of.
-    void Produce(Node *n, TypeId want) {
+    void Produce(Node *n, const Want &want) {
         auto v = Branch(n, want);
-        if (want >= 0) End(OP_PRODUCE, { v }, n->line);
+        if (want.kind == Want::VALUE) End(OP_PRODUCE, { v }, n->line);
     }
 
-    // The value is one of the type wanted. If that is NOTYPE, there is none, and
-    // the construct may have been left on every way.
-    Val Construct(Node *n, TypeId want) {
+    // Gives a value if one is wanted. If nothing is, the construct may have been
+    // left on every way.
+    Val Construct(Node *n, const Want &want) {
         if (auto b = Is<goose::Block>(n)) {
             // Its values can be used after it, so it needs no way to give one.
             auto o = Start(OP_SCOPE, {}, n->line);
@@ -573,14 +1039,14 @@ private:
         if (auto x = Is<IfExpr>(n)) return If(x, want);
         if (auto x = Is<MatchExpr>(n)) return Match(x, want);
         if (auto x = Is<EarlyBlock>(n))
-            return Leavable(Target::BLOCK, OP_BLOCK, x, want, [&] { Produce(x->body, want); });
-        return Leavable(Target::LOOP, OP_LOOP, n, want, [&] { Contents(Is<LoopExpr>(n)->body, NOTYPE); });
+            return Leavable(Target::BLOCK, OP_BLOCK, x->line, want, [&] { Produce(x->body, want); });
+        return Leavable(Target::LOOP, OP_LOOP, n->line, want, [&] { Contents(Is<LoopExpr>(n)->body); });
     }
 
     // An operation that can be left with a break.
-    template<typename F> Val Leavable(Target::Of of, OpKind kind, const Node *n, TypeId want, F fill,
+    template<typename F> Val Leavable(Target::Of of, OpKind kind, Line l, const Want &want, F fill,
                                       vector<Operand> args = {}, vector<int> binders = {}) {
-        auto o = Start(kind, std::move(args), n->line);
+        auto o = Start(kind, std::move(args), l);
         targets.push_back({ of, want });
         o.blocks.push_back(In(fill, std::move(binders)));
         auto t = targets.back();
@@ -588,7 +1054,7 @@ private:
         o.label = t.label;
         // A block without a break is only a scope, or a value's.
         auto goes = kind == OP_LOOP ? t.broken : kind != OP_BLOCK || t.broken || Goes(o.blocks[0]);
-        return Put(std::move(o), goes, want, n->line);
+        return Put(std::move(o), goes, want.Given(), l);
     }
 
     int LabelOf(Target &t) {
@@ -609,25 +1075,24 @@ private:
     [[noreturn]] void Leave(Target &t, Val v, Line l) {
         t.broken = true;
         auto label = LabelOf(t);
-        auto o = Start(OP_BREAK, t.want >= 0 ? vector<Operand> { v } : vector<Operand> {}, l);
+        auto o = Start(OP_BREAK, t.want.kind == Want::VALUE ? vector<Operand> { v } : vector<Operand> {}, l);
         o.label = label;
         End(std::move(o));
     }
 
     // Goes on only if the condition holds. Else `no` is done, which leaves.
     template<typename F> void Guard(Node *cond, F no, Line l) {
-        auto o = Start(OP_IF, {}, l);
-        o.args = { Value(cond, m.Bool()) };
+        auto o = Start(OP_IF, { Value(cond, m.Bool()) }, l);
         o.blocks.push_back(In([] {}));
         o.blocks.push_back(In(no));
         Put(std::move(o), true, NOTYPE, l);
     }
 
-    Val If(IfExpr *x, TypeId want) {
+    Val If(IfExpr *x, const Want &want) {
         // What a guard was written as. The rest of the block is the if's first
         // block, and ends where the if does, so it needs none of its own.
         if (x->flat) {
-            Guard(x->cond, [&] { Produce(x->elseb, NOTYPE); }, x->line);
+            Guard(x->cond, [&] { Produce(x->elseb, {}); }, x->line);
             return Contents(x->thenb, want);
         }
         auto next = Is<IfExpr>(x->elseb);
@@ -637,10 +1102,10 @@ private:
             o.blocks.push_back(In([&] { Produce(x->thenb, want); }));
             o.blocks.push_back(In([&] { if (x->elseb) Produce(x->elseb, want); }));
             auto goes = Goes(o.blocks[0]) || Goes(o.blocks[1]);
-            return Put(std::move(o), goes, want, x->line);
+            return Put(std::move(o), goes, want.Given(), x->line);
         }
         // One if in the other would nest as deep as the chain is long.
-        return Leavable(Target::ARMS, OP_BLOCK, x, want, [&] {
+        return Leavable(Target::ARMS, OP_BLOCK, x->line, want, [&] {
             Node *n = x;
             for (; auto i = Is<IfExpr>(n); n = i->elseb) {
                 if (i->flat) break;
@@ -664,10 +1129,10 @@ private:
     }
 
     // Of an integer. The last arm is a _, and only that.
-    Val Match(MatchExpr *x, TypeId want) {
+    Val Match(MatchExpr *x, const Want &want) {
         auto t = Slot(x->scrutinee);
         auto v = Value(x->scrutinee, t);
-        return Leavable(Target::ARMS, OP_BLOCK, x, want, [&] {
+        return Leavable(Target::ARMS, OP_BLOCK, x->line, want, [&] {
             for (auto &a : x->arms) {
                 if (a.ranges.empty()) return Produce(a.body, want);
                 auto l = a.body->line;
@@ -689,24 +1154,35 @@ private:
 
     void Statement(Node *n) {
         if (auto x = Is<VarDecl>(n)) return Declaration(x);
+        InScope([&] { Action(n); }, n->line);
+    }
+
+    void Action(Node *n) {
         if (auto x = Is<Assign>(n)) return Assignment(x);
         if (auto x = Is<IncDec>(n)) {
             auto one = [&](TypeId t) { return m.Immediate(t, 1); };
-            return Update(x->lval, OpOf(x->op), one, x->line);
+            return Update(At(x->lval), OpOf(x->op), one, x->line);
         }
         if (auto x = Is<While>(n)) {
-            Leavable(Target::LOOP, OP_LOOP, x, NOTYPE, [&] {
-                Guard(x->cond, [&] { Leave(targets.back(), {}, x->line); }, x->line);
-                Contents(x->body, NOTYPE);
+            Leavable(Target::LOOP, OP_LOOP, x->line, {}, [&] {
+                // Temporaries in the condition are new in each iteration.
+                InScope([&] {
+                    Guard(x->cond, [&] { Leave(targets.back(), {}, x->line); }, x->line);
+                    Contents(x->body);
+                }, x->line);
             });
             return;
         }
         if (auto x = Is<ForLoop>(n)) return For(x);
-        if (auto x = Is<goose::Return>(n)) Return(x);
+        if (auto x = Is<goose::Return>(n)) {
+            if (x->finishes) throw NotCovered { "a coroutine", x->line };
+            if (x->targetspec ? x->targetspec != spec : x->target != spec->sf) throw NotCovered { "a return from another function", x->line };
+            Results(x->vals, x->line);
+        }
         if (auto x = Is<Break>(n)) {
             Val v;
             if (x->val) v = Branch(x->val, Innermost(false).want);
-            else if (Innermost(false).want >= 0) Wrong("a break without a value, where one is wanted", x->line);
+            else if (Innermost(false).want.kind) Wrong("a break without a value, where one is wanted", x->line);
             Leave(Innermost(false), v, x->line);
         }
         if (Is<Continue>(n)) {
@@ -716,72 +1192,106 @@ private:
         }
         if (Is<Defer>(n)) throw NotCovered { "a defer", n->line };
         if (Is<FnDecl>(n)) return;
-        if (IsConstruct(n)) { Construct(n, NOTYPE); return; }
+        if (IsConstruct(n)) { Construct(n, {}); return; }
         if (Quiet(n)) return;
-        if (auto x = Is<Call>(n)) { CallOf(x); return; }
-        Own(n);
+        auto x = Is<Call>(n);
+        if (x && x->builtin != B_COPY && x->builtin != B_DEFAULT) CallOf(x, {}, {}, true);
+        else if (IsArray(n)) At(n);
+        else Own(n);
     }
 
     void Declaration(VarDecl *x) {
+        auto l = x->line;
         if (x->names.size() > 1 && x->inits.size() == 1) {
             auto c = Is<Call>(x->inits[0]);
-            if (!c) Wrong("several names for what is no call", x->line);
-            auto vs = CallOf(c);
-            for (size_t i = 0; i < vs.size(); i++)
-                Store(x->defs[i], Fit(vs[i], TypeOf(x->defs[i]->type, x->line), x->line), x->line);
+            if (!c) Wrong("several names for what is no call", l);
+            vector<Want> wants;
+            for (auto vd : x->defs) {
+                auto t = TypeOf(vd->type, l);
+                wants.push_back(IsKind(t, T_GROW) ? Init(Declared(vd, t, l)) : Want { Want::VALUE, t, {}, -1 });
+            }
+            vector<Val> vs;
+            InScope([&] { vs = Several(c, wants, l); }, l);
+            auto v = vs.begin();
+            for (size_t i = 0; i < wants.size(); i++) if (wants[i].kind == Want::VALUE) Store(x->defs[i], *v++, l);
             return;
         }
         for (size_t i = 0; i < x->defs.size(); i++) {
-            auto t = TypeOf(x->defs[i]->type, x->line);
-            if (i < x->inits.size()) Store(x->defs[i], Value(x->inits[i], t), x->line);
-            else NewStorage(x->defs[i], t, x->line);
+            auto t = TypeOf(x->defs[i]->type, l);
+            auto init = i < x->inits.size() ? x->inits[i] : nullptr;
+            if (!init || IsKind(t, T_GROW) || Builds(init)) {
+                auto id = Declared(x->defs[i], t, l);
+                if (init) InScope([&] { Into(init, Init(id)); }, l);
+                continue;
+            }
+            Val v;
+            InScope([&] { v = Value(init, t); }, l);
+            Store(x->defs[i], v, l);
         }
-    }
-
-    Place PlaceOf(Node *n) {
-        auto id = Is<Ident>(n);
-        if (!id) throw NotCovered { Is<Dot>(n) ? "a struct" : "an array", n->line };
-        auto &home = HomeOf(id->vdef, n->line);
-        if (home.storage < 0) Wrong(cat("an assignment to ", id->name, ", which is a value"), n->line);
-        return { false, home.storage, {} };
     }
 
     void Assignment(Assign *x) {
-        if (x->pointee || x->op == T_DOTASSIGN) throw NotCovered { "a reference", x->line };
+        auto l = x->line;
+        if (x->pointee || x->op == T_DOTASSIGN) throw NotCovered { "a reference", l };
+        auto p = At(x->lval);
+        auto t = TypeOf(p);
         if (x->op != T_ASSIGN) {
             auto op = OpOf(x->op);
-            return Update(x->lval, op, [&](TypeId t) { return Right(op, x->rhs, t); }, x->line);
+            if (!IsArray(t)) return Update(p, op, [&](TypeId u) { return Right(op, x->rhs, u); }, l);
+            auto old = Whole(Acts(x->rhs) ? Aside(p, l) : p, l), by = PartOf(x->rhs);
+            auto id = Temporary(t);
+            Region(Init(id), [&](int sink) { Elementwise(sink, op, { old, by }, l); }, l);
+            Do(OP_STORE, { p, Give(OP_LOAD, { Spot(id) }, l) }, l);
+        } else if (IsKind(t, T_GROW)) {
+            // It is empty from here on, also if what comes leaves without a value.
+            if (IsConstruct(x->rhs)) Do(OP_TRUNCATE, { p, m.Immediate(m.I64(), 0) }, l);
+            Into(x->rhs, { Want::ASSIGN, t, p, -1 });
+        } else {
+            Do(OP_STORE, { p, Value(x->rhs, t) }, l);
         }
-        auto p = PlaceOf(x->lval);
-        Do(OP_STORE, { p, Value(x->rhs, fn.storage[p.base].type) }, x->line);
     }
 
     // The old value is read before what changes it is computed.
-    template<typename F> void Update(Node *lval, OpKind op, F with, Line l) {
-        auto p = PlaceOf(lval);
+    template<typename F> void Update(const Place &p, OpKind op, F with, Line l) {
         auto old = Give(OP_LOAD, { p }, l);
         auto by = with(TypeOf(old));
         Do(OP_STORE, { p, Compute(op, old, by, l) }, l);
     }
 
-    [[noreturn]] void Return(goose::Return *x) {
-        if (x->finishes) throw NotCovered { "a coroutine", x->line };
-        if (x->targetspec ? x->targetspec != spec : x->target != spec->sf) throw NotCovered { "a return from another function", x->line };
-        vector<Operand> args;
-        auto c = x->vals.size() == 1 && fn.results.size() > 1 ? Is<Call>(x->vals[0]) : nullptr;
-        if (c) {
-            auto vs = CallOf(c);
-            for (size_t i = 0; i < vs.size(); i++) args.push_back(Fit(vs[i], fn.results[i], x->line));
-        } else {
-            for (size_t i = 0; i < x->vals.size(); i++)
-                args.push_back(Value(x->vals[i], i < fn.results.size() ? fn.results[i] : NOTYPE));
+    // Returns what the expressions give, or one call that gives all of it.
+    [[noreturn]] void Results(const vector<Node *> &from, Line l) {
+        vector<Want> wants;
+        auto grow = false;
+        for (auto t : fn.results) {
+            wants.push_back({ IsKind(t, T_GROW) ? Want::RESULT : Want::VALUE, t, {}, (int)wants.size() });
+            grow = grow || IsKind(t, T_GROW);
         }
-        End(OP_RETURN, std::move(args), x->line);
+        vector<Operand> args;
+        auto Give = [&] {
+            if (auto c = Is<Call>(from.empty() ? nullptr : from[0]); c && from.size() == 1 && wants.size() > 1) {
+                for (auto &v : Several(c, wants, l)) args.push_back(v);
+                return;
+            }
+            for (size_t i = 0; i < from.size(); i++) {
+                if (i < wants.size() && wants[i].kind == Want::RESULT) Into(from[i], wants[i]);
+                else args.push_back(Value(from[i], i < wants.size() ? wants[i].type : NOTYPE));
+            }
+        };
+        if (!grow) {
+            Give();
+            End(OP_RETURN, std::move(args), l);
+        }
+        auto o = Start(OP_RETURN, {}, l);
+        o.blocks.push_back(In([&] {
+            Give();
+            if (!args.empty()) End(OP_PRODUCE, args, l);
+        }));
+        End(std::move(o));
     }
 
     void For(ForLoop *x) {
         if (x->par) throw NotCovered { "a parallel loop", x->line };
-        if (x->iterkind != IK_RANGE && x->iterkind != IK_COUNT) throw NotCovered { "an array", x->line };
+        if (x->iterkind != IK_RANGE && x->iterkind != IK_COUNT) return ForArray(x);
         auto r = Is<RangeExpr>(x->iter);
         auto t = TypeOf(x->iter->exprtype, x->line);
         auto lo = r ? Value(r->lo, t) : m.Immediate(t, 0);
@@ -791,11 +1301,11 @@ private:
             // `for i: u8 in 0..256` counts in an i64.
             Bind(x->vdef, binds == t ? i : Give(OP_WRAP, { i }, x->line, binds), x->line);
             if (x->idxdef) Bind(x->idxdef, k, x->line);
-            Contents(x->body, NOTYPE);
+            Contents(x->body);
         };
         if (!x->idxdef) {
             auto i = NewValue(x->vdef->name, t);
-            Leavable(Target::LOOP, OP_COUNT, x, NOTYPE, [&] { Body(i, {}); }, { lo, hi }, { i.id });
+            Leavable(Target::LOOP, OP_COUNT, x->line, {}, [&] { Body(i, {}); }, { lo, hi }, { i.id });
             return;
         }
         // How far apart the ends are may not fit an i64, but does fit a u64.
@@ -805,7 +1315,7 @@ private:
             auto from = Give(OP_WRAP, { lo }, x->line, u64), end = Give(OP_WRAP, { hi }, x->line, u64);
             auto far = Give(OP_SUB, { end, from }, x->line);
             auto u = NewValue("u", u64);
-            Leavable(Target::LOOP, OP_COUNT, x, NOTYPE, [&] {
+            Leavable(Target::LOOP, OP_COUNT, x->line, {}, [&] {
                 auto k = Give(OP_WRAP, { u }, x->line, m.I64());
                 auto i = Give(OP_WRAP, { Give(OP_ADD, { from, u }, x->line) }, x->line, t);
                 Body(i, k);
@@ -813,6 +1323,23 @@ private:
         }));
         o.blocks.push_back(In([] {}));
         Put(std::move(o), true, NOTYPE, x->line);
+    }
+
+    void ForArray(ForLoop *x) {
+        if (x->byref) throw NotCovered { "a reference", x->line };
+        auto p = At(x->iter);
+        auto e = NewValue(x->vdef->name, ElemOf(TypeOf(p)));
+        vector<int> binders = { e.id };
+        if (x->idxdef) binders.push_back(NewValue(x->idxdef->name, m.I64()).id);
+        Leavable(Target::LOOP, OP_FOR, x->line, {}, [&] {
+            Bind(x->vdef, e, x->line);
+            if (x->idxdef) {
+                Val i { binders[1], NOTYPE, 0 };
+                auto t = TypeOf(x->idxdef->type, x->line);
+                Bind(x->idxdef, t == m.I64() ? i : Give(OP_WRAP, { i }, x->line, t), x->line);
+            }
+            Contents(x->body);
+        }, { p }, binders);
     }
 };
 

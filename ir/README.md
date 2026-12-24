@@ -26,14 +26,14 @@ python ir/test/compare.py --goose-ir build/ir/goose-ir --goose build/goose    # 
 ```
 
 It covers part of the language so far: integers and booleans, locals, control
-flow, calls and captured variables, references and slices, fixed-size and
-grow-only arrays of fixed-size elements, `defer`, `return … from`, and `print`.
+flow, calls and captured variables, references and slices, fixed-size arrays and
+those that grow, of fixed-size elements, `defer`, `return … from`, and `print`.
 Among what does not fit yet are text constants and default slices as values
 (both are slices of storage that never ends), `str` and `format`, and
 `check_length`, which depends on the size of the stacks.
 
-The translator covers less than that: integers and booleans, locals, control
-flow, calls, `print`, `assert`, `abort` and `exit`. A program with anything else
+The translator covers less than that: integers and booleans, both kinds of
+arrays, locals, control flow, calls, `print`, `assert`, `abort` and `exit`. A program with anything else
 is given up as a whole, with what was in the way after `not covered: `.
 
 ## A module
@@ -103,7 +103,8 @@ is reported after `stopped: `, with exit code 3, and says nothing about the HIR.
 
 **Types** are written as in Goose: `bool`, `i8` to `u64`, `T[4]`, `T[>..]`,
 `T[:]`, `T&`. There is no `const`, which the checker has already enforced, and
-there are no references to references. A value has any type but `T[>..]`, which
+there are no references to references. Goose's `T[>..<]` is a `T[>..]` too:
+where which of them may shrink, the checker has enforced as well. A value has any type but `T[>..]`, which
 is only ever storage or being built. Immediates carry their type: `1:i64`,
 `true`. Indices, bounds and lengths are `i64`.
 
@@ -436,7 +437,7 @@ What Goose has and HIR does not, in the terms above.
 
 | Goose | HIR |
 |---|---|
-| a local variable | Storage, also for a `let`. A parameter or the binder of a loop is a value, unless it is a `var`, is captured or is referred to: then its value is stored in a local first. |
+| a local variable | Storage, also for a `let`. A parameter or the binder of a loop is a value, unless it is a `var`, has elements, is captured or is referred to: then its value is stored in a local first. |
 | a constant that is a global | An immediate, in the type that is wanted where it is used. |
 | `x += v` | `x` is loaded, `v` is computed, and then the sum is stored. |
 | `a / b`, `a % b` | `check.divisor` comes first, even if `b` is a constant. |
@@ -452,13 +453,18 @@ What Goose has and HIR does not, in the terms above.
 | `xs = block { … break [1]; … }` | `truncate xs, 0`, then a `build assign` for each value, inside the block. That nothing else in the block uses `xs` is left to the checker. |
 | `a = [x, y]`, of a fixed size | A local with `build init`, a `load` and a `store`. |
 | `[v; n]` | `v`, even if `n` is 0, and then a `count` that writes. |
-| `xs.resize(n, v)`, `xs.resize(n)`, `xs.pop_n(n)`, `xs.clear()` | The arguments first, then the length, the checks, and a `build append` or a `truncate`. |
-| `a == b`, of arrays or slices | A slice of each, a comparison of the lengths, and a loop. Elements that are references or slices compare with `eq`. |
+| `xs.resize(n, v)`, `xs.resize(n)`, `xs.pop_n(n)` | The arguments first, then the length, the checks, and a `build append` or a `truncate`. |
+| `xs.clear()` | `truncate xs, 0` |
+| `a == b`, of arrays or slices | A comparison of the lengths, if those can differ, and a loop, which a `break` leaves at the first difference. Elements that are references or slices compare with `eq`. |
 | `a + b`, `-a`, `a * s`, of fixed-size arrays | A loop over the elements. |
-| an operand of these that is a fixed-size array | Like any value, it is loaded when its turn comes, and put in a local to be walked: in `a == f()`, `f` may change `a`. A `T[>..]` or a slice is only viewed. |
+| an operand of these that is a fixed-size array | Like any value, it is as it was when its turn came: in `a == f()`, where `f` may change `a`, it is loaded and put in a local first. |
+| an operand that is a `T[>..]` or a slice, or that is compared with one | It is only viewed: its length is that of when its turn came, but what changes in its elements later does count. |
 | `x[..^k]` | The end is computed in `u64` and wrapped back, so that no `k` overflows. |
 | an index or bound of another type | `wrap i64`, never `conv`: a `u64` too large becomes negative, and fails the check as it should. |
 | `if a { … } else if b { … } …` | A `block` with an `if` for each, which ends in a `break` out of it. One in the other, a long chain would be nested too deeply. |
 | the elements of an `append`ed literal | All are evaluated before the first `write`, since they may push to the array. |
-| `xs.append(block { … })` | One `build append` around the `block`, since a `defer` in it still sees `xs` without the new elements. It may also change `xs`, and so may what an exit passes, under any name. So with a `defer`, or an exit from within a region, the value is kept as elements or in a local, and written when the block has been left. |
+| `xs.append(block { … })` | The value is built in a local, and copied when the block has been left. Until then `xs` can change, also in a function that is called or a `defer`. |
+| `return block { … }` | Each value has its `build result` in the block. But if there is another `return` in it, with a `break` in that which has a value, then it is built in a local: in there, `build result` is that other `return`'s. |
+| a result `i64[2]` of a call, where an `i64[>..]` is wanted | The value goes to a local, and is copied from there. |
+| `default<T>()` | A zero or `false`; of an array, a `count` that writes the default of its elements. |
 | a temporary | A local at the start of a `scope` around its statement, or of the loop's block for one in the condition of a `while`. Its `build init` stays where the value is made. |

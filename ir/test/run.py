@@ -20,7 +20,9 @@ what the verifier lets through, and expects the same from it when it has been
 printed and read.
 
 Translation: forms.hir is the HIR of goose/forms.goose, and what is refused or
-not covered is said to be. What the translation does is compare.py's to test."""
+not covered is said to be. What the translation does is compare.py's to test,
+but for WRONG: programs that goose itself gets wrong, as far as we know, with
+what they should print."""
 import argparse
 import re
 import subprocess
@@ -161,6 +163,19 @@ WITHOUT = [
     ("var n = 1;\nfn main() {\n    print(n);\n}", 4, "not covered: a.goose:3: a global variable\n"),
 ]
 
+WRONG = [
+    # A result is given up for one that comes later.
+    ("fn f(n: i64) -> i64[>..], i64[>..] { return [1, 2], block { return [3], "
+     "[if n == 0 { break [4]; } else { 5 }, if n == 1 { return [6], [7]; } else { 8 }]; }; } "
+     "for n in 3 { let a, b = f(n); print(a, b); }", "[1, 2][4]\n[6][7]\n[3][5, 8]\n"),
+    # A variable changes after it was returned.
+    ("fn f() -> i64[>..], i64 { var xs: i64[>..] = [1, 2]; return xs, block { xs[0] = 9; 4 }; } let a, b = f(); print(a, b);", "[1, 2]4\n"),
+    # An array operation where an array that grows is assigned.
+    ("var a: i64[>..] = [1]; let b = [1]; a = b + b; print(a);", "[2]\n"),
+    # What was built is dropped when the loop goes on.
+    ("var k = 0; let v: i64[>..] = loop { k++; break [k, if k < 3 { continue; } else { 99 }]; }; print(v);", "[3, 99]\n"),
+]
+
 
 def lines(text):
     """The lines that say something."""
@@ -258,6 +273,12 @@ def main():
             got = ir("run", *STDLIB, "a.goose", cwd=folder)
         return None if got[:2] == (code, "") and got[2].startswith(message) else f"expected: {code} {message}\n     got: {got}"
 
+    def right(text, out):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "a.goose").write_text(f"fn main() {{ {text} }}\n")
+            got = [ir("run", *how, *STDLIB, "a.goose", cwd=folder) for how in ((), ("--debug",))]
+        return None if got == [(0, out, "")] * 2 else f"expected: {out}\n     got: {got}"
+
     def shape(*args):
         r = subprocess.run([shapes, *args], capture_output=True, text=True, timeout=60)
         return None if r.returncode == 0 else f"exit code {r.returncode}: {r.stdout}{r.stderr}"
@@ -276,6 +297,7 @@ def main():
     jobs += [(text, mistaken, (text, where, message)) for text, where, message in runs.MISTAKES]
     jobs += [("translate " + p.name, translated, (p,)) for p in [HERE / "goose" / "forms.goose"]]
     jobs += [(text, without, (text, code, message)) for text, code, message in WITHOUT]
+    jobs += [(text, right, (text, out)) for text, out in WRONG]
     jobs += [("modules damaged in known ways", shape, ()), ("modules damaged at random", shape, ("300", *programs))]
     with ThreadPoolExecutor() as pool:
         results = list(pool.map(lambda j: j[1](*j[2]), jobs))

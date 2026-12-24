@@ -39,6 +39,30 @@ PROGRAMS += [
     "fn main() {\n    assert(1 == 1);\n    assert(\n        1 ==\n        2);\n}\n",
     "fn main() {\n    print(1);\n    abort(\n        \"over \\\"here\\\"\\n\");\n}\n",
     "fn stop() -> i64 { abort(\n    \"no line of text\"); }\nfn main() {\n    print(1, 2, stop());\n}\n",
+    # Arrays. Each failure on a line of its own.
+    *(f"fn main() {{\n    var a = [1, 2];\n    var xs: {t} = [1, 2];\n    let i = {i};\n    print(\n        {what});\n}}\n"
+      for t in ("i64[3 - 1]", "i64[>..]", "i64[>..<]") for i in (-1, 1, 2, 9223372036854775807)
+      for what in ("a[\n        i]", "xs[\n        i]", "[4, 5][i]", "[xs, xs][0][\n        i]" if "3" in t else "copy(xs)[\n        i]")),
+    *(f"fn main() {{\n    let i: u64 = {i};\n    var xs: i64[>..] = [1, 2];\n    xs[0] = 5;\n    {what};\n    print(xs);\n}}\n"
+      for i in (0, 2, 3, 9223372036854775808, 18446744073709551615)
+      for what in ("xs[\n        i] = 7", "xs[\n        i] += 7", "xs.\n        pop_n(i)", "xs.resize(\n        i)", "xs.resize(\n        i & 9223372036854775811, 6)")),
+    "fn main() {\n    var xs: i64[>..] = [1];\n    xs.pop();\n    print(xs);\n    print(1,\n        xs.pop());\n}\n",
+    "fn main() {\n    var xs: i64[>..] = [1];\n    xs.resize(\n        -1, 5);\n}\n",
+    # What comes first: the length, the index, the value, then the check.
+    "fn main() {\n    var xs: i64[>..] = [1, 2];\n    print(xs[\n        block { xs.push(5); 2 }]);\n}\n",
+    "fn f() -> i64 { print(\"f\"); return 3; }\nfn main() {\n    var xs: i64[>..] = [1];\n    xs.resize(\n        -1, f());\n}\n",
+    # Types nested more deeply than HIR can have.
+    "fn main() {\n    let a0 = [1];\n" + "".join(f"    let a{i} = [a{i - 1}];\n" for i in range(1, 1003)) + "    print(1);\n}\n",
+    "fn main() {\n    var xs: i64[>..] = [1];\n    xs[0] /=\n        xs.len - 1;\n}\n",
+    "fn f(a: i8[2], b: i8[2]) {\n    print(a +\n        b);\n    print(-\n        a);\n    print(a /\n        b);\n}\n"
+    "fn main() {\n    f([1, 2], [3, 4]);\n    f([1, 2], [3, 0]);\n}\n",
+    "fn f(var a: i8[2], b: i8[2]) {\n    a *=\n        b;\n    print(a);\n}\nfn main() {\n    f([1, 2], [3, 4]);\n    f([1, 64], [3, 2]);\n}\n",
+    "fn main() {\n    let a: i8[2] = [1, -128];\n    print(\n        -a);\n}\n",
+    "fn main() {\n    var a = [1, 2];\n    a /=\n        [1, 0];\n}\n",
+    "fn main() {\n    let a = [\n        [1, 2],\n        [3, 4]];\n    var i = 0;\n    while a[\n        i] != [0, 0] { i++; }\n}\n",
+    # What never returns can stand for a value of any type.
+    "fn stop() -> i64[>..] { abort(\"stop\"); }\nfn main() {\n    let a: bool[>..] =\n        stop();\n    print(a);\n}\n",
+    "fn stop() -> i64[>..], i64 { abort(\"stop\"); }\nfn main() {\n    let a, b =\n        stop();\n    print(a, b);\n}\n",
     # A failure in the library is at its caller's.
     f"import std;\nfn main() {{\n    print(\n        abs(\n            {ENDS['i64'][0]}));\n}}\n",
     "import std;\nfn f(a: i64) -> i64 {\n    rem(a,\n        a - 6)\n}\nfn main() { print(f(8)); print(\n    f(6)); }\n",
