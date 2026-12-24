@@ -4,6 +4,8 @@
 //   goose-ir print [--types] FILE.hir
 //       Reads HIR, and prints it in its standard form; with the types of its
 //       values, and the numbers of its operations and blocks, as comments.
+//   goose-ir verify FILE.hir
+//       Says what is wrong with it, a line each. Nothing, if it is right.
 //   goose-ir ops
 //       The name of every operation, one a line.
 //
@@ -12,11 +14,12 @@
 #include "../src/utils.h"
 #include "hir.h"
 #include "hir_text.h"
+#include "verify.h"
 
 using namespace goose;
 
 static int Usage() {
-    fputs("usage: goose-ir print [--types] FILE.hir\n       goose-ir ops\n", stderr);
+    fputs("usage: goose-ir print [--types] FILE.hir\n       goose-ir verify FILE.hir\n       goose-ir ops\n", stderr);
     return 2;
 }
 
@@ -43,16 +46,21 @@ int main(int argc, char **argv) {
         for (int i = 0; i < hir::OP_COUNT_; i++) Append(names, hir::Info((hir::OpKind)i).name, "\n");
         return WriteOut(names) ? 0 : 1;
     }
-    auto types = args.size() > 1 && args[1] == "--types";
+    auto verify = args.size() == 2 && args[0] == "verify";
+    auto types = args.size() == 3 && args[0] == "print" && args[1] == "--types";
     if (types) args.erase(args.begin() + 1);
-    if (args.size() != 2 || args[0] != "print") return Usage();
+    if (args.size() != 2 || (args[0] != "print" && !verify)) return Usage();
     string text;
     if (!ReadFile(args[1], text)) {
         fprintf(stderr, "cannot read %s\n", args[1].c_str());
         return 1;
     }
     try {
-        return WriteOut(hir::PrintModule(hir::ReadModule(text), types)) ? 0 : 1;
+        auto m = hir::ReadModule(text);
+        if (!verify) return WriteOut(hir::PrintModule(m, types)) ? 0 : 1;
+        string found;
+        for (auto &p : hir::Verify(m)) Append(found, hir::ProblemText(m, p), "\n");
+        return WriteOut(found) && found.empty() ? 0 : 1;
     } catch (hir::ReadError &e) {
         fprintf(stderr, "%s:%d: error: %s\n", args[1].c_str(), e.line, e.message.c_str());
         return 1;

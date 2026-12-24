@@ -20,6 +20,10 @@ namespace goose::hir {
 using TypeId = int;
 constexpr TypeId NOTYPE = -1;
 
+// What reads, prints or walks a module calls itself for the blocks in a block. So
+// they and types may be nested this deep, and the verifier refuses more.
+constexpr int MAXDEPTH = 1000;
+
 enum TypeKind : uint8_t {
     T_BOOL,
     T_INT,
@@ -254,6 +258,13 @@ struct Module {
         if (fresh) types.push_back(t);
         return it->second;
     }
+    // Whether the table is as Intern made it. To drop a type, or to change one,
+    // is to make a new module.
+    bool Interned() const {
+        if (types.size() != typeids.size()) return false;
+        for (auto &[t, id] : typeids) if ((size_t)id >= types.size() || types[id] != t) return false;
+        return true;
+    }
     TypeId Bool() { return Intern({ T_BOOL }); }
     TypeId Int(int bits, bool sign) { return Intern({ T_INT, sign, (uint8_t)bits }); }
     TypeId I64() { return Int(64, true); }
@@ -288,16 +299,26 @@ private:
     map<Pos, int> posids;
 };
 
+// Any number will do. One that is no type is a ?, and so is an element that was
+// not there before its type, as Intern has it.
 inline void TypeText(string &s, const Module &m, TypeId id) {
-    if (id < 0) { s += "?"; return; }
-    auto &t = m.types[id];
-    switch (t.kind) {
-        case T_BOOL:  s += "bool"; return;
-        case T_INT:   Append(s, t.sign ? "i" : "u", (int)t.bits); return;
-        case T_FIXED: TypeText(s, m, t.sub); Append(s, "[", t.count, "]"); return;
-        case T_GROW:  TypeText(s, m, t.sub); s += "[>..]"; return;
-        case T_SLICE: TypeText(s, m, t.sub); s += "[:]"; return;
-        case T_REF:   TypeText(s, m, t.sub); s += "&"; return;
+    vector<const Type *> around;
+    for (;;) {
+        auto t = id >= 0 && (size_t)id < m.types.size() ? &m.types[id] : nullptr;
+        if (t && t->kind >= T_FIXED && t->kind <= T_REF) {
+            around.push_back(t);
+            id = t->sub < id ? t->sub : NOTYPE;
+            continue;
+        }
+        if (t && t->kind == T_BOOL) s += "bool";
+        else if (t && t->kind == T_INT) Append(s, t->sign ? "i" : "u", (int)t->bits);
+        else s += "?";
+        break;
+    }
+    for (; !around.empty(); around.pop_back()) {
+        auto &t = *around.back();
+        if (t.kind == T_FIXED) Append(s, "[", t.count, "]");
+        else s += t.kind == T_GROW ? "[>..]" : t.kind == T_SLICE ? "[:]" : "&";
     }
 }
 inline string TypeText(const Module &m, TypeId id) {

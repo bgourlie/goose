@@ -1,0 +1,354 @@
+// Tests of the verifier with modules that cannot be written as text, as a
+// mistake in a pass would make them. Run by run.py:
+//
+//   goose-ir-shape                 damages a module in one way at a time, and
+//                                  checks what the verifier says
+//   goose-ir-shape N FILE.hir…     damages the programs at random, N times each;
+//                                  the verifier and the printer must cope
+#include "../../src/includes.h"
+#include "../../src/utils.h"
+#include "../hir.h"
+#include "../hir_text.h"
+#include "../verify.h"
+
+#include <random>
+
+using namespace goose;
+using namespace goose::hir;
+
+static const char *source = R"(
+module debug
+file 0 "a.goose"
+
+fn g(%p: i64) with @w: i64 -> i64, i64[>..] !1 {
+    return !2 {
+        build result 1 as $r {
+            write $r, 1:i64
+        }
+        produce %p
+    }
+}
+
+fn f(%a: i64[:]) !3 {
+    local @x: i64
+    store @x, 5:i64
+    local @y: i64[>..]
+    build init @y as $y {
+        %q = call g(1:i64) with @x into $y !4
+    }
+    loop :l {
+        if true {
+            break :l
+        } else {
+            continue :l
+        }
+    }
+    for %e, %i in %a {
+        %c = conv i32, %e !5
+        %d = load %a[%i < %i]
+    }
+    count %n = 0:i64, 3:i64 {
+    }
+    build append @y as $more {
+    }
+    abort "a" !6
+}
+)";
+
+static Op &Building(Module &m) { return m.functions[0].body.ops[0].blocks[0].ops[0]; }
+
+struct Damage {
+    const char *message;                    // What it must say, among others.
+    function<void(Module &, Function &)> make;  // Of the module and its f.
+};
+
+// The operations of f above, by their order in its body.
+enum { LOCAL_X, STORE_X, LOCAL_Y, INIT_Y, LOOP, FOR, COUNT, APPEND_Y, ABORT };
+
+static Op &At(Function &f, int i) { return f.body.ops[i]; }
+static Op &TheCall(Function &f) { return At(f, INIT_Y).blocks[0].ops[0]; }
+static Op &TheIf(Function &f) { return At(f, LOOP).blocks[0].ops[0]; }
+static Op &TheConv(Function &f) { return At(f, FOR).blocks[0].ops[0]; }
+static Op &TheLoad(Function &f) { return At(f, FOR).blocks[0].ops[1]; }
+
+static const Damage damages[] = {
+    // Types, positions, files and functions.
+    { "type 0 is not one that there is", [](auto &m, auto &) { m.types[0].bits = 7; } },
+    { "is not one that there is", [](auto &m, auto &) { m.types.push_back({ T_REF, false, 0, (TypeId)m.types.size() }); } },
+    { "is not one that there is", [](auto &m, auto &) { m.types.push_back({ T_SLICE, false, 0, m.Grow(m.I64()) }); } },
+    { "is not one that there is", [](auto &m, auto &) { m.Slice(m.Fixed(m.I64(), 0)); } },
+    { "is not one that there is", [](auto &m, auto &) { m.types.push_back({ T_REF, false, 0, m.Ref(m.I64()) }); } },
+    { "is not one that there is", [](auto &m, auto &) { m.types.push_back({ T_FIXED, false, 0, m.I64(), -1 }); } },
+    { "is not one that there is", [](auto &m, auto &) { m.types.push_back({ (TypeKind)9 }); } },
+    { "is not one that there is", [](auto &m, auto &) { m.types.push_back({ T_BOOL, false, 8 }); } },
+    { "other means than Intern", [](auto &m, auto &) { m.types.push_back({ T_INT, true, 64 }); } },
+    { "other means than Intern", [](auto &m, auto &) { m.types.push_back({ T_INT, false, 8 }); } },
+    { "other means than Intern", [](auto &m, auto &) { m.Int(8, true); m.types.pop_back(); } },
+    { "other means than Intern", [](auto &m, auto &) { m.types[m.Int(8, true)] = { T_INT, false, 8 }; } },
+    { "is nested too deeply", [](auto &m, auto &) { for (auto t = m.I64(), n = 0; n <= MAXDEPTH; n++) t = m.Fixed(t, 1); } },
+    { "position 0 is in no file", [](auto &m, auto &) { m.positions[0].file = 1; } },
+    { "position 0 is in no file", [](auto &m, auto &) { m.positions[0].line = -1; } },
+    { "in g, a.goose:3: there are two functions of this name", [](auto &, auto &f) { f.name = "g"; } },
+    { "in 2, a.goose:3: not a name for a function", [](auto &, auto &f) { f.name = "2"; } },
+    { "not a name for a function", [](auto &, auto &f) { f.name = "f..g"; } },
+    { "in f: the function's position is out of range", [](auto &, auto &f) { f.pos = 99; } },
+    { "a parameter that is no value", [](auto &, auto &f) { f.params[0] = 99; } },
+    { "it is handed what is no storage", [](auto &m, auto &) { m.functions[0].with[0] = -1; } },
+    { "it is handed @w, which is a local", [](auto &m, auto &) { m.functions[0].storage[0].kind = L_LOCAL; } },
+    { "it is handed @w, which is a local", [](auto &m, auto &) { m.functions[0].storage[0].kind = (StorageKind)3; } },
+    { "@w has no type", [](auto &m, auto &) { m.functions[0].storage[0].type = 99; } },
+    { "a result without a type", [](auto &m, auto &) { m.functions[0].results[1] = NOTYPE; } },
+    { "the function's body has binders or a sink", [](auto &, auto &f) { f.body.sink = 0; } },
+    { "blocks nested too deeply", [](auto &, auto &f) {
+        for (auto n = 0; n < MAXDEPTH - 2; n++) {
+            Op scope { OP_SCOPE, f.nextop++ };
+            scope.blocks.push_back({ f.nextblock++ });
+            swap(scope.blocks[0].ops, f.body.ops);
+            f.body.ops.push_back(std::move(scope));
+        }
+    } },
+    // What is defined, and its names.
+    { "nothing defines %e", [](auto &, auto &f) { At(f, FOR).blocks[0].binders[0] = At(f, FOR).blocks[0].binders[1]; } },
+    { "%a has no type", [](auto &, auto &f) { f.values[f.params[0]].type = 99; } },
+    { "%a is an i64[>..], which cannot be a value", [](auto &m, auto &f) { f.values[f.params[0]].type = m.Grow(m.I64()); } },
+    { "%c is defined 2 times", [](auto &, auto &f) { TheLoad(f).results = TheConv(f).results; } },
+    { "there are two %c", [](auto &, auto &f) { f.values[TheLoad(f).results[0]].name = "c"; } },
+    { "%c d is not a name", [](auto &, auto &f) { f.values[TheLoad(f).results[0]].name = "c d"; } },
+    { "@x is defined 2 times", [](auto &, auto &f) { At(f, LOCAL_Y).args = At(f, LOCAL_X).args; } },
+    { "there are two @x", [](auto &, auto &f) { f.storage[1].name = "x"; } },
+    { "there are two @w", [](auto &m, auto &) {
+        auto &g = m.functions[0];
+        Op local { OP_LOCAL, g.nextop++ };
+        local.args.push_back(StorageRef { 1 });
+        g.storage.push_back({ "w", m.I64() });
+        g.body.ops.insert(g.body.ops.begin(), local);
+    } },
+    { "a local that the function is handed", [](auto &, auto &f) { f.storage[0].kind = L_CAPTURED; } },
+    { "@x has no type", [](auto &, auto &f) { f.storage[0].type = NOTYPE; } },
+    { "a result or binder that is no value", [](auto &, auto &f) { At(f, COUNT).blocks[0].binders[0] = 99; } },
+    { ": is not a name", [](auto &, auto &f) { f.labels[0] = ""; } },
+    { ":l is defined 2 times", [](auto &, auto &f) { At(f, FOR).label = 0; } },
+    { "$y is defined 2 times", [](auto &, auto &f) {
+        auto again = At(f, INIT_Y);
+        again.id = f.nextop++;
+        again.blocks[0].id = f.nextblock++;
+        again.blocks[0].ops.clear();
+        f.body.ops.insert(f.body.ops.begin() + LOOP, again);
+    } },
+    // Numbers of operations and blocks.
+    { "its own number 0 is taken", [](auto &, auto &f) { At(f, STORE_X).id = 0; } },
+    { "its own number 99 is out of range", [](auto &, auto &f) { At(f, STORE_X).id = 99; } },
+    { "is out of range", [](auto &, auto &f) { f.nextop = -5; } },
+    { "its block's number 0 is taken", [](auto &, auto &f) { At(f, LOOP).blocks[0].id = 0; } },
+    // Operations.
+    { "no operation that there is", [](auto &, auto &f) { At(f, STORE_X).kind = OP_COUNT_; } },
+    { "no operation that there is", [](auto &, auto &f) { At(f, STORE_X).kind = (OpKind)200; } },
+    { "its position is out of range", [](auto &, auto &f) { At(f, ABORT).pos = 99; } },
+    { "something follows, though this ends its block", [](auto &, auto &f) { swap(At(f, COUNT), At(f, ABORT)); } },
+    { "not the operands that it takes", [](auto &, auto &f) { At(f, STORE_X).args.pop_back(); } },
+    { "not the operands that it takes", [](auto &, auto &f) { At(f, STORE_X).args.push_back(Val { f.params[0] }); } },
+    { "not the operands that it takes", [](auto &, auto &f) { swap(At(f, STORE_X).args[0], At(f, STORE_X).args[1]); } },
+    { "call g() into $y ? @x, $y, 1:i64", nullptr },      // Made below.
+    { "not the operands that it takes", [](auto &, auto &f) { swap(TheCall(f).args[0], TheCall(f).args[2]); } },
+    { "not the operands that it takes", [](auto &, auto &f) { TheCall(f).args[0] = Text { "a" }; } },
+    { "not the operands that it takes", [](auto &, auto &f) { TheIf(f).blocks[0].ops[0].args.push_back(Text { "a" }); } },
+    { "not as many results as it gives", [](auto &, auto &f) { TheLoad(f).results.clear(); } },
+    { "not as many results as it gives", [](auto &, auto &f) { At(f, STORE_X).results.push_back(1); } },
+    { "not as many blocks as it has", [](auto &, auto &f) { TheIf(f).blocks.pop_back(); } },
+    { "not as many blocks as it has", [](auto &, auto &f) { At(f, INIT_Y).blocks.clear(); } },
+    { "not as many binders as it has", [](auto &, auto &f) { At(f, FOR).blocks[0].binders.clear(); } },
+    { "not as many binders as it has", [](auto &, auto &f) { swap(At(f, FOR).blocks[0].binders, At(f, COUNT).blocks[0].binders); } },
+    { "not as many binders as it has", [](auto &, auto &f) { swap(At(f, LOOP).blocks[0].binders, At(f, COUNT).blocks[0].binders); } },
+    { "a sink, though it builds nothing", [](auto &, auto &f) { At(f, LOOP).blocks[0].sink = 0; } },
+    { "it builds what is no sink", [](auto &, auto &f) { At(f, INIT_Y).blocks[0].sink = -1; } },
+    { "$y has no type", [](auto &, auto &f) { f.sinks[0].type = NOTYPE; } },
+    { "not the type that it takes", [](auto &, auto &f) { TheConv(f).type = 99; } },
+    { "not the type that it takes", [](auto &m, auto &f) { TheLoad(f).type = m.I64(); } },
+    { "not the number that it takes", [](auto &m, auto &) { Building(m).num = -1; } },
+    { "not the number that it takes", [](auto &, auto &f) { TheLoad(f).num = 0; } },
+    { "not the function that it takes", [](auto &, auto &f) { TheCall(f).callee = 2; } },
+    { "not the function that it takes", [](auto &, auto &f) { TheLoad(f).callee = 0; } },
+    { "not the label that it takes", [](auto &, auto &f) { TheIf(f).blocks[0].ops[0].label = -1; } },
+    { "not the label that it takes", [](auto &, auto &f) { At(f, FOR).label = 7; } },
+    { "not the label that it takes", [](auto &, auto &f) { At(f, STORE_X).label = 0; } },
+    // Operands.
+    { "an operand that is no value", [](auto &, auto &f) { TheConv(f).args[0] = Val { 99 }; } },
+    { "an operand that is no storage", [](auto &, auto &f) { At(f, LOCAL_X).args[0] = StorageRef { 99 }; } },
+    { "an operand that is no sink", [](auto &, auto &f) { TheCall(f).args[2] = SinkRef { -1 }; } },
+    { "a constant without a type that has any", [](auto &, auto &f) { TheConv(f).args[0] = Val {}; } },
+    { "a constant without a type that has any", [](auto &m, auto &f) { TheConv(f).args[0] = Val { -1, m.Ref(m.I64()), 1 }; } },
+    { "a constant that is no i8", [](auto &m, auto &f) { TheConv(f).args[0] = Val { -1, m.Int(8, true), 200 }; } },
+    { "a constant that is no u8", [](auto &m, auto &f) { TheConv(f).args[0] = Val { -1, m.Int(8, false), (uint64_t)-1 }; } },
+    { "a constant that is no bool", [](auto &m, auto &f) { TheConv(f).args[0] = Val { -1, m.Bool(), 2 }; } },
+    { "a place that starts nowhere", [](auto &, auto &f) { get<Place>(TheLoad(f).args[0]).base = 99; } },
+    { "a place that starts nowhere", [](auto &, auto &f) { get<Place>(At(f, STORE_X).args[0]).base = -1; } },
+    { "a place that is a value", [](auto &, auto &f) { get<Place>(TheLoad(f).args[0]).steps.clear(); } },
+    { "a value with what only a constant has", [](auto &m, auto &f) { get<Val>(TheConv(f).args[0]).type = m.I64(); } },
+    { "a step through a reference that has an index", [](auto &, auto &f) { get<Place>(TheLoad(f).args[0]).steps[0].kind = S_DEREF; } },
+    { "a step that there is not", [](auto &, auto &f) { get<Place>(TheLoad(f).args[0]).steps[0].kind = (StepKind)2; } },
+    { "an operand that is no value", [](auto &, auto &f) { get<Place>(TheLoad(f).args[0]).steps[0].limit.id = 99; } },
+    // Types that text cannot get wrong, since it does not say them.
+    { "an i64 is not built", [](auto &m, auto &f) { f.storage[1].type = m.I64(); } },
+    { "%d is a bool, not an i64", [](auto &m, auto &f) { f.values[TheLoad(f).results[0]].type = m.Bool(); } },
+    { "%i is an i32, not an i64", [](auto &m, auto &f) { f.values[At(f, FOR).blocks[0].binders[1]].type = m.Int(32, true); } },
+    { "$y takes a bool, not an i64", [](auto &m, auto &f) { f.sinks[0].type = m.Bool(); } },
+    { "$more takes a bool, not an i64", [](auto &m, auto &f) { f.sinks[1].type = m.Bool(); } },
+    { ".* of an i64[:], which is no reference", [](auto &, auto &f) { get<Place>(TheLoad(f).args[0]).steps[0] = { S_DEREF }; } },
+    { "an index into an i64, which has no elements", [](auto &, auto &f) {
+        auto &p = get<Place>(TheLoad(f).args[0]);
+        p.steps.push_back(p.steps[0]);
+    } },
+    { "an i64 has no elements", [](auto &m, auto &f) { At(f, FOR).args[0] = m.Immediate(m.I64(), 1); } },
+    { "g has no result 2", [](auto &m, auto &) { Building(m).num = 2; } },
+    { "result 0 of g is a value, which is not built", [](auto &m, auto &) { Building(m).num = 0; } },
+    { "there is no return around it", [](auto &m, auto &) {
+        auto &g = m.functions[0];
+        auto building = Building(m);
+        g.body.ops[0].blocks[0].ops.erase(g.body.ops[0].blocks[0].ops.begin());
+        g.body.ops.insert(g.body.ops.begin(), building);
+    } },
+    { "its values belong in the block's produce", [](auto &m, auto &) {
+        m.functions[0].body.ops[0].args.push_back(Val { m.functions[0].params[0] });
+    } },
+    { "g gives 1 values, not 0", [](auto &, auto &f) { TheCall(f).results.clear(); } },
+};
+
+static string Said(Module &m) {
+    string s;
+    for (auto &p : Verify(m)) Append(s, ProblemText(m, p), "\n");
+    return s;
+}
+
+static int Known() {
+    auto good = ReadModule(source);
+    auto failed = 0;
+    if (auto s = Said(good); !s.empty()) { printf("FAIL the undamaged module:\n%s", s.c_str()); return 1; }
+    for (auto &d : damages) {
+        auto m = good;
+        auto &f = m.functions[1];
+        // The printer must show operands that are out of order.
+        if (!d.make) TheCall(f).args = { SinkRef { 0 }, StorageRef { 0 }, SinkRef { 0 }, m.Immediate(m.I64(), 1) };
+        else d.make(m, f);
+        auto s = Said(m);
+        PrintModule(m, true);
+        if (s.find(d.message) == string::npos) {
+            failed++;
+            printf("FAIL damage\n     expected: %s\n     got: %s", d.message, s.empty() ? "nothing\n" : s.c_str());
+        }
+    }
+    printf("%d passed, %d failed\n", (int)size(damages) - failed, failed);
+    return failed ? 1 : 0;
+}
+
+// ---- At random --------------------------------------------------------------
+
+struct Random {
+    mt19937 gen;
+    int Below(size_t n) { return n ? (int)(gen() % n) : 0; }
+    // An index into something with n entries, or just outside it.
+    int Index(size_t n) { return Below(n + 2) - 1; }
+
+    void Collect(Block &b, vector<Block *> &blocks, vector<Op *> &ops) {
+        blocks.push_back(&b);
+        for (auto &o : b.ops) {
+            ops.push_back(&o);
+            for (auto &sub : o.blocks) Collect(sub, blocks, ops);
+        }
+    }
+
+    Val AnyVal(Module &m, Function &f) {
+        if (Below(2)) return { Index(f.values.size()) };
+        return { -1, Index(m.types.size()), gen() % 3 };
+    }
+    Operand Any(Module &m, Function &f) {
+        switch (Below(5)) {
+            case 0:  return AnyVal(m, f);
+            case 1:  return StorageRef { Index(f.storage.size()) };
+            case 2:  return SinkRef { Index(f.sinks.size()) };
+            case 3:  return Text { "x" };
+            default: {
+                Place p { Below(2) != 0, 0 };
+                p.base = Index(p.onvalue ? f.values.size() : f.storage.size());
+                for (auto n = Below(3); n-- > 0;) p.steps.push_back({ (StepKind)Below(3), AnyVal(m, f), AnyVal(m, f) });
+                return p;
+            }
+        }
+    }
+
+    void Damage(Module &m) {
+        auto &f = m.functions[Below(m.functions.size())];
+        vector<Block *> blocks;
+        vector<Op *> ops;
+        Collect(f.body, blocks, ops);
+        auto &b = *blocks[Below(blocks.size())];
+        if (ops.empty()) return;
+        auto &o = *ops[Below(ops.size())];
+        auto Arg = [&]() -> Operand & {
+            if (o.args.empty()) o.args.push_back(Any(m, f));
+            return o.args[Below(o.args.size())];
+        };
+        switch (Below(28)) {
+            case 0:  o.kind = (OpKind)Below(OP_COUNT_ + 1); break;
+            case 1:  Arg() = Any(m, f); break;
+            case 2:  o.args.push_back(Any(m, f)); break;
+            case 3:  if (!o.args.empty()) o.args.pop_back(); break;
+            case 4:  if (!b.ops.empty()) b.ops.erase(b.ops.begin() + Below(b.ops.size())); break;
+            case 5:  if (b.ops.size() > 1) swap(b.ops[Below(b.ops.size())], b.ops[Below(b.ops.size())]); break;
+            case 6:  { auto copy = o; b.ops.insert(b.ops.begin() + Below(b.ops.size() + 1), copy); break; }
+            case 7:  o.label = Index(f.labels.size()); break;
+            case 8:  o.callee = Index(m.functions.size()); break;
+            case 9:  o.type = Index(m.types.size()); break;
+            case 10: o.num = Index(3); break;
+            case 11: o.blocks.push_back({}); break;
+            case 12: if (!o.blocks.empty()) o.blocks.pop_back(); break;
+            case 13: b.sink = Index(f.sinks.size()); break;
+            case 14: b.binders.push_back(Index(f.values.size())); break;
+            case 15: o.results.push_back(Index(f.values.size())); break;
+            case 16: if (!f.values.empty()) f.values[Below(f.values.size())].type = Index(m.types.size()); break;
+            case 17: if (!f.storage.empty()) f.storage[Below(f.storage.size())] = { "s", Index(m.types.size()), (StorageKind)Below(3) }; break;
+            case 18: f.results.push_back(Index(m.types.size())); break;
+            case 19: f.params.push_back(Index(f.values.size())); break;
+            case 20: f.with.push_back(Index(f.storage.size())); break;
+            case 21: m.types[Below(m.types.size())] = { (TypeKind)Below(7), Below(2) != 0, 8, Index(m.types.size()), Below(3) }; break;
+            case 22: m.positions[Below(m.positions.size())] = { Below(2), Below(3) - 1 }; break;
+            case 23: if (!m.types.empty()) m.types.pop_back(); break;
+            case 24: m.Slice(Below(m.types.size())); break;
+            case 25: if (!f.storage.empty()) f.storage[Below(f.storage.size())].kind = (StorageKind)Below(5); break;
+            case 26: if (!f.values.empty()) f.values.pop_back(); if (!f.storage.empty()) f.storage.pop_back(); break;
+            case 27: {
+                // A block goes into another function, or around one that it was in.
+                auto moved = b;
+                vector<Block *> into;
+                Collect(m.functions[Below(m.functions.size())].body, into, ops);
+                *into[Below(into.size())] = std::move(moved);
+                break;
+            }
+            default: o.id = Index((size_t)f.nextop); break;
+        }
+    }
+};
+
+int main(int argc, char **argv) {
+    if (argc < 3) return Known();
+    auto fine = 0, all = 0;
+    for (auto i = 2; i < argc; i++) {
+        string text;
+        if (!LoadFile(argv[i], text)) { fprintf(stderr, "cannot read %s\n", argv[i]); return 1; }
+        auto good = ReadModule(text);
+        for (auto n = 0; n < atoi(argv[1]); n++) {
+            Random r { mt19937((unsigned)n) };
+            auto m = good;
+            for (auto k = r.Below(3); k >= 0; k--) r.Damage(m);
+            auto s = Said(m);
+            // What is right can be printed and read, and is still right.
+            if (s.empty()) {
+                fine++;
+                auto again = ReadModule(PrintModule(m));
+                if (auto t = Said(again); !t.empty()) { printf("FAIL %s, seed %d:\n%s", argv[i], n, t.c_str()); return 1; }
+            }
+            PrintModule(m, true);
+            all++;
+        }
+    }
+    printf("%d damaged, %d of them still right\n", all, fine);
+}

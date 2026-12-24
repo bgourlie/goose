@@ -19,6 +19,15 @@ fn again() -> i64[>..] {
     let v: i64[>..] = loop { k++; break [k, if k < 3 { continue; } else { 99 }]; };
     return v;
 }
+fn seven() -> i64[>..] { print("seven"); return [7, 8]; }
+fn past(c: bool, d: bool) -> i64[>..] {
+    return block {
+        [1, if c {
+            defer print("defer");
+            return [if d { break seven(); } else { 9 }];
+        } else { 2 }]
+    };
+}
 fn main() {
     print(nested(true), " ", nested(false));
     let a, b = pair(true);
@@ -29,4 +38,14 @@ fn main() {
     print(r, " ", s);
     print(back(true), " ", back(false));
     print(again());
+    print(past(true, true), " ", past(true, false), " ", past(false, true));
+    print(over(true), " ", over(false));
+}
+fn over(c: bool) -> i64[>..] {
+    var xs: i64[>..] = [1];
+    xs.append(block {
+        xs = [5, if c { break seven(); } else { 6 }];
+        break again();
+    });
+    return copy(xs);
 }

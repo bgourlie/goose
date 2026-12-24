@@ -136,78 +136,202 @@ fn again() -> i64[>..] !17 {
     }
 }
 
-fn main() !22 {
-    scope !23 {
+fn seven() -> i64[>..] !22 {
+    print as $l !22 {
+        render $l, "seven"
+    }
+    return !22 {
+        build result 0 as $r !22 {
+            write $r, 7:i64
+            write $r, 8:i64
+        }
+    }
+}
+
+// return block { [1, if c { defer print("defer"); return [if d { break seven(); }
+// else { 9 }]; } else { 2 }] }: the break gives up the inner return, and the
+// outer one gets its value. That is built before the defer runs, so its region
+// is there before the inner return is.
+fn past(%c: bool, %d: bool) -> i64[>..] !23 {
+    return !24 {
+        block :b !24 {
+            build result 0 as $a !24 {
+                write $a, 1:i64
+                %two = if %c -> i64 !25 {
+                    defer !26 {
+                        print as $l !26 {
+                            render $l, "defer"
+                        }
+                    }
+                    build result 0 as $instead !27 {
+                        block :given !27 {
+                            return !27 {
+                                build result 0 as $inner !27 {
+                                    %nine = if %d -> i64 !27 {
+                                        call seven() into $instead !27
+                                        break :given
+                                    } else {
+                                        produce 9:i64
+                                    }
+                                    write $inner, %nine
+                                }
+                            }
+                        }
+                    }
+                    break :b
+                } else {
+                    produce 2:i64
+                }
+                write $a, %two
+            }
+        }
+    }
+}
+
+fn main() !31 {
+    scope !32 {
         local @t: i64[>..]
         local @f: i64[>..]
-        print as $l1 !23 {
-            build init @t as $t !23 {
-                call nested(true) into $t !23
+        print as $l1 !32 {
+            build init @t as $t !32 {
+                call nested(true) into $t !32
             }
             render $l1, @t
             render $l1, " "
-            build init @f as $f !23 {
-                call nested(false) into $f !23
+            build init @f as $f !32 {
+                call nested(false) into $f !32
             }
             render $l1, @f
         }
     }
-    local @a: i64[>..] !24
-    build init @a as $a !24 {
-        %b = call pair(true) into $a !24
+    local @a: i64[>..] !33
+    build init @a as $a !33 {
+        %b = call pair(true) into $a !33
     }
-    print as $l2 !25 {
+    print as $l2 !34 {
         render $l2, @a
         render $l2, " "
         render $l2, %b
     }
-    local @p: i64[>..] !26
-    local @q: i64[>..] !26
-    build init @p as $p !26 {
-        build init @q as $q !26 {
-            call above(true) into $p, $q !26
+    local @p: i64[>..] !35
+    local @q: i64[>..] !35
+    build init @p as $p !35 {
+        build init @q as $q !35 {
+            call above(true) into $p, $q !35
         }
     }
-    print as $l3 !27 {
+    print as $l3 !36 {
         render $l3, @p
         render $l3, " "
         render $l3, @q
     }
-    local @r: i64[>..] !28
-    local @s: i64[>..] !28
-    build init @r as $r !28 {
-        build init @s as $s !28 {
-            call above(false) into $r, $s !28
+    local @r: i64[>..] !37
+    local @s: i64[>..] !37
+    build init @r as $r !37 {
+        build init @s as $s !37 {
+            call above(false) into $r, $s !37
         }
     }
-    print as $l4 !29 {
+    print as $l4 !38 {
         render $l4, @r
         render $l4, " "
         render $l4, @s
     }
-    scope !30 {
+    scope !39 {
         local @t2: i64[>..]
         local @f2: i64[>..]
-        print as $l5 !30 {
-            build init @t2 as $t2 !30 {
-                call back(true) into $t2 !30
+        print as $l5 !39 {
+            build init @t2 as $t2 !39 {
+                call back(true) into $t2 !39
             }
             render $l5, @t2
             render $l5, " "
-            build init @f2 as $f2 !30 {
-                call back(false) into $f2 !30
+            build init @f2 as $f2 !39 {
+                call back(false) into $f2 !39
             }
             render $l5, @f2
         }
     }
-    scope !31 {
+    scope !40 {
         local @v: i64[>..]
-        build init @v as $v !31 {
-            call again() into $v !31
+        build init @v as $v !40 {
+            call again() into $v !40
         }
-        print as $l6 !31 {
+        print as $l6 !40 {
             render $l6, @v
         }
     }
+    scope !41 {
+        local @t3: i64[>..]
+        local @t4: i64[>..]
+        local @t5: i64[>..]
+        print as $l7 !41 {
+            build init @t3 as $t3 !41 {
+                call past(true, true) into $t3 !41
+            }
+            render $l7, @t3
+            render $l7, " "
+            build init @t4 as $t4 !41 {
+                call past(true, false) into $t4 !41
+            }
+            render $l7, @t4
+            render $l7, " "
+            build init @t5 as $t5 !41 {
+                call past(false, true) into $t5 !41
+            }
+            render $l7, @t5
+        }
+    }
+    scope !42 {
+        local @t6: i64[>..]
+        local @t7: i64[>..]
+        print as $l8 !42 {
+            build init @t6 as $t6 !42 {
+                call over(true) into $t6 !42
+            }
+            render $l8, @t6
+            render $l8, " "
+            build init @t7 as $t7 !42 {
+                call over(false) into $t7 !42
+            }
+            render $l8, @t7
+        }
+    }
     return
+}
+
+// xs.append(block { xs = [5, if c { break seven(); } else { 6 }]; break again(); }):
+// while xs is assigned to, nothing can be appended to it. So the value is built
+// in a local, and copied when the block has been left.
+fn over(%c: bool) -> i64[>..] !44 {
+    local @xs: i64[>..] !45
+    build init @xs as $xs !45 {
+        write $xs, 1:i64
+    }
+    build append @xs as $more !46 {
+        local @t: i64[>..] !46
+        block :b !46 {
+            build assign @xs as $x !47 {
+                write $x, 5:i64
+                %six = if %c -> i64 !47 {
+                    build init @t as $t1 !47 {
+                        call seven() into $t1 !47
+                    }
+                    break :b
+                } else {
+                    produce 6:i64
+                }
+                write $x, %six
+            }
+            build init @t as $t2 !48 {
+                call again() into $t2 !48
+            }
+        }
+        copy $more, @t
+    }
+    return !50 {
+        build result 0 as $r !50 {
+            copy $r, @xs
+        }
+    }
 }

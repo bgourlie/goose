@@ -9,6 +9,21 @@
 
 namespace goose::hir {
 
+// ---- Names ------------------------------------------------------------------
+
+// A name starts with a letter or _, and goes on with those, digits and #. Parts
+// of a function's, or an operation's, are joined by dots.
+inline bool NameStart(char c) { return isalpha((uint8_t)c) || c == '_'; }
+inline bool NameChar(char c) { return NameStart(c) || isdigit((uint8_t)c) || c == '#'; }
+
+inline bool ValidName(string_view name, bool dots) {
+    for (size_t i = 0; i < name.size(); i++) {
+        auto start = !i || (dots && name[i - 1] == '.');
+        if (start ? !NameStart(name[i]) : !NameChar(name[i]) && !(dots && name[i] == '.')) return false;
+    }
+    return !name.empty() && name.back() != '.';
+}
+
 // ---- Printing ---------------------------------------------------------------
 
 inline void QuotedText(string &s, string_view v) {
@@ -38,6 +53,7 @@ inline void QuotedText(string &s, string_view v) {
 struct Printer {
     const Module &m;
     const Function *f = nullptr;
+    bool shallow = false;       // Leaves out what is in blocks.
     bool types = false;         // Adds comments: what is defined, with its type, and the
                                 // numbers of operations and blocks.
     string s;
@@ -173,7 +189,7 @@ struct Printer {
             s += " = ";
         }
         auto region = op.blocks.empty() ? nullptr : &op.blocks[0];
-        if (op.kind >= OP_COUNT_) { s += "?\n"; return; }
+        if (op.kind >= OP_COUNT_) { s += shallow ? "?" : "?\n"; return; }
         s += Info(op.kind).name;
         switch (op.kind) {
             case OP_LOCAL: {
@@ -225,6 +241,7 @@ struct Printer {
             Name('$', region ? region->sink : -1);
         }
         Position(op.pos);
+        if (shallow) return;
         for (size_t i = 0; i < op.blocks.size(); i++) {
             if (i) {
                 if (op.blocks[i].ops.empty()) break;
@@ -240,15 +257,20 @@ struct Printer {
         f = &fn;
         Append(s, "fn ", fn.name, "(");
         for (size_t i = 0; i < fn.params.size(); i++) {
-            auto &p = fn.values[fn.params[i]];
-            Append(s, i ? ", %" : "%", p.name, ": ");
-            TypeText(s, m, p.type);
+            auto v = fn.params[i];
+            if (i) s += ", ";
+            Name('%', v);
+            s += ": ";
+            TypeText(s, m, Has(fn.values, v) ? fn.values[v].type : NOTYPE);
         }
         s += ')';
         for (size_t i = 0; i < fn.with.size(); i++) {
-            auto &l = fn.storage[fn.with[i]];
-            Append(s, i ? ", " : " with ", l.kind == L_OWNED ? "own @" : "@", l.name, ": ");
-            TypeText(s, m, l.type);
+            auto l = fn.with[i];
+            s += i ? ", " : " with ";
+            if (Has(fn.storage, l) && fn.storage[l].kind == L_OWNED) s += "own ";
+            Name('@', l);
+            s += ": ";
+            TypeText(s, m, Has(fn.storage, l) ? fn.storage[l].type : NOTYPE);
         }
         for (size_t i = 0; i < fn.results.size(); i++) {
             s += i ? ", " : " -> ";
@@ -274,19 +296,16 @@ struct Printer {
 };
 
 inline string PrintModule(const Module &m, bool types = false) {
-    Printer p { m, nullptr, types };
+    Printer p { m, nullptr, false, types };
     p.Print();
     return std::move(p.s);
 }
 
-// One operation on a line, without what is in its blocks: for messages.
+// One operation, without what is in its blocks: for messages.
 inline string OpText(const Module &m, const Function &f, const Op &op) {
-    Printer p { m, &f };
+    Printer p { m, &f, true };
     p.Print(op, 0);
-    auto end = p.s.find('\n');
-    auto line = p.s.substr(0, end);
-    if (line.ends_with(" {")) line.resize(line.size() - 2);
-    return line;
+    return std::move(p.s);
 }
 
 // ---- Reading ----------------------------------------------------------------
@@ -313,19 +332,12 @@ struct Reader {
     Function *f = nullptr;
     unordered_map<string, int> values, storage, sinks, labels;
 
-    // What reads, prints or walks a block or type calls itself for those in it.
-    static constexpr int MAXDEPTH = 500;
-
     [[noreturn]] void Fail(const string &message, int line = 0) {
         throw ReadError { line ? line : Cur().line, message };
     }
 
     // ---- Tokens ----
 
-    // A name starts with a letter or _, and goes on with those, digits and #.
-    // Parts of a function's, or an operation's, are joined by dots.
-    static bool NameStart(char c) { return isalpha((uint8_t)c) || c == '_'; }
-    static bool NameChar(char c) { return NameStart(c) || isdigit((uint8_t)c) || c == '#'; }
     bool NameAt(size_t i) const { return i < src.size() && NameStart(src[i]); }
 
     void Tokenize() {
@@ -455,11 +467,11 @@ struct Reader {
                 if (m.types[t].kind == T_REF) Fail("there are no references to references");
                 t = m.Ref(t);
             } else if (Take("[")) {
-                auto growable = m.types[t].kind == T_GROW;
+                auto unfit = m.types[t].kind == T_GROW || (m.types[t].kind == T_FIXED && !m.types[t].count);
                 if (Take(":")) t = m.Slice(t);
                 else if (Take(">..")) t = m.Grow(t);
                 else t = m.Fixed(t, Number("a length"));
-                if (growable) Fail(cat(TypeText(m, m.types[t].sub), " cannot be an element"));
+                if (unfit) Fail(cat(TypeText(m, m.types[t].sub), " cannot be an element"));
                 Expect("]");
             } else {
                 return t;

@@ -7,7 +7,11 @@ printing what was read must give it back, comments and blank lines apart, and
 doing that again changes nothing. Every operation there is must occur in one
 of them. types.hir holds what `print --types` gives for it, with a value of
 each origin. Text laid out in other ways is read as well, and text that is not
-HIR gives the message and line expected."""
+HIR gives the message and line expected.
+
+Verifier: it finds nothing in programs/, and what wrong.py says in the programs
+there. goose-ir-shape, which must lie beside goose-ir, tests it on what cannot
+be written as text."""
 import argparse
 import re
 import subprocess
@@ -15,6 +19,8 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from itertools import zip_longest
 from pathlib import Path
+
+from wrong import FLOW, OTHERS, RIGHT, TYPES
 
 HERE = Path(__file__).resolve().parent
 HEAD = 'module debug\nfile 0 "a.goose"\n'
@@ -118,8 +124,8 @@ ERRORS = [
     ("fn f() {\n return 2:i64\n 1:i64\n}", 5, "expected an operation, found 1"),
     ("fn f(%a: i64) { return %a { } }", 3, "expected an operation, found {"),
     ("fn f(%a: i64) { return from f, %a { } }", 3, "expected an operation, found {"),
-    ("fn f() { " + "scope { " * 501 + "}" * 501 + " }", 3, "blocks nested too deeply"),
-    ("fn f(%a: i64" + "[:]" * 501 + ") { return }", 3, "a type nested too deeply"),
+    ("fn f() { " + "scope { " * 1000 + "}" * 1000 + " }", 3, "blocks nested too deeply"),
+    ("fn f(%a: i64" + "[:]" * 1001 + ") { return }", 3, "a type nested too deeply"),
     ("local", 3, "expected 'fn', found local"),
     (("fn f() { return }\n",), 1, "expected 'module', found fn"),
     (("module fast\n",), 1, "expected debug or release, found fast"),
@@ -143,6 +149,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--goose-ir", required=True, type=Path)
     exe = ap.parse_args().goose_ir.resolve()
+    shapes = exe.with_name("goose-ir-shape" + exe.suffix)
 
     def ir(*args, text=None):
         # Bytes, so that Windows changes no line ends.
@@ -173,11 +180,33 @@ def main():
         got = ir("print", "-", text=text)
         return None if got == want else f"expected: {want}\n     got: {got}"
 
+    def verify(text, where=None, message=None):
+        text = HEAD + (text if text.startswith("fn ") else f"fn f() {{ {text} }}") + OTHERS
+        code, out, err = ir("verify", "-", text=text)
+        # The operation's position is the one that it names.
+        line = re.search(r" !(\d+)$", where or "")
+        line = f", a.goose:{line[1]}" if line else ""
+        want = [f"{line}: " + (f"{where}: {message}" if where else message)] if message else []
+        got = [re.sub(r"^in \w+", "", s) for s in out.splitlines()]
+        return None if (code, got, err) == (1 if want else 0, want, "") else f"expected: {want}\n     got: {got} {err}"
+
+    def verified(path):
+        got = ir("verify", path)
+        return None if got == (0, "", "") else f"got: {got}"
+
+    def shape(*args):
+        r = subprocess.run([shapes, *args], capture_output=True, text=True, timeout=60)
+        return None if r.returncode == 0 else f"exit code {r.returncode}: {r.stdout}{r.stderr}"
+
     programs = sorted((HERE / "programs").glob("*.hir"))
     jobs = [(p.name, program, (p,)) for p in programs]
     jobs.append(("types.hir", types, (HERE / "types.hir",)))
     jobs += [(name, layout, (text, want)) for name, text, want in LAYOUTS]
     jobs += [(message or "an empty module", error, (text, line, message)) for text, line, message in ERRORS]
+    jobs += [("verify " + p.name, verified, (p,)) for p in programs]
+    jobs += [(text, verify, (text, where, message)) for text, where, message in TYPES + FLOW]
+    jobs += [(text, verify, (text,)) for text in RIGHT]
+    jobs += [("modules damaged in known ways", shape, ()), ("modules damaged at random", shape, ("300", *programs))]
     with ThreadPoolExecutor() as pool:
         results = list(pool.map(lambda j: j[1](*j[2]), jobs))
     failed = 0

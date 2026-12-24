@@ -21,90 +21,116 @@ fn fill(%n: i64, %v: i64) -> i64 !4 {
     return %m !4
 }
 
-fn main() !5 {
-    local @xs: i64[>..] !6
-    build init @xs as $xs !6 {
+// for i, k in lo..hi: how far apart they are may not fit an i64, but does fit a
+// u64, in which nothing overflows.
+fn ends(%lo: i64, %hi: i64) !5 {
+    %some = lt %lo, %hi !6
+    if %some !6 {
+        %from = wrap u64, %lo !6
+        %to = wrap u64, %hi !6
+        %far = sub %to, %from !6
+        count %u = 0:u64, %far :l !6 {
+            %k = wrap i64, %u !6
+            %up = add %from, %u !6
+            %i = wrap i64, %up !6
+            print as $l !6 {
+                render $l, %i
+                render $l, " "
+                render $l, %k
+            }
+            %second = eq %k, 1:i64 !6
+            if %second !6 {
+                break :l
+            }
+        }
+    }
+    return
+}
+
+fn main() !8 {
+    local @xs: i64[>..] !9
+    build init @xs as $xs !9 {
         write $xs, 1:i64
         write $xs, 2:i64
     }
-    local @ys: i64[>..] !7
-    build init @ys as $ys !7 {
+    local @ys: i64[>..] !10
+    build init @ys as $ys !10 {
         write $ys, 3:i64
     }
     // xs, ys = swap(xs, ys): the call runs first, and sees both as they were.
     // Then each target is assigned, in order.
-    scope !8 {
+    scope !11 {
         local @t0: i64[>..]
         local @t1: i64[>..]
-        build init @t0 as $t0 !8 {
-            build init @t1 as $t1 !8 {
+        build init @t0 as $t0 !11 {
+            build init @t1 as $t1 !11 {
                 %rx = ref @xs
                 %ry = ref @ys
-                call swap(%rx, %ry) into $t0, $t1 !8
+                call swap(%rx, %ry) into $t0, $t1 !11
             }
         }
-        build assign @xs as $x1 !8 {
+        build assign @xs as $x1 !11 {
             copy $x1, @t0
         }
-        build assign @ys as $y1 !8 {
+        build assign @ys as $y1 !11 {
             copy $y1, @t1
         }
     }
-    print as $l1 !9 {
+    print as $l1 !12 {
         render $l1, @xs
         render $l1, " "
         render $l1, @ys
     }
     // xs.resize(4, fill(2, 3))
-    %f = call fill(2:i64, 3:i64) !10
-    check.resize 4:i64 !10
-    %n1 = len @xs !10
-    %grows = gt 4:i64, %n1 !10
-    if %grows !10 {
-        build append @xs as $more !10 {
+    %f = call fill(2:i64, 3:i64) !13
+    check.resize 4:i64 !13
+    %n1 = len @xs !13
+    %grows = gt 4:i64, %n1 !13
+    if %grows !13 {
+        build append @xs as $more !13 {
             count %i = %n1, 4:i64 {
                 write $more, %f
             }
         }
     } else {
-        truncate @xs, 4:i64 !10
+        truncate @xs, 4:i64 !13
     }
     // xs.resize(3)
-    check.resize 3:i64 !11
-    %n2 = len @xs !11
-    check.shrink 3:i64, %n2 !11
-    truncate @xs, 3:i64 !11
-    print as $l2 !12 {
+    check.resize 3:i64 !14
+    %n2 = len @xs !14
+    check.shrink 3:i64, %n2 !14
+    truncate @xs, 3:i64 !14
+    print as $l2 !15 {
         render $l2, @xs
     }
     // xs.pop_n(2)
-    %n3 = len @xs !13
-    check.pop_n 2:i64, %n3 !13
-    %n4 = sub %n3, 2:i64 !13
-    truncate @xs, %n4 !13
+    %n3 = len @xs !16
+    check.pop_n 2:i64, %n3 !16
+    %n4 = sub %n3, 2:i64 !16
+    truncate @xs, %n4 !16
     // xs.clear()
-    truncate @xs, 0:i64 !14
+    truncate @xs, 0:i64 !17
     // [fill(1, 7); 3]
-    local @z: i64[3] !15
-    %g = call fill(1:i64, 7:i64) !15
-    build init @z as $z !15 {
+    local @z: i64[3] !18
+    %g = call fill(1:i64, 7:i64) !18
+    build init @z as $z !18 {
         count %j = 0:i64, 3:i64 {
             write $z, %g
         }
     }
-    print as $l3 !16 {
+    print as $l3 !19 {
         render $l3, @z
         render $l3, " "
         render $l3, @xs
     }
-    print as $l4 !17 {
+    print as $l4 !20 {
         // ys == z[..2]: the left side's view is taken before the right side
         // runs. Then the lengths, then the elements.
         %n5 = len @ys
         %a = slice @ys, 0:i64, %n5, %n5
-        check.slice 0:i64, 2:i64, 3:i64 !17
+        check.slice 0:i64, 2:i64, 3:i64 !20
         %b = slice @z, 0:i64, 2:i64, 3:i64
-        %equal = block :eq -> bool !17 {
+        %equal = block :eq -> bool !20 {
             %na = len %a
             %nb = len %b
             %differ = ne %na, %nb
@@ -125,14 +151,14 @@ fn main() !5 {
         render $l4, " "
         // ys[..1] == [1]
         %n6 = len @ys
-        check.slice 0:i64, 1:i64, %n6 !17
+        check.slice 0:i64, 1:i64, %n6 !20
         %c = slice @ys, 0:i64, 1:i64, %n6
         local @one: i64[1]
-        build init @one as $one !17 {
+        build init @one as $one !20 {
             write $one, 1:i64
         }
         %d = slice @one, 0:i64, 1:i64, 1:i64
-        %equal2 = block :eq2 -> bool !17 {
+        %equal2 = block :eq2 -> bool !20 {
             %nc = len %c
             %nd = len %d
             %differ2 = ne %nc, %nd
@@ -151,44 +177,62 @@ fn main() !5 {
         }
         render $l4, %equal2
     }
-    local @v: i64[2] !18
-    build init @v as $v !18 {
+    local @v: i64[2] !21
+    build init @v as $v !21 {
         write $v, 1:i64
         write $v, 2:i64
     }
     // v += [10, 20]: the old value is read before the right side runs, and
     // stored back when every element is done.
-    %old = load @v !19
-    local @lhs: i64[2] !19
-    store @lhs, %old !19
-    local @rhs: i64[2] !19
-    build init @rhs as $rhs !19 {
+    %old = load @v !22
+    local @lhs: i64[2] !22
+    store @lhs, %old !22
+    local @rhs: i64[2] !22
+    build init @rhs as $rhs !22 {
         write $rhs, 10:i64
         write $rhs, 20:i64
     }
-    local @sum: i64[2] !19
-    build init @sum as $sum !19 {
+    local @sum: i64[2] !22
+    build init @sum as $sum !22 {
         count %m = 0:i64, 2:i64 {
             %p = load @lhs[%m < 2:i64]
             %q = load @rhs[%m < 2:i64]
-            %pq = add %p, %q !19
+            %pq = add %p, %q !22
             write $sum, %pq
         }
     }
-    %new = load @sum !19
-    store @v, %new !19
+    %new = load @sum !22
+    store @v, %new !22
     // v = [v[1], v[0]]: a fixed-size array is a value, made in a local.
-    local @w: i64[2] !20
-    build init @w as $w !20 {
+    local @w: i64[2] !23
+    build init @w as $w !23 {
         %v1 = load @v[1:i64 < 2:i64]
         write $w, %v1
         %v0 = load @v[0:i64 < 2:i64]
         write $w, %v0
     }
-    %w1 = load @w !20
-    store @v, %w1 !20
-    print as $l5 !21 {
+    %w1 = load @w !23
+    store @v, %w1 !23
+    print as $l5 !24 {
         render $l5, @v
+    }
+    %min = sub -9223372036854775807:i64, 1:i64 !25
+    call ends(%min, 1:i64) !25
+    call ends(1:i64, 1:i64) !26
+    // ys.append({ defer ys.push(8); [5, ys.len] }): the elements are evaluated,
+    // the defer runs, and only then are they added.
+    build append @ys as $five !27 {
+        scope !27 {
+            defer !27 {
+                push @ys, 8:i64 !27
+            }
+            %yn = len @ys !27
+        }
+        write $five, 5:i64
+        write $five, %yn
+    }
+    print as $l6 !28 {
+        render $l6, @ys
     }
     return
 }

@@ -8,12 +8,14 @@ what it consists of and what each operation means.
 |---|---|
 | [hir.h](hir.h) | the data structures, and the table of operations |
 | [hir_text.h](hir_text.h) | the text form: printer and reader |
+| [verify.h](verify.h) | the verifier: whether a module is what this file says |
 | [main.cpp](main.cpp) | `goose-ir`, the program that works on it |
 | [test/](test) | programs written in HIR by hand, and the test script |
 
 ```sh
-cmake --build build --target goose-ir
+cmake --build build --target goose-ir goose-ir-shape
 build/ir/goose-ir print ir/test/programs/receiver_push.hir     # --types adds types
+build/ir/goose-ir verify ir/test/programs/receiver_push.hir    # says what is wrong
 python ir/test/run.py --goose-ir build/ir/goose-ir
 ```
 
@@ -38,7 +40,7 @@ fn half(%n: i64) -> i64 !3 {
 ```
 
 `debug` or `release` is part of the module, since it decides what overflow
-does. The program starts at `main`.
+does. The program starts at `main`, which takes nothing and gives nothing.
 
 A function is one specialization. Functions have unique names in a module, and
 values, storage, sinks and labels in their function, so two of the same name in
@@ -47,8 +49,11 @@ on with letters, digits, `_` and `#`. A function's may be several of those,
 joined by dots.
 
 Layout and `//` comments mean nothing. The printer writes one operation a line.
+Blocks, with the function's body as the first, and types may be nested 1,000
+deep.
 
-**Positions.** Every call has one, and every operation that can abort.
+**Positions.** Every call has one, and every operation that can abort in some
+build.
 
 **A failure** ends the program with exit code 1 and one line on standard error,
 `goose runtime error: MESSAGE (FILE:LINE)`. The position is the operation's. If
@@ -58,10 +63,19 @@ position in one of the program's own files
 Recursion without end fails as well, with `native call stack overflow` and no
 position.
 
-**A mistake** is what a right translation of a checked program never does, such
-as using a reference after what it refers to has ended. This text says of each
-that it may not happen. It is not a failure of the program, and the interpreter
-reports it as an error in the HIR.
+**A mistake** is what this text says may not happen, such as dividing by 0, or
+using a reference after what it refers to has ended. It is not a failure of the
+program, which has a message of its own, but an error in the HIR: a check is
+missing, or something was translated wrongly. (Or the checker let a program
+through that the spec does not allow.)
+
+The verifier finds what the text of a function shows by itself. It does not
+look at numbers and conditions: to it, a loop may run any number of times, and
+an `if` go either way. Of the functions called it knows only which storage they
+are handed, and where a `return … from` in them may go. The interpreter finds
+the rest: false claims, references used too late, too few or too many elements
+built, and whatever depends on what a function does to storage it captures, or
+on two references being to the same array.
 
 ## Names
 
@@ -83,17 +97,30 @@ the definition is in. If that is the block of a `build`, `print` or `scope`,
 which has no way on but through its end, the value can be used after it too, up
 to the end of the next block out, and so on. Every other block (of an `if`, a
 loop, a `block`, a `return`, a `defer`) keeps its values to itself, even where
-one could tell that the definition must have run.
+one could tell that the definition must have run. What an operation gives is
+there once all of the operation is done, and a binder is there from the start of
+its block, anew in each iteration.
 
 **Storage** begins where its `local` runs, without contents, and ends when the
 block holding the `local` is left. Running the `local` again, in the next
-iteration or a recursive call, makes new storage. Storage may not be read before
-it has contents.
+iteration or a recursive call, makes new storage. Storage may not be read,
+changed or referred to before it has contents, on whichever way the program got
+there. There are two exceptions. It may be handed to a function that captures
+it, which may be what gives it contents, unless it is a `T[>..]`: only its own
+function builds that. And an array of a fixed size can be filled in parts:
+before it has contents its elements may be stored, referred to and sliced, and
+each may be read once it was stored. That never makes them the contents of the
+array. To use it whole, it has to be built, or stored whole.
+
+Storage handed over as `own` is the function's from then on, and ends with it.
+References that were made before may not be used any more.
 
 **A reference** is storage and a position in it. A slice is that and a length.
-Neither may be used, except to compare or copy it, once the storage has ended,
-or once an element it leads to has been removed. A later `push` in the same
-place makes a new element, and does not bring the old one back.
+Neither may be used at all once the storage has ended. Once an element that it
+leads to has been removed, nothing may go through it any more, but it can still
+be stored, handed on and compared. A later `push` in the same place makes a new
+element, and does not bring the old one back, though a reference to the one is
+equal to a reference to the other.
 
 **A sink** can be written, or handed to a call, inside the region that names
 it, but not in a `defer` there. It has no other use.
@@ -126,11 +153,12 @@ check.bounds %i, %n !7
 %v = load @a[%i < %n]
 ```
 
-A claim that is false is a mistake, and so is an element that does not exist. If
-a pass removes a check that was needed, the claim fails, even where the array
-has grown in the meantime. Such a pass has to leave something in the check's
-place while it is tested, since the access may come later than the check, or
-never. For an array of a fixed size, the claim is that size.
+A claim that is false is a mistake, even if the index is in range, and so is an
+index out of range. If a pass removes a check that was needed, the claim fails,
+even where the array has grown in the meantime. Such a pass has to leave
+something in the check's place while it is tested, since the access may come
+later than the check, or never. For an array of a fixed size, the claim is that
+number itself.
 
 ## Operations
 
@@ -201,7 +229,7 @@ operands are `i64`, but `check.divisor` takes any integer and `check.assert` a
 |---|---|
 | `push P, %v`, `%r = push P, %v` | Adds an element, and gives a reference to it. |
 | `pop P`, `%v = pop P` | Removes the last element, and gives it. The array may not be empty (`check.pop`). |
-| `truncate P, %n` | Keeps the first `%n` elements, of at least that many. |
+| `truncate P, %n` | Keeps the first `%n` elements. 0 <= n <= length. |
 
 The elements of an array of references are references already, and there are
 none to those. So there `push` gives nothing, and `for ref` is not for them.
@@ -222,7 +250,7 @@ build init @a as $a {
 
 | Region | When its end is reached |
 |---|---|
-| `build init @x as $d { … }` | The elements become the contents of the local. It had none. |
+| `build init @x as $d { … }` | The elements become the contents of `@x`, a local of this function that had none. |
 | `build assign P as $d { … }` | They become the contents of P, **which was emptied when the region was entered**. |
 | `build append P as $d { … }` | They join P, all at once. |
 | `build result 1 as $d { … }` | They become that result of the [return](#calls-and-returns) around it. |
@@ -242,17 +270,31 @@ of a `build append`.
 A `build init`, `build assign` or `build result` may have another region for the
 same target in it. That is for an exit that brings a value of its own. In
 `x = block { [1, if c { break [7, 8]; } else { 2 }] }`, the inner region ends and
-x is `[7, 8]`. Then the `break` leaves the outer region, and drops its `[1]`. In
-the end a local has had contents built once, and each result of a return as
-well, whichever way was taken.
+x is `[7, 8]`. Then the `break` leaves the outer region, and drops its `[1]`. So
+once the inner region has ended, the outer one may not: it can only be left. If
+an exit leaves the inner one instead, the outer one goes on. In the end a local
+has had contents built once, and each result of a return as well, whichever way
+was taken.
+
+**Where a value cannot be built so, a local always works.** The value is built
+in the local, the blocks are left, and then it is copied to where it belongs. In
+`xs.append(block { xs = [5, if c { break f(); } else { 6 }]; … })`, nothing can
+be appended to `xs` where `f` is called, because `xs` is being assigned to.
+(That is `over` in [exits.hir](test/programs/exits.hir); `past` has an exit that
+gives up another.)
 
 * `build init` is also how a fixed-size array is made, with exactly as many
   elements as its type says. The others are for a `T[>..]`.
-* While a `build assign` is open, nothing but another such region may use P.
+* While a `build assign` is open, nothing but another such region may use P,
+  under this name or another, in a function that is called or in a defer.
 * While a `build append` is open, P is an ordinary array without the new
-  elements. But from the first `write`, `copy` or `call … into` on, P may not
-  grow or shrink until the region ends: the new elements are being built behind
-  it.
+  elements. But from the first `write` or `copy` on, or from where a `call …
+  into` begins, the new elements are being built behind it. Until the region has
+  ended or been left, and the defers in it have run, P may have no `push`, `pop`,
+  `truncate`, `build assign` or `build append`, whatever that would do. Its
+  elements can still be changed.
+* In general, a region is not written, nor its sink handed to a call, while one
+  further in for the same target is open.
 
 ### Printing
 
@@ -284,7 +326,7 @@ an element.
   That is a variable of an enclosing function which this one names, or which
   one that it calls needs in turn. Or, marked `own`, it is a `T[>..]` passed by
   value. The caller builds that in a local when the argument's turn comes, and
-  does not touch it again.
+  does not touch it again. No region that builds in it may be open.
 * `into`: a sink for each result that is a `T[>..]`, in order.
 * On the left, a name for each of the other results, in order.
 
@@ -316,14 +358,17 @@ its two results and then leaves the outer one, whose `[1]` goes with it.
 | `produce %v` | Ends the block it is in, as the value of the `if`, `block` or `return` around it. |
 | `break :l`, `break :l, %v` | Out of any loop or a `block`. |
 | `continue :l` | On to the next iteration. |
-| `defer { … }` | Runs the block when the block that the `defer` is in is left. No exit may leave it, `return … from` in a function it calls included. It may end the program. |
+| `defer { … }` | Runs the block when the block that the `defer` is in is left. No exit may leave it, `return … from` in a function it calls included. (One that goes no further than a function called there does not leave it. Goose has a rule against that too, but HIR has no need of one.) It may end the program. |
 | `abort "text"`, `abort %s` | The text of an abort may be a slice of `u8`. |
 | `exit %c` | Ends the program with that code. |
-| `unreachable` | Ends a block that the checker knows is not reached to its end: after a call that never returns, or a loop without a break. It may not be reached. |
+| `unreachable` | Ends a block whose end is not reached. It is needed right after a call that never returns, and after an operation whose blocks are all left by exits, or end in an `unreachable` themselves. It may not be reached: but for the call, the text has to show that. |
 
 `produce`, `break`, `continue`, `abort`, `exit`, `unreachable` and the returns
 **end their block**: nothing follows them. A function's body ends in one of
-them, and so does every block that has to produce a value.
+them, and so does every block that has to produce a value. No other operation
+ends a block, whatever the blocks in it do: `return f([1, 2]);` becomes a
+`scope` for the temporary with the `return` in it, and an `unreachable` after
+that.
 
 **Leaving a block.** Every block is a scope. When its end is reached, the defers
 it has come past run, the latest first. Then its storage ends, and what it
@@ -353,8 +398,9 @@ elsewhere continues it there, at the next index. To walk what `r` refers to at
 the start, load `r` and use the value.
 
 The indices on a path are not evaluated again, and are not checked again
-either. So a path may not have an index after a step that reads memory, unless
-the array there has a fixed size. The other loops are written out:
+either. So where a path has read memory, it may not go on to an element, unless
+that is of an array of a fixed size: neither `@r.*[%i < %n]` nor, if `@s` holds
+a slice, `@s[%i < %n]`. The other loops are written out:
 
 `for x in r[f()]`, where `r` is a variable that is a reference, first evaluates
 `r[f()]` as anywhere else, with its check: `r` is loaded, then its length, then
@@ -376,15 +422,17 @@ What Goose has and HIR does not, in the terms above.
 | `a && b`, `a \|\| b` | An `if` with a value. |
 | `xs, ys = f()` | The call builds into new locals. Then each target is assigned, in order. |
 | `for i: u8 in 0..256` | A `count` in a wider type, and a `wrap` in the loop. |
-| `for i, k in lo..hi` | A `count` from 0, and `%i` computed from it. |
-| `xs = block { … break [1]; … }` | `truncate xs, 0`, then a `build assign` for each value, inside the block. |
+| `for i, k in lo..hi` | If `lo < hi`, a `count` from 0 to the distance, in `u64`, where no distance overflows. `%i` and `%k` are computed from it. |
+| `xs = block { … break [1]; … }` | `truncate xs, 0`, then a `build assign` for each value, inside the block. That nothing else in the block uses `xs` is left to the checker. |
 | `a = [x, y]`, of a fixed size | A local with `build init`, a `load` and a `store`. |
-| `[v; n]` | A `count` that writes. |
+| `[v; n]` | `v`, even if `n` is 0, and then a `count` that writes. |
 | `xs.resize(n, v)`, `xs.resize(n)`, `xs.pop_n(n)`, `xs.clear()` | The arguments first, then the length, the checks, and a `build append` or a `truncate`. |
 | `a == b`, of arrays or slices | A slice of each, a comparison of the lengths, and a loop. Elements that are references or slices compare with `eq`. |
 | `a + b`, `-a`, `a * s`, of fixed-size arrays | A loop over the elements. |
 | an operand of these that is a fixed-size array | Like any value, it is loaded when its turn comes, and put in a local to be walked: in `a == f()`, `f` may change `a`. A `T[>..]` or a slice is only viewed. |
 | `x[..^k]` | The end is computed in `u64` and wrapped back, so that no `k` overflows. |
 | an index or bound of another type | `wrap i64`, never `conv`: a `u64` too large becomes negative, and fails the check as it should. |
-| the elements of an `append`ed literal | Evaluated before the first `write`, since they may push to the array. |
+| `if a { … } else if b { … } …` | A `block` with an `if` for each, which ends in a `break` out of it. One in the other, a long chain would be nested too deeply. |
+| the elements of an `append`ed literal | All are evaluated before the first `write`, since they may push to the array. |
+| `xs.append(block { … })` | One `build append` around the `block`, since a `defer` in it still sees `xs` without the new elements. It may also change `xs`, and so may what an exit passes, under any name. So with a `defer`, or an exit from within a region, the value is kept as elements or in a local, and written when the block has been left. |
 | a temporary | A local at the start of a `scope` around its statement, or of the loop's block for one in the condition of a `while`. Its `build init` stays where the value is made. |

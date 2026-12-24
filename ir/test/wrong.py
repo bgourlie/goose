@@ -1,0 +1,376 @@
+"""What the verifier says about programs that can be read and break one rule
+each. An entry is the body of f, or whole functions, then the operation where
+the mistake is found, and the message. Those in RIGHT come close to breaking a
+rule, and do not."""
+
+# Functions that the programs call.
+OTHERS = """
+fn one() -> i64 { return 1:i64 }
+fn two() -> i64, bool { return 1:i64, true }
+fn list() -> i64[>..] { return { build result 0 as $r { } } }
+fn both() -> i64[>..], i64 { return { build result 0 as $r { } produce 1:i64 } }
+fn takes(%x: i64) { return }
+fn never() { exit 1:i64 }
+fn hold() with @x: i64 { return }
+fn hold2() with @x: i64[2] { return }
+fn look() with @xs: i64[>..] { return }
+fn keep() with own @xs: i64[>..] { return }
+"""
+
+TYPES = [
+    # The program begins at a main that is only that.
+    ("fn main(%a: i64) { return }", "", "main takes nothing and gives nothing"),
+    ("fn main() -> i64 { return 1:i64 }", "", "main takes nothing and gives nothing"),
+    ("fn main() with @a: i64 { return }", "", "main takes nothing and gives nothing"),
+    # What can abort in some build needs a position.
+    *((f"%a = {op} return", f"%a = {op}", "it needs a position") for op in (
+        "add 1:i8, 1:i8", "sub 1:i8, 1:i8", "mul 1:i8, 1:i8", "div 1:i8, 1:i8", "neg 1:i8", "conv i8, 1:i64", "conv u8, 1:i8", "conv i8, 1:u8")),
+    *((f"check.{op} return", f"check.{op}", "it needs a position") for op in (
+        "bounds 1:i64, 1:i64", "slice 1:i64, 1:i64, 1:i64", "divisor 1:i64", "pop 1:i64", "pop_n 1:i64, 1:i64", "resize 1:i64",
+        "shrink 1:i64, 1:i64", "assert true")),
+    ('abort "x"', 'abort "x"', "it needs a position"),
+    ("fn main() { call none() return } fn none() { return }", "call none()", "it needs a position"),
+    # Places.
+    ("local @r: i64& %v = load @r.* return", "%v = load @r.*", "finding the place reads an i64&: load it first"),
+    ("local @s: i64[:] %v = load @s[0:i64 < 1:i64] return", "%v = load @s[0:i64 < 1:i64]",
+     "finding the place reads an i64[:]: load it first"),
+    ("local @s: i64&[2] %v = load @s[0:i64 < 2:i64].* return", "%v = load @s[0:i64 < 2:i64].*",
+     "finding the place reads an i64&: load it first"),
+    ("fn f(%a: i64[2]) { store %a[0:i64 < 2:i64], 1:i64 return }", "store %a[0:i64 < 2:i64], 1:i64", "a place in an i64[2], which is a value"),
+    ("fn f(%a: i64[2]) { for %x in %a { } return }", "for %x in %a", "an i64[2] that is a value, and no place"),
+    ("local @a: i64[2] %v = load @a[0:i32 < 2:i64] return", "%v = load @a[0:i32 < 2:i64]", "an index is an i32, not an i64"),
+    ("local @a: i64[>..] %v = load @a[0:i64 < 2:u64] return", "%v = load @a[0:i64 < 2:u64]",
+     "an index's limit is a u64, not an i64"),
+    ("local @a: i64[2] %v = load @a[0:i64 < 3:i64] return", "%v = load @a[0:i64 < 3:i64]",
+     "the limit of an index in an i64[2] is not 2"),
+    ("local @r: i64[>..]&[>..]& for %x in @r.*[0:i64 < 1:i64].* { } return", "for %x in @r.*[0:i64 < 1:i64].*",
+     "an index into an i64[>..]&[>..] that the path finds by reading"),
+    ("local @s: i64[:][:] for %x in @s[0:i64 < 1:i64] { } return", "for %x in @s[0:i64 < 1:i64]",
+     "an index into an i64[:][:] that the path finds by reading"),
+    # Storage and memory.
+    ("local @a: i64[>..] store @a, 1:i64 return", "store @a, 1:i64", "an i64[>..] is not stored, but built"),
+    ("local @a: i64 store @a, true return", "store @a, true", "what is stored is a bool, not an i64"),
+    ("local @s: i64[:] %n = len @s return", "%n = len @s", "an i64[:] in storage: load it first"),
+    ("local @a: i64[2] %s = slice @a, 0:i64, true, 2:i64 return", "%s = slice @a, 0:i64, true, 2:i64",
+     "a bound is a bool, not an i64"),
+    ("local @a: i64[2] %s = slice @a, 0:i64, 1:i64, 3:i64 return", "%s = slice @a, 0:i64, 1:i64, 3:i64",
+     "the limit of a slice in an i64[2] is not 2"),
+    # Integers and booleans.
+    ("%a = add true, true return", "%a = add true, true", "it works on integers, not on a bool"),
+    ("%a = add 1:i64, 1:i32 !1 return", "%a = add 1:i64, 1:i32 !1", "the second operand is an i32, not an i64"),
+    ("%a = add 1:i64, 1:i64 return", "%a = add 1:i64, 1:i64", "it needs a position"),
+    ("%a = neg 1:u8 return", "%a = neg 1:u8", "there is no negative u8"),
+    ("%a = shl 1:i64, true return", "%a = shl 1:i64, true", "it shifts by an integer, not by a bool"),
+    ("%a = inv false return", "%a = inv false", "it works on integers, not on a bool"),
+    ("%a = not 1:i64 return", "%a = not 1:i64", "the operand is an i64, not a bool"),
+    ("%a = eq true, 1:i64 return", "%a = eq true, 1:i64", "the second operand is an i64, not a bool"),
+    ("local @x: i64[2] build init @x as $x { write $x, 1:i64 write $x, 2:i64 } %x = load @x %a = eq %x, %x return",
+     "%a = eq %x, %x", "it does not compare the elements of an i64[2]"),
+    ("%a = lt true, false return", "%a = lt true, false", "it works on integers, not on a bool"),
+    ("%a = conv i64, true return", "%a = conv i64, true", "it works on integers, not on a bool"),
+    ("%a = wrap bool, 1:i64 return", "%a = wrap bool, 1:i64", "it gives integers, not a bool"),
+    ("%a = conv u64, 1:i64 return", "%a = conv u64, 1:i64", "it needs a position"),
+    ("%a = conv i64, 1:u64 return", "%a = conv i64, 1:u64", "it needs a position"),
+    # Checks.
+    ("check.bounds 1:i64, 1:u64 !1 return", "check.bounds 1:i64, 1:u64 !1", "an operand is a u64, not an i64"),
+    ("check.bounds 1:i64, 1:i64 return", "check.bounds 1:i64, 1:i64", "it needs a position"),
+    ("check.divisor true !1 return", "check.divisor true !1", "it works on integers, not on a bool"),
+    ("check.assert 1:i64 !1 return", "check.assert 1:i64 !1", "the operand is an i64, not a bool"),
+    # Arrays that grow.
+    ("local @a: i64[2] push @a, 1:i64 return", "push @a, 1:i64", "an i64[2] does not grow"),
+    ("local @a: i64[>..] push @a, true return", "push @a, true", "the element is a bool, not an i64"),
+    ("local @a: i64[>..] build init @a as $a { write $a, true } return", "write $a, true", "the element is a bool, not an i64"),
+    ("local @a: i64[2] pop @a return", "pop @a", "an i64[2] does not grow"),
+    ("local @a: i64[>..] truncate @a, 1:i32 return", "truncate @a, 1:i32", "the length is an i32, not an i64"),
+    # Building.
+    ("local @a: i64[2] build assign @a as $a { } return", "build assign @a as $a", "an i64[2] does not grow"),
+    ("local @a: u8[>..] local @b: i64[>..] build init @b as $b { copy $b, @a } return", "copy $b, @a",
+     "its elements are u8, not i64"),
+    ("local @a: i64[>..] build init @a as $a { render $a, true } return", "render $a, true", "$a takes elements, not text"),
+    ("print as $t { write $t, 1:i64 } return", "write $t, 1:i64", "$t takes text, not elements"),
+    # Calls.
+    ("%x = call one() return", "%x = call one()", "it needs a position"),
+    ("call takes() !1 return", "call takes() !1", "takes takes 1 values, not 0"),
+    ("call takes(true) !1 return", "call takes(true) !1", "an argument is a bool, not an i64"),
+    ("call hold() !1 return", "call hold() !1", "hold is handed 1 storage, not 0"),
+    ("local @b: bool call hold() with @b !1 return", "call hold() with @b !1", "@b is a bool, not an i64"),
+    ("call list() !1 return", "call list() !1", "list builds 1 results, not 0"),
+    ("local @a: bool[>..] build init @a as $a { call list() into $a !1 } return", "call list() into $a !1",
+     "list builds i64 elements, not bool"),
+    ("print as $t { call list() into $t !1 } return", "call list() into $t !1", "$t takes text, not elements"),
+    ("fn f() with @xs: i64[>..] { call keep() with @xs !1 return }", "call keep() with @xs !1",
+     "@xs belongs to another function, and cannot be handed over"),
+    ("fn f() { return } fn g() with own @x: i64 { return }", "", "it is handed @x as its own, which is an i64 and no T[>..]"),
+    ("fn f() { local @a: i64[>..] build init @a as $a { call g() into $a, $a !1 } return } "
+     "fn g() -> i64[>..], i64[>..] { unreachable }", "call g() into $a, $a !1", "$a is for two of its results"),
+    # Control.
+    ("if 1:i64 { } return", "if 1:i64", "the condition is an i64, not a bool"),
+    ("%a = if true -> i64 { produce 1:i64 } return", "%a = if true -> i64", "its else block has to end in a produce, or in what else ends a block"),
+    ("%a = if true -> i64 { } else { produce 1:i64 } return", "%a = if true -> i64", "its first block has to end in a produce, or in what else ends a block"),
+    ("%a = if true -> i64 { produce 1:i64 } else { produce true } return", "produce true", "a value is a bool, not an i64"),
+    ("%a = if true -> i64 { produce 1:i64 } else { produce 1:i64, 2:i64 } return", "produce 1:i64, 2:i64",
+     "it gives 2 values where 1 are wanted"),
+    ("%a = block -> i64 { } return", "%a = block -> i64", "its block has to end in a produce, or in what else ends a block"),
+    ("if true { produce 1:i64 } return", "produce 1:i64", "nothing wants its value here"),
+    ("%a = block -> i64 { scope { produce 1:i64 } unreachable } return", "produce 1:i64", "nothing wants its value here"),
+    ("produce 1:i64", "produce 1:i64", "nothing wants its value here"),
+    ("loop :l { } loop { break :l } unreachable", "break :l", ":l is not around it"),
+    ("block :l { continue :l } return", "continue :l", ":l is not a loop"),
+    ("loop :l { break :l, 1:i64 } return", "break :l, 1:i64", "it gives 1 values where 0 are wanted"),
+    ("%a = loop :l -> i64 { break :l } return", "break :l", "it gives 0 values where 1 are wanted"),
+    ("%a = loop :l -> i64 { break :l, true } return", "break :l, true", "a value is a bool, not an i64"),
+    ("loop :l { defer { break :l } } unreachable", "break :l", "it would leave a defer, or :l is not around it"),
+    ("defer { return } return", "return", "it would leave a defer"),
+    ("%n = add 1:u8, 1:u8 count %i = 0:i64, %n { } return", "count %i = 0:i64, %n", "the second operand is a u8, not an i64"),
+    ("count %i = false, true { } return", "count %i = false, true", "it works on integers, not on a bool"),
+    ("exit 1:i32", "exit 1:i32", "the code is an i32, not an i64"),
+    ('abort "a"', 'abort "a"', "it needs a position"),
+    ("abort 1:i64 !1", "abort 1:i64 !1", "the text is an i64, not a u8[:]"),
+    ("%a = add 1:u8, 1:u8", "", "its body has to end in a return, or in what else ends a block"),
+    # Returns.
+    ("return 1:i64", "return 1:i64", "it gives 1 values where 0 are wanted"),
+    ("fn f() -> i64 { return }", "return", "it gives 0 values where 1 are wanted"),
+    ("fn f() -> i64 { return true }", "return true", "a value is a bool, not an i64"),
+    ("return from two, 1:i64, 1:i64", "return from two, 1:i64, 1:i64", "a value is an i64, not a bool"),
+    ("fn f() -> i64[>..] { return }", "return", "f has results to be built"),
+    ("fn f() -> i64 { return { produce 1:i64 } }", "return", "it has nothing to build"),
+]
+
+FLOW = [
+    # An element of an array that grows is not there before the array is.
+    ("local @a: i64[>..] %v = load @a[0:i64 < 1:i64] return", "%v = load @a[0:i64 < 1:i64]", "@a has no contents yet"),
+    ("local @a: i64[>..] %s = slice @a, 0:i64, 0:i64, 0:i64 return", "%s = slice @a, 0:i64, 0:i64, 0:i64", "@a has no contents yet"),
+    # Values.
+    ("if true { %a = add 1:u8, 1:u8 } %b = add %a, 1:u8 return", "%b = add %a, 1:u8", "there is no %a here"),
+    ("block { %a = add 1:u8, 1:u8 } %b = add %a, 1:u8 return", "%b = add %a, 1:u8", "there is no %a here"),
+    ("count %i = 0:u8, 1:u8 { } %b = add %i, 1:u8 return", "%b = add %i, 1:u8", "there is no %i here"),
+    ("scope { if true { %a = add 1:u8, 1:u8 } } %b = add %a, 1:u8 return", "%b = add %a, 1:u8", "there is no %a here"),
+    ("defer { %a = add 1:u8, 1:u8 } %b = add %a, 1:u8 return", "%b = add %a, 1:u8", "there is no %a here"),
+    ("local @a: i64[2] build init @a as $a { %n = len @a write $a, %n write $a, %n } return", "%n = len @a",
+     "@a has no contents yet"),
+    # Storage.
+    ("scope { local @a: i64 store @a, 1:i64 } %v = load @a return", "%v = load @a", "there is no @a here"),
+    ("local @a: i64 %v = load @a return", "%v = load @a", "@a has no contents yet"),
+    ("local @a: i64 %v = ref @a return", "%v = ref @a", "@a has no contents yet"),
+    ("local @a: i64 if true { store @a, 1:i64 } %v = load @a return", "%v = load @a",
+     "@a has contents only on some of the ways here"),
+    ("local @a: i64 block :l { if true { break :l } store @a, 1:i64 } %v = load @a return", "%v = load @a",
+     "@a has contents only on some of the ways here"),
+    ("local @a: i64 count %i = 0:i64, 1:i64 { store @a, 1:i64 } %v = load @a return", "%v = load @a",
+     "@a has contents only on some of the ways here"),
+    ("local @a: i64 loop :l { if true { break :l } store @a, 1:i64 } %v = load @a return", "%v = load @a",
+     "@a has contents only on some of the ways here"),
+    ("local @a: i64 loop :l { if true { store @a, 1:i64 continue :l } %v = load @a } unreachable", "%v = load @a",
+     "@a has contents only on some of the ways here"),
+    ("local @a: i64[2] store @a[0:i64 < 2:i64], 1:i64 %v = load @a return", "%v = load @a", "@a has no contents yet"),
+    ("local @a: i64[>..] call keep() with @a !1 return", "call keep() with @a !1", "@a has no contents yet"),
+    ("local @a: i64[>..] build init @a as $a { } call keep() with @a !1 %n = len @a return", "%n = len @a", "@a was handed over"),
+    ("local @a: i64[>..] build init @a as $a { } call keep() with @a !1 call look() with @a !1 return", "call look() with @a !1",
+     "@a was handed over"),
+    ("local @a: i64[>..] build init @a as $a { } call keep() with @a !1 build init @a as $b { } return", "build init @a as $b",
+     "@a was handed over"),
+    ("local @a: i64[2] build init @a as $a { write $a, 1:i64 write $a, 2:i64 } call hold2() with @a !1 build init @a as $b { } return",
+     "build init @a as $b", "@a has contents already"),
+    ("local @a: i64 if true { call hold() with @a !1 } %v = load @a return", "%v = load @a",
+     "@a has contents only on some of the ways here"),
+    ("local @a: i64[>..] build init @a as $a { } if true { %i = add 0:i64, 0:i64 !1 } %v = load @a[%i < 1:i64] return",
+     "%v = load @a[%i < 1:i64]", "there is no %i here"),
+    # A call that may leave runs the defers here.
+    ("fn f() { local @x: i64 defer { %v = load @x } call g() !1 store @x, 1:i64 return } fn g() { call h() !1 return } "
+     "fn h() { if true { return from f } return }", "%v = load @x", "@x has no contents yet"),
+    ("fn f() { defer { call g() !1 } return } fn g() { return from f }", "call g() !1", "a return from in g would leave a defer"),
+    ("fn f() { defer { call g() !1 } return } fn g() { call h() !1 return } fn h() { return from f }", "call g() !1",
+     "a return from in g would leave a defer"),
+    ("local @a: i64[>..] build init @a as $a { } if true { %n = len @a } %v = load @a[0:i64 < %n] return", "%v = load @a[0:i64 < %n]",
+     "there is no %n here"),
+    # A defer that runs at two exits says it once.
+    ("local @a: i64 defer { %v = load @a } if true { return } return", "%v = load @a", "@a has no contents yet"),
+    ("local @a: i64[>..] build init @a as $a { } count %i = 0:i64, 2:i64 { call keep() with @a !1 } return",
+     "call keep() with @a !1", "@a was handed over on some of the ways here"),
+    ("fn f() { local @a: i64[>..] build init @a as $a { } call g() with @a, @a !1 return } "
+     "fn g() with own @x: i64[>..], @y: i64[>..] { return }",
+     "call g() with @a, @a !1", "@a is handed over, and handed to it as well"),
+    # Building.
+    ("local @a: i64[>..] build init @a as $a { } build init @a as $b { } return", "build init @a as $b", "@a has contents already"),
+    ("local @a: i64[>..] build init @a as $a { build init @a as $b { } } return", "build init @a as $a",
+     "its end is reached, though a region in it has taken its place"),
+    ("local @a: i64[>..] if true { build init @a as $a { } } build init @a as $b { } return", "build init @a as $b",
+     "@a has contents already, on some of the ways here"),
+    ("local @a: i64[>..] count %i = 0:i64, 2:i64 { build init @a as $a { } } return", "build init @a as $a",
+     "@a has contents already, on some of the ways here"),
+    ("local @a: i64[>..] build init @a as $a { } write $a, 1:i64 return", "write $a, 1:i64", "there is no $a here"),
+    ("local @a: i64[>..] build init @a as $a { defer { write $a, 1:i64 } } return", "write $a, 1:i64", "there is no $a here"),
+    ("local @a: i64[>..] build init @a as $a { } build assign @a as $b { %n = len @a } return", "%n = len @a",
+     "it uses the array that is being assigned to"),
+    ("local @a: i64[>..] build init @a as $a { } build assign @a as $b { build append @a as $c { } } return",
+     "build append @a as $c", "it uses the array that is being assigned to"),
+    ("fn f(%r: i64[>..]&) { build assign %r.* as $b { check.bounds 0:i64, 1:i64 !1 %v = load %r.*[0:i64 < 1:i64] } return }",
+     "%v = load %r.*[0:i64 < 1:i64]", "it uses the array that is being assigned to"),
+    ("local @a: i64[>..] build init @a as $a { } build append @a as $b { write $b, 1:i64 push @a, 1:i64 } return",
+     "push @a, 1:i64", "it may change the length of an array while elements are being built behind it"),
+    ("local @a: i64[>..] build init @a as $a { } build append @a as $b { write $b, 1:i64 build append @a as $c { } } return",
+     "build append @a as $c", "it may change the length of an array while elements are being built behind it"),
+    ("local @a: i64[>..] build init @a as $a { } build append @a as $b { call list() into $b !1 pop @a } return",
+     "pop @a", "it may change the length of an array while elements are being built behind it"),
+    ("local @a: i64[>..] build init @a as $a { } build append @a as $b { if true { write $b, 1:i64 } push @a, 1:i64 } return",
+     "push @a, 1:i64", "it may change the length of an array while elements are being built behind it"),
+    ("local @a: i64[>..] build init @a as $a { } build append @a as $b { write $b, 1:i64 build assign @a as $c { } } return",
+     "build assign @a as $c", "it may change the length of an array while elements are being built behind it"),
+    ("local @a: i64[>..] build init @a as $a { } build append @a as $b { build assign @a as $c { write $b, 1:i64 } } return",
+     "write $b, 1:i64", "it builds behind the array that is being assigned to"),
+    ("local @a: i64[>..] build init @a as $a { } build assign @a as $b { build assign @a as $c { } } return",
+     "build assign @a as $b", "its end is reached, though a region in it has taken its place"),
+    ("local @a: i64[>..] build init @a as $a { } build assign @a as $b { if true { build assign @a as $c { } } } return",
+     "build assign @a as $b", "its end is reached, though a region in it has taken its place, on some of the ways here"),
+    ("local @a: i64[>..] block :l { build init @a as $a { build init @a as $b { write $a, 1:i64 } break :l } } return",
+     "write $a, 1:i64", "$a has the same target as $b, which is being built now"),
+    ("local @a: i64[>..] build init @a as $a { } call g() with @a !1 build assign @a as $b { call g() with @a !1 } return } "
+     "fn g() with @x: i64[>..] { return", "call g() with @a !1", "it uses the array that is being assigned to"),
+    ("local @a: i64[>..] build init @a as $a { } build append @a as $b { write $b, 1:i64 block :l { build append @a as $c { break :l } } } return",
+     "build append @a as $c", "it may change the length of an array while elements are being built behind it"),
+    ("local @a: i64[>..] build init @a as $a { } block :l { build append @a as $b { build append @a as $c { write $b, 1:i64 break :l } } } return",
+     "write $b, 1:i64", "$b has the same target as $c, which is being built now"),
+    ("local @a: i64[>..] build init @a as $a { } build append @a as $b { call keep() with @a !1 } return", "call keep() with @a !1",
+     "@a is handed over in a region that builds in it"),
+    ("local @a: i64[>..] build init @a as $a { build init @a as $b { } call keep() with @a !1 } return", "call keep() with @a !1",
+     "@a is handed over in a region that builds in it"),
+    ("fn f(%r: i64[>..]&) { build assign %r.* as $b { print as $t { render $t, %r } } return }", "render $t, %r",
+     "it uses the array that is being assigned to"),
+    # Defers, where they run.
+    ("local @a: i64[>..] build init @a as $a { } build append @a as $b { defer { push @a, 1:i64 } write $b, 1:i64 } return",
+     "push @a, 1:i64", "it may change the length of an array while elements are being built behind it"),
+    ("local @a: i64[>..] build init @a as $a { } block :l { build append @a as $b { defer { push @a, 1:i64 } if true { "
+     "write $b, 1:i64 break :l } } } return",
+     "push @a, 1:i64", "it may change the length of an array while elements are being built behind it"),
+    ("local @a: i64[>..] build init @a as $a { } scope { defer { %n = len @a } call keep() with @a !1 } return", "%n = len @a",
+     "@a was handed over"),
+    ("local @a: i64[>..] build init @a as $a { } scope { defer { call keep() with @a !1 } } %n = len @a return", "%n = len @a",
+     "@a was handed over"),
+    ("local @a: i64 defer { %v = load @a } if true { return } store @a, 1:i64 return", "%v = load @a",
+     "@a has no contents yet"),
+    ("local @a: i64 loop :l { scope { defer { %v = load @a } if true { break :l } else { store @a, 1:i64 } } } return", "%v = load @a",
+     "@a has contents only on some of the ways here"),
+    # Only a local is built where it is.
+    ("fn f() with @a: i64[2] { build init @a as $a { write $a, 1:i64 write $a, 2:i64 } return }", "build init @a as $a", "@a is not a local of f"),
+    ("fn f() with own @a: i64[>..] { build init @a as $a { } return }", "build init @a as $a", "@a is not a local of f"),
+    # Nothing to return from.
+    ("fn main() { return from f } fn f() { return }", "return from f", "it may return from f, which is not running"),
+    ("fn main() { call g() !1 return } fn g() { call h() !1 return } fn h() { return from f } fn f() { return }", "call g() !1",
+     "it may return from f, which is not running"),
+    # Contents that nothing gives: a function builds only its own locals.
+    ("local @a: i64[>..] call look() with @a !1 return", "call look() with @a !1", "@a has no contents yet"),
+    ("local @a: i64[>..] build init @a as $a { call look() with @a !1 } return", "call look() with @a !1", "@a has no contents yet"),
+    # The outer region, when one in it has taken its place.
+    ("local @a: i64[>..] block :l { build init @a as $a { build init @a as $b { } write $a, 1:i64 break :l } } return", "write $a, 1:i64",
+     "a region in that of $a has taken its place"),
+    ("local @a: i64[>..] build init @a as $i { } block :l { build assign @a as $a { build assign @a as $b { } call list() into $a !1 break :l } } return",
+     "call list() into $a !1", "a region in that of $a has taken its place"),
+    # What can be reached.
+    ("unreachable", "unreachable", "it can be reached"),
+    ("loop :l { break :l } unreachable", "unreachable", "it can be reached"),
+    ("if true { return } unreachable", "unreachable", "it can be reached"),
+    ("call never() !1 if true { return } unreachable", "unreachable", "it can be reached"),
+    # Results.
+    ("fn f() -> i64[>..] { return { build result 0 as $a { } defer { build result 0 as $b { } } } }", "build result 0 as $b",
+     "there is no return around it in the defer"),
+    ("local @a: i64[>..] build init @a as $a { } block :l { build init @a as $b { break :l } } return", "build init @a as $b", "@a has contents already"),
+    ("fn f() -> i64[>..] { return { } }", "return", "result 0 of f is not built"),
+    ("fn f() -> i64[>..] { return { if true { build result 0 as $r { } } } }", "return",
+     "result 0 of f is built only on some of the ways here"),
+    ("fn f() -> i64[>..] { return { build result 0 as $r { } build result 0 as $s { } } }", "build result 0 as $s",
+     "result 0 has been built already"),
+    ("fn f() -> i64[>..] { return { if true { build result 0 as $r { } } build result 0 as $s { } } }", "build result 0 as $s",
+     "result 0 has been built already, on some of the ways here"),
+    ("return from both { produce 1:i64 }", "return from both", "result 0 of both is not built"),
+]
+
+RIGHT = [
+    # As deep as it may be.
+    "scope { " * 999 + "}" * 999 + " return",
+    # A `return from` that goes to main, or that main's calls find.
+    "fn main() { call f() !1 return } fn f() { call g() !1 call h() !1 return } fn g() { return from f } fn h() { return from main }",
+    # One array is handed over while another is built.
+    "local @a: i64[>..] build init @a as $a { } local @b: i64[>..] build init @b as $b { call keep() with @a !1 } "
+    "build append @b as $c { local @d: i64[>..] build init @d as $d { } call keep() with @d !1 } return",
+    # A `return from` that ends within the call.
+    "fn f() { defer { call g() !1 } return } fn g() { call h() !1 return } fn h() { call back() !1 return } fn back() { return from h }",
+    "fn f() { defer { call g() !1 } return } fn g() { call back() !1 return } fn back() { return from back }",
+    # What is never reached, in a loop.
+    "loop { } loop { local @a: i64[>..] build init @a as $a { } defer { push @a, 1:i64 } } unreachable",
+    # A second region for the same target, on the way out of the first.
+    "local @a: i64[>..] block :l { build init @a as $a { write $a, 1:i64 if true { build init @a as $b { } break :l } } } "
+    "%n = len @a return",
+    "local @a: i64[>..] build init @a as $a { } block :l { build assign @a as $b { if true { build assign @a as $c { } "
+    "break :l } } } %n = len @a return",
+    "fn f() -> i64[>..] { return { block :l { build result 0 as $a { if true { build result 0 as $b { } break :l } } } } }",
+    "fn f() -> i64[>..] { return { build result 0 as $a { if true { return { build result 0 as $b { } } } } } }",
+    "fn f() -> i64[>..], i64 { return { build result 0 as $a { if true { return from two, 1:i64, true } } produce 1:i64 } }",
+    # A value for the outer return, taken past an inner one.
+    "fn f() -> i64[>..] { return { block :b { build result 0 as $a { if true { build result 0 as $b { block :c { return { "
+    "build result 0 as $d { call list() into $b !1 break :c } } } } break :b } } } } }",
+    "fn f() { return from both { if true { build result 0 as $a { } } else { build result 0 as $b { } } produce 1:i64 } }",
+    "local @a: i64[>..] build init @a as $a { } local @b: i64[>..] build init @b as $b { } build append @b as $c { "
+    "build assign @a as $d { } push @b, 1:i64 } return",
+    # An append's array changes until something is built, or once it is not any more.
+    "local @a: i64[>..] build init @a as $a { } scope { defer { push @a, 1:i64 } build append @a as $b { write $b, 1:i64 } } return",
+    "local @a: i64[>..] build init @a as $a { } defer { push @a, 1:i64 } build append @a as $b { write $b, 1:i64 return } return",
+    "local @a: i64[>..] build init @a as $a { } build append @a as $b { push @a, 1:i64 call list() into $b !1 } return",
+    "local @a: i64[>..] build init @a as $a { } build append @a as $b { %n = len @a write $b, %n %m = len @a } return",
+    # Contents, given on every way here.
+    "local @a: i64 if true { store @a, 1:i64 } else { store @a, 2:i64 } %v = load @a return",
+    "local @a: i64 if true { store @a, 1:i64 } else { return } %v = load @a return",
+    "local @a: i64 loop :l { store @a, 1:i64 break :l } %v = load @a return",
+    "local @a: i64 loop :l { if true { store @a, 1:i64 break :l } } %v = load @a return",
+    "local @a: i64 %b = block :l -> bool { if true { store @a, 1:i64 break :l, true } store @a, 2:i64 produce false } "
+    "%v = load @a return",
+    "local @a: i64 %b = if true -> bool { store @a, 1:i64 produce true } else { call never() !1 unreachable } %v = load @a return",
+    "count %i = 0:i64, 2:i64 { local @a: i64[>..] build init @a as $a { } call keep() with @a !1 } return",
+    # A function that captures a variable may be what gives it its value.
+    "local @a: i64 call hold() with @a !1 %v = load @a return",
+    "local @a: i64 if true { store @a, 1:i64 } call hold() with @a !1 call hold() with @a !1 %v = load @a return",
+    "local @a: i64[2] if true { call hold2() with @a !1 } build init @a as $a { write $a, 1:i64 write $a, 2:i64 } return",
+    "fn f(%v: i64[2]) with @a: i64[2] { store @a, %v %w = load @a return }",
+    # An array of a fixed size can be filled in parts.
+    "local @a: i64[2] store @a[0:i64 < 2:i64], 1:i64 %r = ref @a[1:i64 < 2:i64] %s = slice @a, 0:i64, 1:i64, 2:i64 %v = load @a[0:i64 < 2:i64] return",
+    # A return from in a called function that it ends in, and one after which the defer is right.
+    "fn f() { defer { call g() !1 } return } fn g() { call h() !1 return } fn h() { return from g }",
+    "fn f() { local @x: i64 defer { %v = load @x } store @x, 1:i64 call g() !1 return } fn g() { return from f }",
+    # A defer that runs where @a has contents, and where it has none, and has no need of it.
+    "local @a: i64 block :b { defer { count %i = 0:i64, 1:i64 { } } if true { return } store @a, 1:i64 } %v = load @a return",
+    # What is not reached.
+    "call never() !1 unreachable",
+    "loop { } unreachable",
+    "scope { call never() !1 unreachable } unreachable",
+    "defer { exit 1:i64 } if true { return } else { print as $t { return } } unreachable",
+    # Regions for different results.
+    "fn f() -> i64[>..], i64[>..] { return { build result 0 as $a { build result 1 as $b { write $a, 1:i64 } } } }",
+    # What is never reached needs no contents.
+    "local @a: i64 loop :l { } %v = load @a return",
+    "%v = loop :l -> i64 { if true { continue :l } break :l, 1:i64 } return",
+    # A defer finds what is there when it is written, and what it does itself.
+    "local @a: i64 defer { store @a, 1:i64 %v = load @a } store @a, 2:i64 return",
+    "local @a: i64 defer { %v = load @a } store @a, 1:i64 return",
+    "local @a: i64 scope { defer { store @a, 1:i64 } } store @a, 2:i64 %v = load @a return",
+    "loop :l { defer { loop :m { break :m } } break :l } return",
+    'local @a: i64[>..] build init @a as $a { } scope { defer { %n = len @a } defer { abort "x" !1 } call keep() with @a !1 } return',
+    # Values of a region that has only one way on.
+    "print as $t { scope { %a = add 1:u8, 1:u8 } } %b = add %a, 1:u8 return",
+    "local @a: i64[2] build init @a as $a { %v = add 1:u8, 1:u8 write $a, 1:i64 write $a, 2:i64 } %b = add %v, 1:u8 return",
+    # Paths.
+    "fn f() with @r: i64[2]& { for ref %x in @r.* { } return }",
+    "fn f() with @s: i64[:] { for ref %x, %i in @s { } return }",
+    "fn f(%r: i64[>..]&[2]&) { for %x in %r.*[1:i64 < 2:i64].* { } return }",
+    "fn f(%r: i64[>..]&[>..]&) { for %x in %r.*[1:i64 < 2:i64].* { } return }",
+    "fn f() with @s: i64[:] { for %x in @s { } return }",
+    "fn f() with @r: i64[:][2]& { for %x in @r.*[1:i64 < 2:i64] { } return }",
+    # What cannot abort needs no position.
+    "%a = add 1:u8, 1:u8 %b = conv i64, %a %c = conv i16, %a %d = mod %b, %b %e = shl %b, %a return",
+    # Deep nesting must not take long, and the innermost loop still has to be gone
+    # through again.
+    "".join(f"local @a{i}: i64 loop :l{i} {{ " for i in range(60))
+    + "".join(f"store @a{i}, 1:i64 if true {{ break :l{i} }} }}" for i in reversed(range(60))) + " return",
+    "".join(f"local @a{i}: i64 loop :l{i} {{ store @a{i}, 1:i64 " for i in range(60)) + "}" * 60 + " return",
+    "fn f(%c: bool) { " + "".join(f"block :b{i} {{ defer {{ " for i in range(60)) + "".join(f"}} if %c {{ break :b{i} }} }}" for i in reversed(range(60)))
+    + " return }",
+    "".join("defer { " for _ in range(60)) + "}" * 60 + " return",
+]
