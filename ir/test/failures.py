@@ -92,4 +92,10 @@ PROGRAMS += [
     "fn f(k: i64) {\n    let x: u8 = 1 <<\n        k;\n    print(x);\n}\nfn main() { f(7); f(9); }\n",
     "fn f(k: i64) {\n    let x: i64 = (1 << k) +\n        (3 << k);\n    print(x);\n}\nfn main() { f(7); f(62); }\n",
     "fn f(a: i32) {\n    let x: i64 =\n        a *\n        a;\n    print(x);\n}\nfn main() { f(7); f(70000); }\n",
+    # The index is checked again for each element, as the array can be another one.
+    "fn main() {\n    var c: i64[2][>..] = [[1, 2], [3, 4]]; var d: i64[2][>..] = [[5, 6]];\n    var r .= c; let i = c.len - 1;\n"
+    "    for x in r[i] { print(x); r .= d; }\n}\n",
+    "fn main() { var n: u64 = 18446744073709551615; exit(n); }\n",
+    # A message that looks like the compiler's.
+    "fn main() { abort(\"a.goose:1: error: no\"); }\n",
 ]

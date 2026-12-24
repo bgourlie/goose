@@ -44,6 +44,8 @@ struct Translator {
         Capture(sf->specs[0]);
         Declare(sf->specs[0], sf->line);
         for (size_t i = 0; i < made.size(); i++) Define(made[i], (int)i);
+        // C can call it as well, with anything.
+        for (auto f : ast.functions) if (f->isexport) throw NotCovered { "an exported function", f->line };
         vector<int> depth;
         for (auto &t : m.types) depth.push_back(t.sub < 0 ? 0 : depth[t.sub] + 1);
         for (auto d : depth) if (d > MAXDEPTH) throw NotCovered { "types nested this deeply", sf->line };
@@ -719,8 +721,15 @@ private:
     }
     template<typename F, typename G> Val Either(Val c, F yes, G no, Line l) {
         auto o = Start(OP_IF, { c }, l);
-        o.blocks.push_back(In([&] { End(OP_PRODUCE, { yes() }, l); }));
-        o.blocks.push_back(In([&] { End(OP_PRODUCE, { no() }, l); }));
+        auto Side = [&](auto side) {
+            o.blocks.push_back(In([&] {
+                Val v;
+                InScope([&] { v = side(); }, l);
+                End(OP_PRODUCE, { v }, l);
+            }));
+        };
+        Side(yes);
+        Side(no);
         return Put(std::move(o), true, m.Bool(), l);
     }
 
@@ -1028,7 +1037,9 @@ private:
             // a function that it calls or a defer. And the exit that gives a result
             // can be in a return that has one of its own. (An exit found here may
             // give something else, and then this is a copy more than it takes.)
-            auto id = Temporary(want.type);
+            // An i64[2] stays one: a T[>..] has a data stack, which no function
+            // may hold when it calls itself.
+            auto id = Temporary(Gives(n));
             Construct(n, Init(id));
             Region(want, [&](int sink) { Do(OP_COPY, { SinkRef { sink }, Spot(id) }, l); }, l);
         } else {
@@ -1227,13 +1238,20 @@ private:
     }
 
     // What an arm, a tail or a break gives. A block needs no scope of its own: it
-    // ends where the HIR block does that it is in.
+    // ends where the HIR block does that it is in. Its temporaries end here, and
+    // not with the statement around it, which may still call this function.
     Val Branch(Node *n, const Want &want) {
         if (auto b = Is<goose::Block>(n)) return Contents(b, want);
-        if (want.kind == Want::VALUE) return Value(n, want.type);
-        if (want.kind) Into(n, want);
-        else Statement(n);
-        return {};
+        if (!want.kind) {
+            Statement(n);
+            return {};
+        }
+        Val v;
+        InScope([&] {
+            if (want.kind == Want::VALUE) v = Value(n, want.type);
+            else Into(n, want);
+        }, n->line);
+        return v;
     }
 
     // The same, as the end of a block that it is the value of.

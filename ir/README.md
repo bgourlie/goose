@@ -20,10 +20,30 @@ cmake --build build --target goose goose-ir goose-ir-shape
 build/ir/goose-ir print ir/test/programs/receiver_push.hir     # --types adds types
 build/ir/goose-ir verify ir/test/programs/receiver_push.hir    # says what is wrong
 build/ir/goose-ir run ir/test/programs/receiver_push.hir       # does what the program does
-build/ir/goose-ir print --debug samples/07_sieve.goose         # the same with a Goose program
+build/ir/goose-ir print --debug ir/test/goose/forms.goose      # the same with a Goose program
 python ir/test/run.py --goose-ir build/ir/goose-ir
 python ir/test/compare.py --goose-ir build/ir/goose-ir --goose build/goose    # every test, both ways
+python ir/test/compare.py --goose-ir build/ir/goose-ir --goose build/goose --random 2000 --seed 1
 ```
+
+The last one makes up programs. With `-O 2`, `compare.py` lets the compiler inline.
+Nothing runs these tests by itself yet, not even CI, so they have to be run by hand
+after a change to the compiler.
+
+A test goes where it fits first:
+
+| In [test/](test) | |
+|---|---|
+| `goose/*.goose`, [failures.py](test/failures.py) | Goose programs that have to do the same both ways: the first by topic, the second small ones that fail |
+| `goose/*.hir` | the HIR that the translator has to make of the program beside it |
+| [covered.txt](test/covered.txt) | the programs in the compiler's own tests and samples that have to be covered |
+| [randoms.py](test/randoms.py) | writes random programs |
+| `WRONG` in [run.py](test/run.py) | programs that the compiler itself gets wrong, with what is right |
+| [runs.py](test/runs.py) | small HIR programs, with what they do |
+| [wrong.py](test/wrong.py) | HIR that the verifier has to refuse, or to accept |
+| `programs/*.hir` | longer HIR programs written by hand, with what they print in `.out`, and most as a `.goose` that does the same. Every operation that `goose-ir ops` lists has to occur in them |
+| [types.hir](test/types.hir) | what `goose-ir print --types` has to give |
+| [shape.cpp](test/shape.cpp) | modules that cannot be written as text, and random ones |
 
 It covers part of the language so far: integers and booleans, locals, control
 flow, calls and captured variables, references and slices, fixed-size arrays and
@@ -36,7 +56,8 @@ The translator covers all of that, with blocks that are passed to functions,
 `assert`, `abort` and `exit`. A program with anything else is given up as a
 whole, with what was in the way after `not covered: `. What a program neither
 uses nor needs to run is left out, whatever it is: a function that is never
-called, or a `1.5` as a statement.
+called, or a `1.5` as a statement. An exported function counts as used, and is not
+covered.
 
 ## A module
 
@@ -400,7 +421,7 @@ print as $t {
 ends. An exit out of it writes nothing. Each `render` adds the text of a
 value, of what is at a place of any type, or a constant, as it is at that
 moment: in `print(a, " ", grow())`, a push in `grow` comes too late to show. The
-text is that of [spec §3.7](../docs/goose_spec.md#37-text): a reference shows
+text is that of [spec §3.7](../docs/goose_spec.md#37-strings): a reference shows
 what it refers to, and an array of `u8` its bytes, or a quoted text where it is
 an element.
 
@@ -450,7 +471,7 @@ its two results and then leaves the outer one, whose `[1]` goes with it.
 | `defer { … }` | Runs the block when the block that the `defer` is in is left. No exit may leave it, `return … from` in a function it calls included. (One that goes no further than a function called there does not leave it. Goose has a rule against that too, but HIR has no need of one.) It may end the program. |
 | `abort "text"`, `abort %s` | The text of an abort may be a slice of `u8`. |
 | `exit %c` | Ends the program with that code. |
-| `unreachable` | Ends a block whose end is not reached. It is needed right after a call that never returns, and after an operation whose blocks are all left by exits, or end in an `unreachable` themselves, unless that is a `defer`, which only runs later. It may not be reached: but for the call, the text has to show that. |
+| `unreachable` | Ends a block whose end is not reached. That is so after a `loop` that no `break` leaves, and after an `if` with both branches, a `scope`, a `block` or another operation that always runs its block, if nothing in it gets to the end or to a `break` out of it. (Not after a `defer`, whose block only runs later.) Nor is it reached if there is a call before it that never returns. The text does not show that, so it is believed right after any call. Anywhere else an `unreachable` is refused. |
 
 `produce`, `break`, `continue`, `abort`, `exit`, `unreachable` and the returns
 **end their block**: nothing follows them. A function's body ends in one of
@@ -517,7 +538,7 @@ where references may lead.
 | `r = v`, `r .= x`, `r .== s` | A `store` through the reference that was in `r` before `v` was evaluated, one of a reference in `r`, and an `eq` of two references. |
 | `f(x)`, `f(a)`, where a reference or a slice is wanted | `ref @x`, and `slice @a, 0, %n, %n`, each when its turn comes. |
 | `"text"`, where a slice is wanted | `text`. Where it is the contents of an array, that is copied. |
-| a global that is an integer or boolean constant | An immediate, in the type that is wanted where it is used. |
+| a global that is an integer constant, or a `let` that is `true` or `false` | An immediate, in the type that is wanted where it is used. |
 | `x += v` | `x` is loaded, `v` is computed, and then the sum is stored. |
 | `a / b`, `a % b` | `check.divisor` comes first, even if `b` is a constant. |
 | a call that never returns | `unreachable` follows. The rest of the block is left out, as it is after any other exit. |

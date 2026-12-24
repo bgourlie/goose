@@ -28,6 +28,7 @@
 - [9. The first users](#9-the-first-users)
 - [10. Order of work](#10-order-of-work)
   - [10.1 Where the code lives](#101-where-the-code-lives)
+  - [10.2 What stage 1 leaves open](#102-what-stage-1-leaves-open)
 - [11. How to tell whether it works](#11-how-to-tell-whether-it-works)
 - [12. Costs and risks](#12-costs-and-risks)
 - [13. Alternatives](#13-alternatives)
@@ -38,10 +39,9 @@
 
 </details>
 
-This is a proposal, written in December 2026. Its first stage is being built in
+This is a proposal, written in December 2026. Its first stage is built, in
 [ir/](../../ir). [The HIR reference](../../ir/README.md) says what HIR consists of
-now, and what each operation means. Only the MIR syntax here is still a
-placeholder.
+now, and what each operation means. The MIR syntax here is still a placeholder.
 
 ## 0. Summary
 
@@ -202,9 +202,10 @@ Three consequences:
   compilation would need HIR that stands alone.
 * **The same translation can serve the old pipeline.** The optimizer and BCE
   rewrite the tree in place and add marks to it, so the translation can also
-  accept a tree they have processed, if it handles `InlineBlock` and drops the
-  checks BCE removed. The first C output can use that. It is a temporary entry
-  point and should not shape HIR's rules.
+  accept a tree they have processed, if it handles `InlineBlock` and marks the
+  checks that BCE removed ([10.2](#102-what-stage-1-leaves-open)). The first C
+  output can use that. It is a temporary entry point and should not shape HIR's
+  rules.
 
 ### 4.2 Control flow and values
 
@@ -752,9 +753,9 @@ branches with a constant condition is a smaller step to take first.
 that `goose` itself does not change ([10.1](#101-where-the-code-lives)).
 
 * Features: integers and booleans, locals, control flow, calls and captured
-  variables, references and slices, fixed-size arrays, grow-only arrays of
-  fixed-size elements (returning them included), whole assignment, `defer`,
-  `return … from`, and `print` of these with constant strings.
+  variables, references and slices, fixed-size arrays, grow-only and grow-shrink
+  arrays of fixed-size elements (returning them included), whole assignment,
+  `defer`, `return … from`, and `print` of these with constant strings.
 * Roots are those already on the tree: of variables, parameters and results.
   Roots on temporaries come later, with the first pass that needs them.
 * The text form can be read back in. Tests with deliberately wrong IR need it.
@@ -764,9 +765,10 @@ that `goose` itself does not change ([10.1](#101-where-the-code-lives)).
   compiled program's, in debug and release builds. A debug build's overflow
   aborts are compared at `-O0`, since the optimizer may regroup sums.
 
-By a rough text search, about 100 of the 1,140 test programs that should
-compile use only these features, and one of the benchmarks. That is enough to
-test the design, and not enough to judge speed.
+Of the 1,092 programs in `test/` and `samples/` that compile, 117 use only these
+features, and so do 4 of the 32 in `bench/goose/`. That is enough to test the
+design, and not enough to judge speed. What is in the way of the others is a
+struct first (394 programs) or a global variable (251).
 
 **Stage 2: MIR and C for the same features**, function by function, with
 today's generator for the rest. The interpreter now runs after each lowering
@@ -806,8 +808,7 @@ as long as it can. In stage 1 that means entirely, apart from one line in
   tests and a small `goose-ir` program.
 * **The program reuses the compiler by including it.** It includes `main.cpp`
   with its `main` renamed, as `test/lsp_server.cpp` does for the language
-  server's tests, and then calls the parser and checker itself. A throwaway
-  version read the milestone tests this way, before the optimizer, without a
+  server's tests, and then calls the parser and checker itself. That took no
   change to any existing file.
 * **No new methods on tree nodes.** The checker, optimizer and codegen each
   declare theirs on every node type in `ast.h`. The translator tests a node's
@@ -828,6 +829,83 @@ Two costs come with this. Rules that live inside codegen, such as evaluation
 order, are stated a second time rather than shared. And a change on master can
 still break the IR without a merge conflict: a renamed field stops it
 compiling, but a change of meaning shows only in the comparison.
+
+### 10.2 What stage 1 leaves open
+
+The 117 programs do the same both ways, in debug and in release builds, but for
+one that is too large for the interpreter. The comparison was of more use on
+programs written or generated for it. `WRONG` in [run.py](../../ir/test/run.py)
+has 29 that the compiler itself gets wrong, most of which were found that way.
+
+Stage 2 has these to add or to settle first:
+
+* **Functions without a body.** A program is translated as a whole or not at all.
+  To print one function at a time, HIR has to call functions that only today's
+  generator knows, and such a declaration has to say where a `return … from` in
+  the function can go: the verifier finds that out from the bodies. Both kinds of
+  function have to call each other, and return through each other.
+* **What belongs to what in the tree.** A function in HIR has values first, and
+  then the storage that it is handed, with what it captures. It does not say in
+  which order these were declared, nor which specialization the function is, or
+  which variable its storage. The calling convention needs all of that.
+* **Exported functions.** C can call them too. The generator needs to know which
+  they are, and what a parameter leads to is then not known for every call. A
+  program that has one is not covered.
+* **Large arrays of a fixed size.** In HIR they are values like any other: `b = a`
+  loads all of `a` as one value and stores it. Today's generator keeps one of more
+  than 4,096 bytes on a data stack, unless it is in a recursion, and passes one of
+  more than 256 by pointer, or lends it if nobody changes it (`IsLargeFixed`,
+  `LargeFixedOnStack`, `PtrAbi`, `ParamUnwritten`). The lowering has to say where
+  such a value is, and until when. Both sides of a call have to agree on it.
+* **Copies that the source did not ask for.** HIR copies a returned local into the
+  result, whether the source says `copy` or not
+  ([question 8](#15-open-questions)). And what an `if`, a `match` or a block gives
+  is built in a temporary first if it is appended to an array, or if it is a
+  result and a `break` in it can leave another `return`. The spec allows some of
+  these copies: of a local where different ones are returned, for example
+  ([§7.3](../goose_spec.md#73-return-values-and-result-placement)). But an array
+  that can grow has to be built in place if it is new, also in a branch
+  ([§4.3](../goose_spec.md#43-the-in-place-construction-guarantee)). Comparing
+  output does not show a copy too many, so this needs tests of where things are
+  built.
+* **Temporaries during a recursion.** Such a temporary can also be on a data stack
+  while the function calls itself, which [section 7](#7-the-verifiers) forbids to
+  MIR. That is so with a `break` as above, and in
+  `out.append(block { defer walk(out, n - 1); copy(out) })`. Building in place
+  settles both, but not for a program that grows the array meanwhile, as this one
+  does. The spec forbids that ([§4.2](../goose_spec.md#42-construction-contexts)),
+  and the checker does not notice it in a `defer`.
+* **Roots to rely on.** What is computed on the way has none
+  ([4.6](#46-roots)). Of those that there are, the checker gets some wrong, and has
+  two parameters lead to different arrays when both lead to the same one. Four
+  programs in `WRONG` show that. A pass that relies on them, to keep the length of
+  an array in a register for example, gets such programs wrong as today's
+  generator does. The checker should be put right first.
+* **When a temporary takes its place on a data stack.** HIR declares a
+  statement's temporaries at its start. If their room were taken there, a
+  recursive call in the statement would seem to hold a stack that it does not
+  hold yet.
+* **Values that go on after a block.** Storage ends with its `scope`, `print` or
+  `build`, but a value computed there can be used later. A block in C ends both.
+* **Returns from other functions during a `defer`.** HIR allows one that is caught
+  within a call that the `defer` makes. Goose does not
+  ([spec §6.6](../goose_spec.md#66-defer)), since another may be under way and
+  there is one variable for both. Either HIR forbids it too, or the lowering
+  provides for it.
+* **Effects** ([4.7](#47-effects)). The verifier and the interpreter each have
+  their own knowledge of what an operation does. That has to be in one place,
+  with a summary for each call, before several passes need it.
+* **Positions** have a file and a line, but not the calls that something was
+  inlined through ([4.8](#48-exact-operations-stable-identities)). Nothing is
+  inlined yet.
+* **Bytes** ([4.9](#49-storage-and-references)). The interpreter keeps values in
+  cells, and what is being built apart from everything else. So it can notice
+  neither two arrays in the same room nor a wrong layout. After the steps to MIR
+  it has to.
+* **Which tree to start from.** The translator takes the checked tree. The
+  optimized one has more to take in: inlined blocks, captures under other names,
+  and bounds checks that were removed. Those should stay in HIR as assertions, so
+  that the interpreter tests their removal.
 
 ## 11. How to tell whether it works
 
@@ -972,8 +1050,9 @@ generation.
    result", for those locals where that is known to hold.
 9. **Who keeps the translation up to date** as the language changes, and should
    the interpreter comparison block a merge? Skipping programs with unknown
-   features keeps new work from breaking it, but coverage would then fall
-   without anyone noticing.
+   features keeps new work from breaking it. `compare.py` has a list of
+   the programs that are covered, and fails if one no longer is. But new features
+   stay uncovered without a word, and nothing runs these tests by itself yet.
 
 ## Appendix A: draft operations
 

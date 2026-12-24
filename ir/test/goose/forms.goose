@@ -39,6 +39,9 @@ fn arrays(n: i64, xs: i64[>..]) -> i64[>..] {
     var ys: i64[>..] = [n; 3];
     ys.push(b[n]);
     ys.append(if n > 0 { copy(xs) } else { grown(2) });
+    ys.append(block { [n, b[0]] });
+    // What a branch makes ends with it, and not with the statement.
+    print((if n > 0 { grown(2).len } else { 0 }) + grown(3).len, n > 0 && grown(4).len > 0);
     ys = block { if n == 5 { break [5]; } [n, 4] };
     if ys == b { ys.resize(n, 0); }
     for y, i in ys { print(y, i); }

@@ -150,7 +150,8 @@ fn large<F>() -> u64 { F() }
 fn given<F>(xs: i64[>..]&) { defer print(xs); xs = F(); print(F()); }
 fn counted<F>() { F(apply(1) { it }, apply(2) { it }); }
 fn adapted(n: i64) {
-    print(narrow() { ~4 }, " ", narrow() { ~4 / 2 }, " ", narrow() { { 5 } }, " ", narrow() { if n > 1 { 5 } else { 6 } });
+    let u = narrow() { ~4 }; let v = narrow() { ~4 / 2 };
+    print(u, " ", v, " ", narrow() { { 5 } }, " ", narrow() { if n > 1 { 5 } else { 6 } });
     print(narrow() { block { if n > 1 { break 9; } 8 } }, narrow() { match n { 1 => 3, _ => 4 } });
     others() { -5 }
     print(large() { ~4 }, " ", large() { ~4 / 2 });
@@ -168,8 +169,14 @@ fn part2(s: i64[:]) { print(s); }
 // What a function captures for one that is called by one that it calls.
 fn chain() { var x = 1; fn c() { x++; } fn b() { c(); } fn a() { b(); } a(); print(x); }
 
+fn ordered(n: i64) -> i64, i64 {
+    fn leave() { return ({ print("first"); n }), ({ print("second"); n + 1 }) from ordered; }
+    defer print("ordered");
+    leave();
+}
+
 fn main() {
-    chain();
+    chain(); let o, o2 = ordered(4); print(o, o2);
     for n in 1..4 { adapted(n); }
     for n in 0..4 { print(ways(n)); }
     for n in 0..3 { print(seen(n)); }

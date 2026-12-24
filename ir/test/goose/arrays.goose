@@ -213,7 +213,21 @@ fn order() {
     zs.append(block { zs = [5, if n > 1 { break [8]; } else { 6 }]; [4] }); print(zs);
 }
 
+// What a block gives is appended once it has been left, but no array that can grow
+// may be held while a function calls itself.
+recursive fn walk(out: i64[>..]&, n: i64) -> i64 {
+    if n == 0 { return 0; }
+    out.append(block { [n, walk(out, n - 1)] });
+    return (if n > 1 { made(n).len } else { 0 }) + walk(out, 0) + n * 10;
+}
+fn made(n: i64) -> i64[>..] { return [n, n]; }
+fn nested(n: i64) {
+    let a = [[n, 7], [5, n]]; let b = [[1, 2], [3, 4]];
+    print(a - b, 2 * a, a * 2, -b, b / [[1, 1], [2, 2]]);
+}
+
 fn main() {
+    var out: i64[>..] = []; print(walk(out, 3), " ", out); nested(3);
     fixed();
     arithmetic(2);
     equality(2);

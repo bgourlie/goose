@@ -163,6 +163,7 @@ ERRORS = [
 
 # Programs that there is no HIR for: exit code, and what is said.
 WITHOUT = [
+    ("export \"c_f\" fn f() { }\nfn main() { }", 4, "not covered: a.goose:1: an exported function\n"),
     ("fn main() {\n    print(x);\n}", 1, "a.goose:2: error: unknown identifier: x\n"),
     ("fn f() {}", 1, "program needs exactly one global fn main()\n"),
     ("fn main() {\n    let x = 1.5;\n}", 4, "not covered: a.goose:2: a float\n"),
@@ -202,8 +203,6 @@ WRONG = [
     ("var k = 0; let v: i64[>..] = loop { k++; break [k, if k < 3 { continue; } else { 99 }]; }; print(v);", "[3, 99]\n"),
     # A `for` over an element, where the array is another one in the next iteration.
     ("var c = [[1, 2], [3, 4]]; var d = [[5, 6], [7, 8]]; var t = c[..]; for x in t[0] { print(x); t = d[..]; }", "1\n6\n"),
-    ("var c: i64[2][>..] = [[1, 2], [3, 4]]; var d: i64[2][>..] = [[5, 6]]; var r .= c; let i = c.len - 1;\n"
-     "for x in r[i] { print(x); r .= d; }", "3\n", 1, "goose runtime error: index 1 out of bounds (length 1) (a.goose:2)\n"),
     # The same by reference, where what leads to the element is not known to lead into the other array.
     ("var a = [1, 2]; var b = [3, 4]; var s = a[..]; var r .= a[0]; for &x in s { r .= x; s = b[..]; } print(r);", "",
      2, "mistake: in main, a.goose:1: store @r, %x !1: what goes into @r leads into @b, which its roots do not say\n"),
@@ -246,9 +245,12 @@ WRONG = [
     # A slice whose bounds are not checked,
     ("var a: i64[>..] = [1, 2, 3]; var k = 0; let s = a[^1..k]; print(s.len);", "",
      1, "goose runtime error: slice bounds out of range (a.goose:1)\n"),
+    ("fn f(a: i64[:], q: u8) { let s = a[q..^1]; print(s.len); } f([], 1);", "", 1, "goose runtime error: slice bounds out of range (a.goose:1)\n"),
     ("var a = [1, 2]; var i = 3; let r .= i; print(a[i..].len);", "", 1, "goose runtime error: slice bounds out of range (a.goose:1)\n"),
     # and one of an array that has ended.
     ("var a = [1, 2]; let s = (a + a)[..]; print(s);", "", 2, "mistake: in main, a.goose:1: store @s, %v#4 !1: the storage that it refers to has ended\n"),
+    # What a block gives goes to another type, which is lost with -O1 and -O2.
+    ("fn narrow<F>() -> u8 { F() } print(narrow() { ~4 });", "251\n"),
 ]
 
 
@@ -272,8 +274,11 @@ def main():
 
     def ir(*args, text=None, cwd=None):
         # Bytes, so that Windows changes no line ends.
-        r = subprocess.run([exe, *args], input=text.encode() if text is not None else None,
-                           capture_output=True, timeout=60, cwd=cwd)
+        try:
+            r = subprocess.run([exe, *args], input=text.encode() if text is not None else None,
+                               capture_output=True, timeout=60, cwd=cwd)
+        except subprocess.TimeoutExpired:
+            return None, "", "it does not end"
         return r.returncode, r.stdout.decode().replace("\r\n", "\n"), r.stderr.decode().replace("\r\n", "\n")
 
     def program(path):
