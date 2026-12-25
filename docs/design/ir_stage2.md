@@ -5,7 +5,7 @@ the work goes, what each has to show, and when to stop. Each step still gets a s
 of its own before it is built. If one finds that this plan has to change, it is changed
 here in the same commit.
 
-**Where it is:** steps 1 to 8 are done, without 8b.
+**Where it is:** steps 1 to 8b are done.
 
 ## 1. What it is for
 
@@ -367,13 +367,32 @@ What the steps before leave to this one:
   result goes, and also when its count is stored.
 
 **8b. Arrays of a fixed size in calls.**
-This was part of step 5, but it is about copies, and not about data stacks. It waits until
-after step 8, since only a few functions are left out for it. Arrays over 4,096 bytes can
-be passed and returned then, and those over 256 are copied less often: a parameter that is
-only read is read where the caller has it, and what a call needs last is handed on itself.
-After step 3, a recursion with such arrays gets only a quarter as deep as today, or a
-hundredth if it only reads them, and calls that hand them on take longer. So this has to be
-done before the C from the IR could be the default.
+This was part of step 5, but it is about copies, and not about data stacks. After step 3,
+an array of more than 256 bytes was copied up to three times for each call. A recursion with
+such arrays got only a quarter as deep as with today's generator, or a hundredth if it only
+read them.
+
+The first plan was to say in HIR's signatures who owns the storage of a parameter or result.
+But only four functions outside the IR's own tests have such arrays and come from the IR. So
+this is done where the C is printed, and HIR and MIR stay as they are: a parameter that is
+only read is read where the caller has it, what a call needs last is handed on itself, and a
+result is written to where it is stored. The C has about as many copies as today's then.
+That the interpreter knows nothing of it is an advantage for the tests.
+*Done when* recursions with such arrays get as deep as today, and the tests count the copies.
+Of eight that were measured, one that does next to nothing else gets a quarter less deep:
+not for a copy, but since each value has a variable of its own, which is for step 10.
+
+What is left out, until there are more functions that need it:
+
+* *Storage in the signature.* Without it, the verifier cannot check who may write where, and
+  every other backend has to find all of this again. It has to be there before a second one
+  is written. It must also say that two parameters are two arrays, since `.==` can tell.
+* Arrays of more than 4,096 bytes as parameters and results. One function outside the IR's
+  tests has them. The other generator puts them on a data stack.
+* A variable that is not needed any more is not handed on to a function that changes it, but
+  copied. The other generator does without that copy.
+* A slice through which nothing can be written also prevents that a variable is handed over
+  without a copy. HIR does not say which slices are `const`.
 
 **9. The other results in their place.**
 What the branches of an `if` or a block give is built where it goes, without a temporary.

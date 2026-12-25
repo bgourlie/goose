@@ -57,6 +57,16 @@ FEWER = {"never.goose": ["given"], "rows.goose": ["rows"], "named.goose": ["eith
 ASIDE = {"exits.goose": ["leave"], "tied.goose": ["main", "build", "first", "second", "last", "before", "calls", "needs"],
          "bringing.goose": ["both", "one", "count", "past", "goes", "either", "single", "beyond", "adds", "logs"],
          "private.goose": ["main", "inner", "inner2", "inner3", "inner4", "outer", "outer2", "outer3", "outer4"]}
+# How often the functions of handed.goose copy an array of 40 numbers.
+COPIES = {"sliced": 1, "makes": 1, "args": 15, "gives": 1, "results": 21, "turns": 1, "two": 3, "byrefs": 1, "keeps": 4, "deep": 1, "leaves": 2, "part": 1, "some": 1,
+          "rows": 11, "large": 3, "quiet": 2, "views": 1, "captured": 1, "calls": 1, "elements": 2, "between": 2, "stored": 8, "own": 2, "ends": 2, "picks": 2, "joins": 2, "either": 1}
+# And how many variables for such an array they have together. More would not be copies, but recursions would not get as deep.
+ROOM = 65
+# With one half of these from the other generator: those that compare, and then those that hand over.
+HALVES = {"identity.goose": ["main,same_as,same_after", "same,as_given,itself,small,members,slices"]}
+# Two of these can tell that two parameters are one array, and two write to what they are handed.
+WITHOUT = [('return x.index_of(y[3], "in another array");', b"in another array"), ('return x.range_index(y[3..5], "in another array");', b"in another array"),
+           ("let s = x.chunk(0, 2); s[2] = 7; return y[2];", b"11\n"), ("let k: i64[3] = [0, 20, 40]; let s = x.chunk_at(k[..], 0); s[2] = 7; return y[2];", b"11\n")]
 # Here the old generator has too few: it builds an array where the result goes that has to be
 # another one.
 MORE = HERE / "mixed" / "counts.goose"
@@ -224,6 +234,22 @@ def written(args, small, file):
             body = re.search(rf"^static \w+ {name}_g\([^\n]*\{{\n.*?^\}}", c.read_text(), re.M | re.S)
             if not body or not re.search(call, body[0]):
                 return f"FAIL {file}\nthe call in {name} is not the last thing that it does"
+    if file.name == "handed.goose":
+        # No output shows a copy. `written` checks that none is missing, and this that none is too many.
+        c = small / "copies.c"
+        goose(args, "all", "-o", c, file)
+        found = copies(c.read_text())
+        if found != COPIES:
+            return f"FAIL {file}\nthese copy as many arrays as they need: {COPIES}\nand not {found}"
+        if (room := len(re.findall(r"^ +a40_i64 \w+;", c.read_text(), re.M))) != ROOM:
+            return f"FAIL {file}\nits functions have {room} variables for an array of 40 numbers, and not {ROOM}"
+        # What HIR does not have, in a function that main calls, which comes from the IR. The old generator gets these wrong.
+        for body, right in WITHOUT:
+            one = small / "without.goose"
+            one.write_text(f"fn f(x: i64[40], y: i64[40]) -> i64 {{ {body} }}\nfn main() {{ let a: i64[40] = [1; 40]; print(f(a, a), a[2]); }}\n")
+            _, out, errors = goose(args, "all", one)
+            if right not in out + errors:
+                return f"FAIL {file}\n{body}\ngives {readable(out + errors)}, without {right.decode()}"
     if file.name == MERGED:
         made = []
         for choice in ("none", "all"):
@@ -235,12 +261,24 @@ def written(args, small, file):
     return None
 
 
+def copies(text):
+    """How often each function in this C copies a whole array of 40 numbers."""
+    found = {}
+    for name, body in re.findall(r"^static [^\n]*?(\w+)_g\(([^\n]*\{\n.*?^\})", text, re.M | re.S):
+        arrays = set(re.findall(r"\ba40_i64 (?:\*(?:__restrict )?)?(\w+)[;,)]", body))
+        n = sum(to in arrays for to in re.findall(r"^ *(?:\(\*|\*)?(\w+)\)? = [^;]*;", body, re.M))
+        if n:
+            found[name] = n
+    return found
+
+
 def failing(args, file):
     for debug in ((), ("--debug",)):
-        got = goose(args, "all", *debug, file)
         want = run(args, [args.goose_ir, "run", "--stdlib", args.stdlib, *debug, str(file)])
-        if got != want:
-            return differ("all", got, want, file, *debug)
+        for choice in ("all", *HALVES.get(file.name, [])):
+            got = goose(args, choice, *debug, file)
+            if got != want:
+                return differ(choice, got, want, file, *debug)
     return None
 
 
@@ -297,8 +335,8 @@ def by_chance(args, small, seed):
         if VOID.search(got[2]) and (void or choice == "none"):
             void = True
             continue
-        # The interpreter may be stopped before what is much faster has ended.
-        slow = want[0] is None and got[1].startswith(want[1])
+        # The interpreter may be stopped before what is much faster has ended, or by a limit of its own.
+        slow = (want[0] is None or b"stopped: " in want[2]) and got[1].startswith(want[1])
         if got != want and not slow and not (endless(got) and endless(want) and (got[1].startswith(want[1]) or want[1].startswith(got[1]))):
             # The other generator can bring an array wrongly, or lose one that is there.
             if choice == "none" and seed % 3 > 0:
@@ -408,7 +446,7 @@ def main():
             for i, text in enumerate(dict.fromkeys(PROGRAMS + OTHERWISE)):
                 files.append(small / f"failure{i}.goose")
                 files[-1].write_text(text)
-            files += [HERE / "programs" / f for f in ("drops.goose", "bringing.goose", "foreign.goose")]
+            files += [HERE / "programs" / f for f in ("drops.goose", "bringing.goose", "foreign.goose", "identity.goose")]
             first = pool.map(lambda f: written(args, small, f), OURS)
             second = pool.map(lambda f: failing(args, f), files)
             known = [f.relative_to(ROOT) for d in ("test", "samples", "bench/goose", "ir/test/mixed") for f in sorted((ROOT / d).rglob("*.goose"))]

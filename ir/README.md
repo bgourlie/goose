@@ -20,6 +20,7 @@ form, has besides. [The design](../docs/design/ir.md) says why.
 | [named.h](named.h) | which of a function's own arrays are [built where the caller wants a result](#mir), for that |
 | [main.cpp](main.cpp) | `goose-ir`, the program that works on it |
 | [c.h](c.h) | prints a function in MIR as [C](#c-from-hir), and chooses which ones |
+| [inplace.h](inplace.h) | which arrays of a fixed size [need no variable of their own](#arrays-of-a-fixed-size) in that |
 | [with_goose.cpp](with_goose.cpp) | `goose-with-ir`, the compiler with that in it |
 | [patched.cmake](patched.cmake) | makes changed copies of the compiler's files, for `goose-with-ir` ([with_ir.cmake](with_ir.cmake)) and `goose-ir-past` ([past.cmake](test/past.cmake)) |
 | [test/](test) | programs written in HIR by hand and in Goose, and the test scripts |
@@ -1008,13 +1009,42 @@ so that such a recursion can be of any depth.
 Each value is computed into a C variable. Those that are not needed at the same time
 share one, since a C compiler that does not optimize, as TinyCC, gives each variable a
 place in the function's frame. Without that, a recursion with integers got only a third as
-deep as it does today. With arrays of a fixed size as parameters or results it still gets
-only about half as deep. If they have more than 256 bytes, it is a quarter, or, if they
-are only read and handed on, a hundredth: each is copied up to three times, where the
-other generator hands on a pointer.
+deep as it does today.
 
 A function is looked through before anything of it is written. If something in it cannot
 be printed, nothing of it has been.
+
+#### Arrays of a fixed size
+
+In MIR they are values: `%v = load @a`, then `%r = call f(%v)`. If each of these had a
+variable in C, that would be a copy each time. Arrays of more than 256 bytes go to
+functions by a pointer in C, and most results do, too. So [inplace.h](inplace.h) looks for
+what can be left out:
+
+* A `load` whose value is used once, by a `store`, `write`, `call` or `return` in the same
+  block, is not copied if nothing between them can change anything. Of an element, and what
+  a reference leads to, that is only so if nothing at all is between them.
+* What a call is handed is a pointer to the variable itself, if the function does not write
+  to its parameter, and nothing can change the variable while it runs: no reference or
+  slice to it is made anywhere, and no function in this one has it. The other generator
+  knows whether the function writes, and both have to agree on that, since each can print
+  the caller or the function.
+* What a call or an `if` gives, and only a call needs, is handed on itself. The function
+  may write to that.
+* What a call gives is written to where it is stored after it, or given, if that is all it
+  is used for. The call must not read that variable, and nothing else may lead there. If it
+  is declared after the call, nothing can. If there is something to do after the call was
+  left by a `return … from`, this is not done: an array of up to 256 bytes is what C returns,
+  and that is all zeros then.
+* A parameter has no variable of its own in the function. If the caller has not made a copy,
+  the function does not write to it.
+
+A parameter is a copy, though, and `.==` on references can tell, as can `==` on arrays of
+references, `index_of` and `range_index`. So no variable is handed over twice in the same call,
+and a function to whose parameter a reference or slice is made copies it. The other generator
+does hand over a variable twice, or once more as a slice: `f(a, a)`, `f(a, a[..])`. If a function
+from the IR gets that, and only hands both on to a function of the other generator, they are
+still one array there, as they are without the IR.
 
 Three variables of the environment are for finding a mistake:
 

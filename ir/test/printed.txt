@@ -685,6 +685,7 @@ ir/test/mixed/exits.goose main rounds value arrays list show twice begins assign
 ir/test/mixed/fixed.goose one upto over most nothing bytes calls changed before twice printed eats eaten captured captured.whole captured.change captured.read built nested empty
 ir/test/mixed/full.goose main line
 ir/test/mixed/growing.goose main filled left built first shared more add_to shared.both shared.add fewer sizes spent narrow rounds
+ir/test/mixed/handed.goose main sliced makes byslice left four args both gives mixes sets reads byref args.inside args.bump results turns two byrefs hands keeps deep passes leaves part inner some rows rows.more large quiet takes later views captured captured.inside captured.calls elements byelem between at between.bump stored stored.own ends one picks joins either small high low pair down same
 ir/test/mixed/kinds.goose first
 ir/test/mixed/large.goose main early ends filled most beyond bytes again within within.next set turns slices growers few
 ir/test/mixed/leaving.goose main outer passes_too printing passes stop several several.shown several.between several.leave first first.second first.second.third first.second.third.go silent silent.turn silent.leave deeper deeper.call deeper.leave

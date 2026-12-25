@@ -17,6 +17,7 @@ struct ToC {
     int index;
     const Function &f;
 
+
     ToC(CodeGen &_cg, const Translator &_t, FnSpec *_sp, int _index)
         : cg(_cg), t(_t), m(_t.m), sp(_sp), index(_index), f(m.functions[_index]) {}
 
@@ -323,6 +324,7 @@ struct ToC {
             values[f.params[nth++]] = cg.PtrAbi(sp->argtypes[i]) ? cat("(*", name, ")") : name;
         }
         Find(f.body);
+        place = make_unique<InPlace>(m, f, !cg.noelide);
         last.resize(f.values.size());
         deep.resize(f.values.size());
         own.resize(f.values.size());
@@ -345,6 +347,42 @@ struct ToC {
     unordered_map<const Op *, vector<int>> done;    // and the other way round.
     vector<int> deep;                           // How many blocks are around it, of those that it can be used in.
     vector<const Op *> path;                    // The operations around the one that is looked at, and that itself.
+
+    unique_ptr<InPlace> place;
+
+    // Whether some storage is where the caller has put a parameter. If the function does not write to
+    // that, as the other generator sees it, that can be the caller's own array, and also what another
+    // parameter is. Then it must not be written here either, and nobody may be able to tell.
+    bool Handed(int id) const {
+        auto n = place->param[id];
+        if (n < 0) return false;
+        size_t nth = 0;
+        for (size_t i = 0; i < sp->params.size(); i++) {
+            auto &with = t.table[index].with;
+            if (find(with.begin(), with.end(), sp->params[i]) != with.end()) continue;
+            if (nth++ == (size_t)n) return (!place->written[id] && place->Alone(id)) || !cg.ParamUnwritten(sp, i);
+        }
+        return false;
+    }
+
+    // Whether a function leaves what it is handed for a parameter as it is. The generator does not know that a
+    // `chunk` can be written through (a function with one has no HIR).
+    bool Keeps(FnSpec *to, size_t i) const {
+        auto chunks = false;
+        function<void(Node *)> look = [&](Node *n) {
+            if (auto c = n ? Is<goose::Call>(n) : nullptr) chunks |= c->builtin == B_CHUNK || c->builtin == B_CHUNK_AT;
+            if (n && !chunks) RunChildren(n, look);
+        };
+        if (!cg.ParamUnwritten(to, i)) return false;
+        look(to->body);
+        return !chunks;
+    }
+
+    // Where the caller wants this value of a call, if that is all that it is for, or "".
+    string Given(int v) const {
+        auto it = place->gives.find(v);
+        return it == place->gives.end() || it->second == cg.curinfo->cret ? "" : cat("(*gs_r", it->second, ")");
+    }
 
     static string Kind(bool stored, const string &ct) { return stored ? "@" + ct : ct; }
     string Variable(const string &name, const string &ct, bool stored) {
@@ -407,7 +445,7 @@ struct ToC {
         for (auto &o : b.ops) {
             if (o.pos >= 0) cg.srcline = LineOf(o.pos);
             // No result has the variable of an operand: both can be in use at once.
-            for (auto v : o.results) Define(v);
+            for (auto v : o.results) if (!place->loads.count(v) && !place->lands.count(v) && Given(v).empty()) Define(v);
             auto ntemps = temps.size();
             Do(o, around);
             for (; temps.size() > ntemps; temps.pop_back()) unused[temps.back().first].push_back(temps.back().second);
@@ -420,7 +458,7 @@ struct ToC {
         for (auto &o : b.ops)
             if (o.kind == OP_LOCAL) {
                 auto id = get<StorageRef>(o.args[0]).id;
-                unused[Kind(true, StoredCType(id))].push_back(vars[id]);
+                if (!vars[id].empty()) unused[Kind(true, StoredCType(id))].push_back(vars[id]);
             }
     }
 
@@ -498,6 +536,8 @@ struct ToC {
         switch (o.kind) {
             case OP_LOCAL: {
                 auto id = get<StorageRef>(o.args[0]).id;
+                if (!vars[id].empty()) break;           // A call has needed it already.
+                if (Handed(id)) { places[id] = values[f.params[place->param[id]]]; break; }
                 auto &x = vars[id] = Variable(f.storage[id].name, StoredCType(id), true);
                 places[id] = stack[id] >= 0 && m.types[f.storage[id].type].kind != T_GROW ? cat("(*", x, ")") : x;
                 break;
@@ -522,8 +562,13 @@ struct ToC {
                 cg.L(stacks[id], "->top = ", m.types[f.storage[id].type].kind == T_GROW ? vars[id] + ".base" : "(uint8_t *)" + vars[id], ";");
                 break;
             }
-            case OP_LOAD: Gives(At(o.args[0]).x); break;
+            case OP_LOAD:
+                if (place->loads.count(o.results[0])) values[o.results[0]] = At(o.args[0]).x;
+                else Gives(At(o.args[0]).x);
+                break;
             case OP_STORE: {
+                if (place->done.count(&o)) break;
+                if (place->holds.count(&o) && Handed(get<Place>(o.args[0]).base)) break;
                 auto to = At(o.args[0], true).x;
                 cg.L(to, " = ", A(1), ";");
                 break;
@@ -797,14 +842,15 @@ struct ToC {
         return outer;
     }
 
-    // `o` has the results that are values. All have been computed, so nothing is read once one
-    // is stored: the caller can have its variables there, that this function uses, too.
+    // `o` has the results that are values. If there are several, the caller has new variables for them,
+    // so what an array is read from here is still the same after one is stored.
     void Return(const Op &o) {
         string own;
         size_t next = 0;
         for (size_t i = 0; i < f.results.size(); i++) {
             auto grows = m.types[f.results[i]].kind == T_GROW;
             auto x = grows ? counts[i] : Of(o.args[next++]);
+            if (auto v = grows ? nullptr : get_if<Val>(&o.args[next - 1]); v && !v->Immediate() && !Given(v->id).empty()) continue;
             if ((int)i == cg.curinfo->cret) own = " " + x;
             else if (!tail) cg.L(grows ? "*gs_rl" : "*gs_r", i, " = ", x, ";");
         }
@@ -1112,6 +1158,12 @@ struct ToC {
         auto line = LineOf(o.pos);
         vector<string> args;
         auto n = callee.params.size();
+        set<int> lent;
+        if (auto it = place->early.find(&o); it != place->early.end()) for (auto local : it->second) Do(*local, nullptr);
+        for (auto v : o.results) {
+            if (auto it = place->lands.find(v); it != place->lands.end()) values[v] = places[it->second];
+            if (auto x = Given(v); !x.empty()) values[v] = x;
+        }
         // Of a captured variable, or a parameter that is storage, what is handed to it.
         auto With = [&](const VarDef *vd) {
             auto &with = t.table[o.callee].with;
@@ -1128,7 +1180,12 @@ struct ToC {
             }
             auto x = Of(o.args[next++]);
             if (cg.PtrAbi(type)) {
-                // The callee may write to it.
+                // The callee may write to it, unless both generators know that it does not. Then nothing may
+                // change it meanwhile.
+                auto v = get<Val>(o.args[next - 1]).id;
+                auto from = place->loads.count(v) ? place->from.at(v) : -1;
+                // Two parameters are never in the same place: `.==` could tell, and more.
+                if (from >= 0 ? place->Alone(from) && Keeps(to, i) && lent.insert(from).second : place->dying.count(v) > 0) { args.push_back(Address(x)); continue; }
                 auto copy = Temp(cg.CT(type));
                 cg.L(copy, " = ", x, ";");
                 args.push_back(cat("&", copy));
@@ -1164,7 +1221,7 @@ struct ToC {
             }
             auto &x = values[o.results[next++]];
             if ((int)i == info.cret) own = x;
-            else args.push_back(&o == tail ? direct[next - 1] : cat("&", x));
+            else args.push_back(&o == tail ? direct[next - 1] : Address(x));
         }
         cg.stknext = o.num;
         // With what else the callee takes, and what follows if it was left by a

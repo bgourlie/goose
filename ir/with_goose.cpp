@@ -18,6 +18,7 @@ namespace goose::hir {
 #include "verify.h"
 #include "lower.h"
 #include "translate.h"
+#include "inplace.h"
 #include "c.h"
 
 namespace goose::hir {
