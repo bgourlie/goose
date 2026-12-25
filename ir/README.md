@@ -718,6 +718,7 @@ All that MIR has in common with HIR means the same in both. It has no `move` and
 |---|---|
 | `take K, @x` | `@x`, a `T[>..]` or `T[n]` of the function's own, gets its place at the top of the function's data stack `K`. They are counted from 0. There is only one `take` of an array in the whole text. |
 | `give @x` | It ends there: the top of its stack is again where it was at the `take`. Its contents are gone, if it had any. |
+| `print K as $t { … }` | The text of the line is on stack `K`, from when the region begins until it ends. The stack has nothing else on it then. Each `render` puts its text at the top. |
 | `call f(%a) free N` | `f` may use the function's stacks from `N` on. Its own stack 0 is that one. |
 | `fn f() cycle N` | Those with the same number can call each other, and so be called again before they are done. HIR can say it, too, and MIR has to. |
 
@@ -729,8 +730,11 @@ would hold on to the stack.
 HIR declares the temporaries of a statement before everything that the statement does.
 The `take` comes later, right before the first operation that uses the array: a call
 before that can have the stack. It stands in the same block, or in that of a region or a
-`return` in it, but not in one of an `if` or a loop. The `give` is at the end of the block, and
-before each exit out of it. So a value that an exit brings cannot lead into the array.
+`return` in it, but not in one of an `if` or a loop, and in that of a `print` only if nothing
+comes after that before the array is given back: it would stay above the stack of the text,
+which is free by then.
+The `give` is at the end of the block, and before each exit out of it. So a value that an exit
+brings cannot lead into the array.
 
 **The top of a stack** is where the next element goes. The place of a `T[n]` is all of
 it from the start. For a `T[>..]` this is what the operations do besides:
@@ -750,9 +754,10 @@ So a stack has only one array at a time that can get longer: that of the last `t
 **A result** that is a `T[>..]` is built where the caller wants it. `build result` writes
 at the top of the stack that the call's `into` leads to: that of an array which the
 caller builds, or one that its own caller wants a result on. That stack has no number
-here. If the caller builds a `T[n]`, there is none, and the elements are copied there. The caller's array gets the elements when the call has returned. Until then it is as
-it was, also for what the rest of the `return` computes. What the results are built of is
-given back within the `return`, when they are done:
+here. If the caller builds a `T[n]`, there is none, and the elements are copied there. The
+caller's array gets the elements when the call has returned. Until then it is as it was,
+also for what the rest of the `return` computes. What the results are built of is given back
+within the `return`, when they are done:
 
 ```
 mir fn last(%xs: i64[:]) -> i64[>..], i64 {
@@ -780,15 +785,16 @@ The verifier checks, whichever way a function goes: that what is used has its pl
 that no two have the same stack at the same time, even if both are empty, that each is
 given back before its block ends or is left, that a call leaves alone the stacks that
 are in use, and that a function that can be called again leaves all of them alone. An
-exit may not leave a region that builds a `T[>..]`, and nor may a call that a
+exit may not leave a region that builds a `T[>..]` or text, and nor may a call that a
 `return … from` can leave: what is above the array would stay there. The same is true of
 a `return` once one of its results is built, until it is done. A `T[n]` has all its
 place from the start, and can be given back while it is being built, if the way then
 leads out of there. The interpreter has the stacks as they are, with the size of
 everything in bytes. It checks once more that what gets longer is at the top, that a
-reference to an array is not used after its `give`, and that a function has left nothing
-but its result on the caller's stack. If only one of the two functions is in MIR, or
-a `return … from` brings a result, that is kept apart and copied.
+reference to an array is not used after its `give`, that nothing else gets the stack of a
+text, and that a function has left nothing but its result on the caller's stack. If only
+one of the two functions is in MIR, or a `return … from` brings a result, that is kept
+apart and copied.
 
 Not made into MIR so far: functions with a `defer` or a `return … from`, those that return
 a `T[>..]` of their own by its name (`move`), and those with an exit that gives up an
@@ -810,11 +816,10 @@ build/ir/goose-with-ir -o FILE.c FILE.goose
 GOOSE_IR=none build/ir/goose-with-ir FILE.goose   # nothing from HIR
 ```
 
-Printed so far: functions with integers, `bool`, references, slices and arrays, with
-their calls, control flow and captured variables. Not if
+Printed so far: functions with integers, `bool`, references, slices, arrays and `print`,
+with their calls, control flow and captured variables. Not if
 
 * it is not made into [MIR](#mir),
-* there is a `print` in it,
 * an array of more than 4,096 bytes is a parameter or a result, or is copied as a whole,
 * a `return … from` in another function can give it a result that is a `T[>..]`,
 * it needs a copy that the program does not ask for: what `xs.append` gets from an `if`
@@ -914,4 +919,4 @@ where references may lead.
 | a result `i64[2]` of a call, where an `i64[>..]` is wanted | The value goes to a local, and is copied from there. |
 | `default<T>()` | A zero or `false`; of an array, a `count` that writes the default of its elements. |
 | `for x in a[i]` | A `for`, if it can take the path that leads there. Otherwise a `loop`, as [above](#loops). |
-| a temporary | A local at the start of a `scope` around its statement. For one in the condition of a `while`, that is a `scope` around the whole iteration. Its `build init` stays where the value is made. |
+| a temporary | A local at the start of a `scope` around its statement. One in the condition of a `while` has its own `scope` around what computes the condition. Its `build init` stays where the value is made. If a call makes it, that is after the call's arguments. |

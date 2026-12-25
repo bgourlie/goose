@@ -20,7 +20,7 @@ test/codegen/cycle_scratch_locals.goose main in_block in_loop even outer through
 test/codegen/cycle_static_stacks.goose chain build digit walk through probe~ size
 test/codegen/decayed_references.goose both twice back
 test/codegen/defer_exits.goose main fall_through~ early~ at_exit~ ran_past~ loops~ blocks~ value_first~ sums~ through_hof~ in_block order~ tiny~ restores~ each~ each#2~
-test/codegen/defer_return_from.goose main outer~ top_text~ finally_demo mid_text~ exception.try#3~ finally_demo.finally deep_landing~ main.run1 step1~ step2~ main.run2 step1#2~ step2#2~ finally_demo.body~ may_throw
+test/codegen/defer_return_from.goose main outer~ top_text~ finally_demo mid_text~ exception.try#3~ finally_demo.finally deep_landing~ main.run1~ step1~ step2~ main.run2~ step1#2~ step2#2~ finally_demo.body~ may_throw
 test/codegen/discarded_resizable_results.goose text ranges~ twice twice#2 big~ filled
 test/codegen/dispatch_evaluation_order.goose first last
 test/codegen/dispatch_resizable.goose sum sum#2
@@ -575,7 +575,7 @@ test/typing/nested_call_depth.goose g add
 test/typing/nested_fn_assignments.goose main exits reused branches exits.setn reused.setn branches.setn each~ reused.setn.bail~ looped.setn
 test/typing/nested_overloads.goose main.note main.note#2 main.apply main.pick main.pick#2 main.pick#3 main.twice main.twice#2
 test/typing/never_returns.goose own_exit own_exit.done~ lexical_exit invoke~ count left right invoke#2 main.success main.catcher value relay stop tail_value relay#2 stop#2 callback_value invoke#3 stop#3 main.unassigned assigned stop#4 recursive_value descend stop#5 choose stop#6 assigned#2 stop#7 stop#8 stop#9
-test/typing/never_returns_arguments.goose main main.catcher main.direct take main.mark stop main.receiver stop#2 main.reference ref_take stop#3 main.slice slice_take stop#4 main.defaults default_take stop#5 main.callback main.invoke stop#6 main.fallback stop#7 stop#8 stop#9
+test/typing/never_returns_arguments.goose main main.catcher main.direct take main.mark stop main.receiver stop#2 main.reference ref_take stop#3 main.slice slice_take stop#4 main.defaults default_take stop#5 main.callback main.invoke stop#6 main.fallback~ stop#7 stop#8 stop#9
 test/typing/optional_call_flow.goose main.clear global_invoke clear
 test/typing/optional_loop_callee_assignments.goose helper ghelper
 test/typing/optional_recursive_calls.goose count countdown

@@ -47,7 +47,8 @@ struct Interpreter {
 
     // A data stack: the cells of what has a place on it, one behind the other, and
     // behind those what is being built. The top is where that ends, in bytes as in C.
-    struct Stack { Cells cells; int64_t top = 0; vector<Object *> on; };
+    // The text of a `print` has one to itself.
+    struct Stack { Cells cells; int64_t top = 0; vector<Object *> on; bool text = false; };
 
     // Storage. An array lies in it with all its elements' cells in a row, those
     // of arrays in arrays too.
@@ -421,12 +422,19 @@ struct Interpreter {
     // Where the elements of a T[>..] that count end, or the room of a T[n].
     int64_t EndOf(const Object &o) const { return o.base + (Ty(o.type).kind == T_GROW ? (int64_t)o.added.size() * bytes[Ty(o.type).sub] : bytes[o.type]); }
 
-    void Take(Object &o, size_t number) {
+    // One that something takes.
+    Stack &Free(size_t number) {
         auto at = fr->stack + number;
         while (stacks.size() <= at) stacks.emplace_back();
         auto &s = stacks[at];
-        if (o.stack) Mistake(cat(o.name, " has its place already"));
         if (!s.on.empty()) Mistake(cat(s.on.back()->name, " has its place on this stack"));
+        if (s.text) Mistake("a line of text is on this stack");
+        return s;
+    }
+
+    void Take(Object &o, size_t number) {
+        if (o.stack) Mistake(cat(o.name, " has its place already"));
+        auto &s = Free(number);
         if (s.top % m.RoomOf(o.type).align) Mistake(cat(o.name, " would not be aligned"));
         o.stack = &s;
         o.start = s.cells.size();
@@ -800,6 +808,7 @@ struct Interpreter {
         auto &b = Enter(o.blocks[0], &o).building;
         b.kind = o.kind;
         b.to = to;
+        if (o.kind == OP_PRINT && fr->f->mir) (b.stack = &Free((size_t)o.num))->text = true;
         if (o.kind == OP_BUILD_RESULT && fr->f->mir && (b.stack = Wanted(o.num))) {
             b.start = b.stack->cells.size();
             b.base = b.stack->top;
@@ -891,6 +900,7 @@ struct Interpreter {
         Close(o, b);
         if (o.kind == OP_PRINT) {
             print(b.text += '\n');
+            if (b.stack) b.stack->text = false;
             return;
         }
         if (o.kind == OP_BUILD_RESULT) {

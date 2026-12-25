@@ -449,8 +449,10 @@ struct Shape : Checks {
         }
 
         if (strchr(info.args, 'T') ? !ValidType(o.type) : o.type != NOTYPE) Bad("not the type that it takes");
-        if (o.kind == OP_CALL ? f->mir ? o.num < 0 : o.num != -1 : strchr(info.args, 'N') ? o.num < 0 : o.num != -1)
-            Bad(o.kind != OP_CALL ? "not the number that it takes" : f->mir ? "it does not say which stacks are free" : "only in MIR it says which stacks are free");
+        auto stack = f->mir ? o.num >= 0 : o.num == -1;
+        if (o.kind == OP_CALL && !stack) Bad(f->mir ? "it does not say which stacks are free" : "only in MIR it says which stacks are free");
+        else if (o.kind == OP_PRINT && !stack) Bad(f->mir ? "it does not say which stack its text is on" : "only in MIR its text is on a stack");
+        else if (strchr(info.args, 'N') ? o.num < 0 : o.kind != OP_CALL && o.kind != OP_PRINT && o.num != -1) Bad("not the number that it takes");
         if (info.Has(f->mir ? 'H' : 'M')) Bad(cat("there is no ", info.name, " in ", f->mir ? "MIR" : "HIR"));
         if (o.kind == OP_TAKE && !o.args.empty())
             if (auto l = get_if<StorageRef>(&o.args[0]); l && !taken.insert(l->id).second) Bad("what it names has another take");
@@ -1283,8 +1285,8 @@ struct Stacks : FlowWalk<uint8_t> {
             case OP_TAKE:
                 Each([&](int other) {
                     if (other == id) Bad(cat(StorageName(id), " has a place already"));
-                    else if (stack[other] == o.num) Bad(cat(StorageName(other), " has its place on stack ", o.num));
                 });
+                Free(o.num, id);
                 at.has[id] = H_YES;
                 return;
             case OP_GIVE:
@@ -1308,8 +1310,16 @@ struct Stacks : FlowWalk<uint8_t> {
         Inside(o);
     }
 
+    // Nothing is on a stack that something takes.
+    void Free(int num, int by = -1) {
+        Each([&](int id) { if (stack[id] == num && id != by) Bad(cat(StorageName(id), " has its place on stack ", num)); });
+        for (auto &r : regions) if (r.op->kind == OP_PRINT && r.op->num == num) Bad(cat("the text of ", SinkName(r.op->blocks[0].sink), " is on stack ", num));
+    }
+
     void Call(const Op &o) {
         auto &callee = m.functions[o.callee];
+        for (auto &r : regions)
+            if (r.op->kind == OP_PRINT && r.op->num >= o.num) Bad(cat("the text of ", SinkName(r.op->blocks[0].sink), " is on stack ", r.op->num, ", which it leaves to ", callee.name));
         Each([&](int id) { if (stack[id] >= o.num) Bad(cat(StorageName(id), " has its place on stack ", stack[id], ", which it leaves to ", callee.name)); });
         if (f->cycle && callee.cycle == f->cycle && o.num) Bad(cat(callee.name, " can call ", f->name, ", so it has to leave all stacks to it"));
         if (from[o.callee].to.empty()) return;
@@ -1334,10 +1344,11 @@ struct Stacks : FlowWalk<uint8_t> {
     }
 
     // Whether what a region builds lies on a data stack until its end.
-    bool Open(const Op &o) { return o.kind == OP_BUILD_RESULT || (o.kind != OP_PRINT && m.types[Typing { m, *f }.Of(o.args[0])].kind == T_GROW); }
+    bool Open(const Op &o) { return o.kind == OP_BUILD_RESULT || o.kind == OP_PRINT || m.types[Typing { m, *f }.Of(o.args[0])].kind == T_GROW; }
 
     void Inside(const Op &o) {
         if (Info(o.kind).Has('R')) {
+            if (o.kind == OP_PRINT && at.reached) Free(o.num);
             regions.push_back({ &o, 0, 0 });
             Walk(o.blocks[0]);
             op = &o;

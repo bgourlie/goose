@@ -111,6 +111,8 @@ ERRORS = [
     ("mir fn f() { call f() free }", 3, "expected a stack's number, found }"),
     ("mir fn f() { local @a: i64[>..] take @a }", 3, "expected a stack's number, found @a"),
     ("mir fn f() { local @a: i64[>..] take -1, @a }", 3, "-1 is out of range for a stack's number"),
+    ("mir fn f() { print 2147483648 as $t { } }", 3, "2147483648 is out of range for a stack's number"),
+    ("fn f() { local @a: i64[>..] build init @a 0 as $a { } }", 3, "expected 'as', found 0"),
     ("fn f() {\n local @a: i64& in @b of g\n return }", 4, "there is no function g"),
     ("fn f() {\n local @a: i64& in @b of g\n return }\nfn g() { return }", 4, "there is no @b in g"),
     ("fn f(%a: i64[>..][2]) { return }", 3, "i64[>..] cannot be an element"),

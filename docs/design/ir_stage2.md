@@ -5,7 +5,7 @@ the work goes, what each has to show, and when to stop. Each step still gets a s
 of its own before it is built. If one finds that this plan has to change, it is changed
 here in the same commit.
 
-**Where it is:** steps 1 to 5 are done, and 6 is next.
+**Where it is:** steps 1 to 6 are done, and 7 is next.
 
 ## 1. What it is for
 
@@ -49,8 +49,8 @@ functions in them, 2,469 are covered. About that many come within reach step by 
 | `print` | 2,264 | 641 | 6 |
 | `defer`, `return … from`, and exits while something is built | 2,468 | 647 | 8 |
 
-Step 2 came to 770, in 362 programs, step 3 to 1,578, in 506, step 4 to 1,844, in 555, and
-step 5 to 1,884, in 558.
+Step 2 came to 770, in 362 programs, step 3 to 1,578, in 506, step 4 to 1,844, in 555,
+step 5 to 1,884, in 558, and step 6 to 2,260, in 634.
 
 In `bench/goose` it is 31 of 170 functions, and 4 of 32 programs as a whole. That is
 still too little to judge speed.
@@ -257,8 +257,7 @@ to this, the interpreter's stacks and the verifier for MIR. Calls hand on the fi
 stack. No array that grows is a result or passed by value yet, and no region can be left
 early. Whole assignment is covered, unlike planned, since that is only another region. A
 function stays with today's generator if its HIR makes a copy that the program does not ask
-for, until step 9. Until step 6, a function in MIR can still have a `print` in it, but there
-is no C of one.
+for, until step 9.
 *Done when* the interpreter gives the same for HIR and for MIR, and the C does the same.
 
 **5. Arrays that grow in calls.**
@@ -269,9 +268,11 @@ One that a `return … from` can give such a result waits for step 8. So does a 
 can be left while a result is there that is not returned yet.
 
 **6. `print`.**
-Text is built on a data stack with the runtime's own functions for numbers. A `print` that
-an exit can leave waits for step 8. From here on some whole programs consist only of
-functions from the IR.
+Text is built on a data stack with the runtime's own functions for numbers. That stack is
+part of the `print` in MIR: nothing but the line can be on it, so it needs no `take`. The C
+has a loop for each array in the text, which MIR does not show. A `print` that an exit can
+leave waits for step 8. From here on some whole programs consist only of functions from the
+IR: 104 of the tests and samples, and 4 of the 32 benchmarks.
 
 **7. Named results.**
 A local that every `return` gives back is built in the result from its declaration

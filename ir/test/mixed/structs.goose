@@ -19,6 +19,8 @@ fn blank(xs: i64[:], n: i64) -> i64, bool {
 fn rest(xs: i64[:], n: i64) -> i64[:] { return xs[n..]; }
 fn count(text: const u8[:], rows: i64[2][:]) -> i64 { var n = text[..0].len; for c in text { n += c; } for r in rows[..] { n += r[0]; } return n; }
 
+fn shown(s: const u8[:]) { print(s, "<", s, ">", [s]); }
+
 fn main() {
     var x = 5;
     var xs = [1, 2, 3];
@@ -29,4 +31,5 @@ fn main() {
     let none = default<Views>();
     let u, v = blank(none.a, 0);
     print(u, " ", v, " ", rest(none.a, 0).len, " ", count(none.b, none.c), " ", rest(rest(none.a, 0), 0));
+    shown(none.b);
 }

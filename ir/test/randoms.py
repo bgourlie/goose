@@ -92,7 +92,7 @@ class Program:
         "loop_while": 1, "block": 2, "defer": 4, "with_block": 4, "refer": 4, "rebind": 2, "function": 2, "results": 2,
         "calls": 3, "leaves": 1, "checks": 1,
     }
-    PLAIN = ["declare", "assign", "conditional", "loop_range", "loop_while", "block", "function", "results", "calls", "leaves", "checks"]
+    PLAIN = ["declare", "assign", "show", "conditional", "loop_range", "loop_while", "block", "function", "results", "calls", "leaves", "checks"]
     READING = PLAIN + ["loop_array", "refer", "rebind"]
     OWNING = READING + ["grow", "shrink"]
 
@@ -507,8 +507,10 @@ class Program:
         return f"{n} = {value()};"
 
     def show(self, d):
-        known = self.variables(lambda t: True)
-        return f"print({', '.join([self.value('i64', d), self.r.choice(known)[0], self.view(0)][:self.r.randint(1, 3)])});"
+        known = [n for n, _ in self.variables(lambda t: True)]
+        what = [lambda: self.value("i64", d), lambda: self.value(self.type(), d), lambda: self.r.choice(known), lambda: self.view(d) if self.plain != 1 else self.value("bool", d),
+                lambda: self.r.choice(['" "', '"\\n"', '""', "'x'"])]
+        return f"print({', '.join(self.r.choice(what)() for _ in range(self.r.randint(0, 5)))});"
 
     def grow(self, d):
         known = self.variables(lambda t: "[>" in t, True)

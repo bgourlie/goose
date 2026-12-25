@@ -26,6 +26,7 @@ struct Want {
     TypeId type = NOTYPE;
     Place place;
     int num = -1;               // The result's.
+    bool late = false;          // It needs no place before the arguments of a call that gives it are there.
     // The type of the value that an operation gives for it.
     TypeId Given() const { return kind == VALUE ? type : NOTYPE; }
 };
@@ -907,8 +908,9 @@ private:
 
     // Gives the results that are values. Those that are arrays that grow go into
     // the sinks, then to where they are wanted. What is left is not used, and so
-    // goes to temporaries. `unused`: so are all the others.
-    vector<Val> CallOf(Call *c, vector<int> sinks = {}, vector<Want> wants = {}, bool unused = false) {
+    // goes to temporaries. `unused`: so are all the others. `rest`: these are wanted, too,
+    // but only once the arguments are there.
+    vector<Val> CallOf(Call *c, vector<int> sinks = {}, vector<Want> wants = {}, bool unused = false, vector<Want> rest = {}) {
         if (c->lowered) throw NotCovered { "a coroutine", c->line };
         if (!c->dispatch.empty()) throw NotCovered { "an enum", c->line };
         if (c->builtin >= 0) return Builtin(c, unused);
@@ -920,11 +922,11 @@ private:
             vector<TypeId> wanted, given;
             for (auto s : sinks) wanted.push_back(fn.sinks[s].type);
             for (auto &w : wants) wanted.push_back(ElemOf(w.type));
+            for (auto &w : rest) wanted.push_back(ElemOf(w.type));
             for (auto t : m.functions[callee].results) if (IsKind(t, T_GROW)) given.push_back(ElemOf(t));
-            if (wanted != given) { sinks.clear(); wants.clear(); }
+            if (wanted != given) { sinks.clear(); wants.clear(); rest.clear(); }
         }
-        auto n = sinks.size() + wants.size();
-        vector<Want> rest;
+        auto n = sinks.size() + wants.size() + rest.size();
         for (auto t : m.functions[callee].results)
             if (IsKind(t, T_GROW) && !(n && n--)) rest.push_back(Init(Temporary(t)));
         vector<Val> vs;
@@ -1162,7 +1164,9 @@ private:
         auto t = Gives(n);
         if (IsKind(t, T_GROW) || Builds(n)) {
             auto id = Temporary(t);
-            Into(n, Init(id));
+            auto want = Init(id);
+            want.late = true;
+            Into(n, want);
             return id;
         }
         return Aside(Value(n, t), n->line);
@@ -1203,6 +1207,8 @@ private:
             // It gives a view of an array that is there.
             auto a = Array(n);
             Region(want, [&](int sink) { Do(OP_COPY, { SinkRef { sink }, Of(a) }, l); }, l);
+        } else if (auto c = Is<Call>(n); want.late && c && c->builtin < 0 && !IsConstruct(n) && IsKind(Gives(n), T_GROW)) {
+            CallOf(c, {}, {}, false, { want });
         } else if (!IsConstruct(n)) {
             // What an operation is done on comes first, so that a long sum is not nested.
             auto parts = Operands(n);
@@ -1510,8 +1516,8 @@ private:
     }
 
     // Goes on only if the condition holds. Else `no` is done, which leaves.
-    template<typename F> void Guard(Node *cond, F no, Line l) {
-        auto o = Start(OP_IF, { Value(cond, m.Bool()) }, l);
+    template<typename F> void Guard(Val cond, F no, Line l) {
+        auto o = Start(OP_IF, { cond }, l);
         o.blocks.push_back(In([] {}));
         o.blocks.push_back(In(no));
         Put(std::move(o), true, NOTYPE, l);
@@ -1521,7 +1527,7 @@ private:
         // What a guard was written as. The rest of the block is the if's first
         // block, and ends where the if does, so it needs none of its own.
         if (x->flat) {
-            Guard(x->cond, [&] { Produce(x->elseb, {}); }, x->line);
+            Guard(Value(x->cond, m.Bool()), [&] { Produce(x->elseb, {}); }, x->line);
             return Contents(x->thenb, want);
         }
         auto next = Is<IfExpr>(x->elseb);
@@ -1604,11 +1610,11 @@ private:
         }
         if (auto x = Is<While>(n)) {
             Leavable(Target::LOOP, OP_LOOP, x->line, {}, [&] {
-                // Temporaries in the condition are new in each iteration.
-                InScope([&] {
-                    Guard(x->cond, [&] { Leave(targets.back(), {}, x->line); }, x->line);
-                    Contents(x->body);
-                }, x->line);
+                // What the condition needs is not there any more in the body.
+                Val c;
+                InScope([&] { c = Value(x->cond, m.Bool()); }, x->line);
+                Guard(c, [&] { Leave(targets.back(), {}, x->line); }, x->line);
+                Contents(x->body);
             });
             return;
         }

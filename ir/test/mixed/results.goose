@@ -23,6 +23,9 @@ fn replaced(n: i64) -> i64[>..], i64 {
 // this one. How long this one is, it says itself.
 fn longer(n: i64) -> i64[>..], i64 { let v: i64[>..] = [n]; return v, { v.push(7); v.len }; }
 fn shorter(n: i64) -> i64[>..], i64 { let v: i64[>..] = [n, n]; return v, { v.pop(); v.len }; }
+// The same of the second one, and a call that gives only the second of two.
+fn lengths(n: i64) -> i64[>..], i64[>..], i64 { let v: i64[>..] = [n]; let w: i64[>..] = [n, 1]; return v, w, { v.push(2); w.push(7); w.len }; }
+fn second(n: i64) -> i64[>..], i64[>..] { return [n, n + 1], upto(n); }
 fn moved(n: i64) -> i64[>..] {
     fn size(a: i64[>..]) -> i64 { return a.len; }
     var to: i64[>..] = [9];
@@ -134,6 +137,9 @@ fn main() {
         let i, j = longer(n);
         let l, o = shorter(n);
         print(i, " ", j, " ", l, " ", o, " ", moved(n), " ", last(n, 1), " ", twice(n, 1), " ", aliased(n));
+        let p, q, r = lengths(n);
+        let s, t = second(n);
+        print(p, " ", q, " ", r, " ", s, " ", t);
         var to: i64[>..] = [];
         print(far(n, 1), " ", collect(n, to), " ", to, " ", given(n), " ", passes(n));
     }

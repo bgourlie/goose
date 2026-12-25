@@ -351,6 +351,12 @@ static const struct { const char *message, *text; } unverified[] = {
       "block :b { build append @a as $b { write $b, 2:i64 break :b } } give @a return" },
     { "elements are being built behind @a", "local @a: i64[>..] take 0, @a build init @a as $a { write $a, 1:i64 } "
       "build append @a as $b { block :c { build append @a as $c { write $c, 2:i64 break :c } } write $b, 3:i64 } exit 0:i64" },
+    // The text of a print has a stack to itself, even while there is none of it yet.
+    { "@a has its place on this stack", "local @a: i64[>..] take 0, @a print 0 as $t { } give @a return" },
+    { "a line of text is on this stack", "print 0 as $t { local @a: i64[>..] take 0, @a give @a } return" },
+    { "a line of text is on this stack", "print 0 as $t { print 0 as $u { } } return" },
+    { "a line of text is on this stack", "print 1 as $t { call g() free 0 } return" },
+    { "a line of text is on this stack", "block :b { print 0 as $t { break :b } } print 0 as $u { } return" },
     { "@a has no contents yet", "local @a: i64[2] take 0, @a build init @a as $a { write $a, 1:i64 write $a, 1:i64 } give @a %x = load @a return" },
 };
 

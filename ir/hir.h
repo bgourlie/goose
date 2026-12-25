@@ -212,6 +212,7 @@ struct Op {
     vector<Block> blocks;
     TypeId type = NOTYPE;       // conv and wrap: the type to convert to.
     int num = -1;               // build result: which one, from 0. take: the stack.
+                                // print, in MIR: the stack that its text is on.
                                 // call, in MIR: the first of the function's stacks that the callee may use.
     int label = -1;             // block and loops: its name, or -1. break, continue: its target.
     int callee = -1;            // call: Module::functions. return from: the function it leaves.

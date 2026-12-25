@@ -21,7 +21,9 @@ struct Lowering {
     // A block around this, with the operation it is of, what has its place in it, and what of
     // it still needs one. HIR declares a statement's temporaries before all that the statement
     // does. A call before the first use can have the stack for itself.
-    struct Scope { const Op *op; vector<int> on; vector<int> later; };
+    // `text`: the stack that the text of a `print` is on, which the block is of. `last`: nothing
+    // comes after the operation in its block.
+    struct Scope { const Op *op; int text; bool last; vector<int> on, later; };
     vector<Scope> scopes;
 
     // Gives it, or says in `why` what is in the way.
@@ -85,7 +87,10 @@ private:
     // The first stack that nothing is on.
     int First() const {
         auto n = 0;
-        for (auto &s : scopes) for (auto id : s.on) n = max(n, number[id] + 1);
+        for (auto &s : scopes) {
+            n = max(n, s.text + 1);
+            for (auto id : s.on) n = max(n, number[id] + 1);
+        }
         return n;
     }
 
@@ -112,17 +117,22 @@ private:
     // leaves all others: what is built in it can be made of the function's arrays.
     size_t Closing() const { return scopes.back().op && scopes.back().op->kind == OP_RETURN ? 0 : scopes.size() - 1; }
 
-    Block Lower(const Block &b, const Op *of) {
+    Block Lower(const Block &b, const Op *of, int text = -1, bool last = true) {
         Block to { b.id, b.binders, b.sink };
-        scopes.push_back({ of, {}, {} });
+        scopes.push_back({ of, text, last, {}, {} });
         for (auto &o : b.ops) {
-            for (auto &s : scopes)
+            last = &o == &b.ops.back();
+            for (auto &s : scopes) {
+                // The text of a line gives its stack back. An array that stayed on the next one
+                // would leave a gap there, which no call can use.
+                auto waits = Once(o) && (o.kind != OP_PRINT || (last && all_of(&s + 1, scopes.data() + scopes.size(), [](auto &inner) { return inner.last; })));
                 erase_if(s.later, [&](int id) {
-                    if (!(Once(o) ? Names(o, id) : Uses(o, id))) return false;
+                    if (!(waits ? Names(o, id) : Uses(o, id))) return false;
                     Do(to, OP_TAKE, id, o.pos, number[id] = First());
                     s.on.push_back(id);
                     return true;
                 });
+            }
             switch (o.kind) {
                 case OP_DEFER: throw NotLowered { "a defer" };
                 case OP_RETURN_FROM: throw NotLowered { "a return from" };
@@ -139,10 +149,11 @@ private:
             to.ops.push_back(o);
             auto &made = to.ops.back();
             if (o.kind == OP_CALL) made.num = Free(o);
-            auto open = Open(&o) && o.kind != OP_PRINT;
+            auto text = o.kind == OP_PRINT ? made.num = First() : -1;
+            auto open = Open(&o);
             regions += open;
             for (size_t i = 0; i < o.blocks.size(); i++) {
-                auto inner = Lower(o.blocks[i], &o);
+                auto inner = Lower(o.blocks[i], &o, text, last);
                 to.ops.back().blocks[i] = std::move(inner);
             }
             regions -= open;

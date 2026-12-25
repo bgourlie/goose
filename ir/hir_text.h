@@ -867,6 +867,7 @@ struct Reader {
                     else if (*a == 'N') op.num = (int)Number(op.kind == OP_TAKE ? "a stack's number" : "a result's number", INT_MAX);
                     else op.args.push_back(ReadOperand(*a));
                 }
+                if (op.kind == OP_PRINT && Cur().kind == K_NUMBER) op.num = (int)Number("a stack's number", INT_MAX);
                 if (info.Has('R')) {
                     ReadRegion(op, line);
                     break;

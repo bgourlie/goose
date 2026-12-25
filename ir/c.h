@@ -55,7 +55,7 @@ struct ToC {
     void FindStacks(const Block &b) {
         for (auto &o : b.ops) {
             if (o.kind == OP_TAKE) stack[get<StorageRef>(o.args[0]).id] = o.num;
-            if (o.kind == OP_TAKE) nstacks = max(nstacks, o.num + 1);
+            if (o.kind == OP_TAKE || o.kind == OP_PRINT) nstacks = max(nstacks, o.num + 1);
             for (auto &inner : o.blocks) FindStacks(inner);
         }
     }
@@ -88,6 +88,7 @@ struct ToC {
                 case OP_LOCAL: case OP_LOAD: case OP_STORE: case OP_REF: case OP_LEN: case OP_SLICE: case OP_TEXT:
                 case OP_TAKE: case OP_GIVE: case OP_PUSH: case OP_POP: case OP_TRUNCATE:
                 case OP_BUILD_INIT: case OP_BUILD_ASSIGN: case OP_BUILD_APPEND: case OP_BUILD_RESULT: case OP_WRITE: case OP_COPY:
+                case OP_PRINT: case OP_RENDER:
                 case OP_CHECK_BOUNDS: case OP_CHECK_SLICE: case OP_CHECK_POP: case OP_CHECK_POP_N: case OP_CHECK_RESIZE: case OP_CHECK_SHRINK:
                 case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: case OP_MOD:
                 case OP_AND: case OP_OR: case OP_XOR: case OP_SHL: case OP_SHR:
@@ -416,10 +417,7 @@ struct ToC {
             }
             case OP_TAKE: {
                 auto id = get<StorageRef>(o.args[0]).id;
-                auto &s = ours[o.num];
-                if (s.empty()) s = Variable("", "gs_stack *", false);
-                stacks[id] = s;
-                cg.L(s, " = ", cg.SpIdx(o.num), ";");
+                auto &s = stacks[id] = Ours(o.num);
                 if (m.types[f.storage[id].type].kind == T_GROW) cg.L(vars[id], ".base = ", s, "->top;");
                 else cg.L(vars[id], " = (", CType(f.storage[id].type), " *)", s, "->top; ", s, "->top += sizeof *", vars[id], ";");
                 break;
@@ -553,6 +551,24 @@ struct ToC {
                 break;
             }
 
+            // The text of one line, and nothing else, is on its stack.
+            case OP_PRINT: {
+                auto s = Ours(o.num), start = Temp("uint8_t *");
+                sinks[o.blocks[0].sink] = { NOTYPE, "", "", s };
+                cg.L(start, " = ", s, "->top;");
+                Walk(o.blocks[0], &o);
+                Written(s, "\n");
+                cg.L("gs_out_bytes(", start, ", ", s, "->top - ", start, ");");
+                cg.L(s, "->top = ", start, ";");
+                break;
+            }
+            case OP_RENDER: {
+                auto &s = sinks[get<SinkRef>(o.args[0]).id].stack;
+                if (auto text = get_if<Text>(&o.args[1])) Written(s, text->s);
+                else Render(s, At(o.args[1]), false);
+                break;
+            }
+
             case OP_CALL: Call(o); break;
 
             case OP_IF:
@@ -578,6 +594,7 @@ struct ToC {
                 } else {
                     Define(o.blocks[0].binders[0]);
                     auto &i = values[o.blocks[0].binders[0]];
+                    Fills(o);
                     cg.L("for (", i, " = ", A(0), "; ", i, " < ", A(1), "; ", i, "++) {");
                 }
                 Inside(o.blocks[0], &o);
@@ -697,6 +714,80 @@ struct ToC {
     void Raise(const string &stack, TypeId elem, const string &x) {
         cg.L("*(", CType(elem), " *)", stack, "->top = ", x, ";");
         cg.L(stack, "->top += ", SizeOf(elem), ";");
+    }
+
+    // C compilers make one memset of a loop that does nothing but fill an array, for which the
+    // size is computed: more than there can be would not get as far as the guard page.
+    void Fills(const Op &loop) {
+        const Op *fills = nullptr;
+        set<int> inside { loop.blocks[0].binders[0] };
+        for (auto &o : loop.blocks[0].ops) {
+            if (o.kind == OP_LOAD) { inside.insert(o.results[0]); continue; }
+            if (fills || (o.kind != OP_PUSH && o.kind != OP_WRITE)) return;
+            fills = &o;
+        }
+        if (!fills) return;
+        string stack;
+        TypeId elem;
+        if (fills->kind == OP_WRITE) {
+            auto &to = sinks[get<SinkRef>(fills->args[0]).id];
+            stack = to.stack;
+            elem = to.elem;
+        } else {
+            auto &p = get<Place>(fills->args[0]);
+            if ((p.onvalue && inside.count(p.base)) || any_of(p.steps.begin(), p.steps.end(), [](auto &s) { return s.kind == S_INDEX; })) return;
+            auto a = At(p);
+            stack = a.stack;
+            elem = m.types[a.type].sub;
+        }
+        if (stack.empty()) return;
+        auto lo = Of(loop.args[0]), hi = Of(loop.args[1]);
+        cg.L("if (", hi, " > ", lo, " && (uint64_t)", hi, " - (uint64_t)", lo, " > GS_STACK_RESERVE / ", SizeOf(elem), ") gs_stack_overflow(", stack, "->top);");
+    }
+
+    // The function's own data stack with this number.
+    string Ours(int num) {
+        auto &s = ours[num];
+        if (s.empty()) s = Variable("", "gs_stack *", false);
+        cg.L(s, " = ", cg.SpIdx(num), ";");
+        return s;
+    }
+
+    // Text at the top of a stack: what is written so in the program,
+    void Written(const string &stack, const string &text) {
+        if (text.empty()) return;
+        cg.L("GS_MEMCPY(", stack, "->top, ", cg.StrRaw(text), ", ", text.size(), ");");
+        cg.L(stack, "->top += ", text.size(), ";");
+    }
+    // and that of what is somewhere (spec §3.7). `inside`: it is an element.
+    void Render(const string &stack, const Spot &a, bool inside) {
+        auto top = stack + "->top";
+        auto Put = [&](const char *how, const string &x) { cg.L(top, " += gs_fmt_", how, "(", top, ", ", x, ");"); };
+        auto &t = m.types[a.type];
+        if (t.kind == T_BOOL) { Put("bool", a.x); return; }
+        if (t.kind == T_INT) { Put(StorageOf(a.type) == IS_U64 ? "u64" : "i64", a.x); return; }
+        if (t.kind == T_REF) { Render(stack, Behind(a), inside); return; }
+        auto elem = CType(t.sub);
+        auto at = Temp(elem + " *"), n = Temp("int64_t");
+        cg.L(at, " = ", Start(a), "; ", n, " = ", LenOf(a), ";");
+        if (m.types[t.sub].kind == T_INT && StorageOf(t.sub) == IS_U8) {
+            if (inside) { Put("quoted", cat(at, ", ", n)); return; }
+            cg.L("gs_memcpy(", top, ", ", at, ", (size_t)", n, "); ", top, " += ", n, ";");
+            return;
+        }
+        Written(stack, "[");
+        auto i = Temp("int64_t");
+        cg.L("for (", i, " = 0; ", i, " < ", n, "; ", i, "++) {");
+        cg.ind++;
+        cg.L("if (", i, ") {");
+        cg.ind++;
+        Written(stack, ", ");
+        cg.ind--;
+        cg.L("}");
+        Render(stack, { cat(at, "[", i, "]"), t.sub, "" }, true);
+        cg.ind--;
+        cg.L("}");
+        Written(stack, "]");
     }
 
     // The divisor is not 0. The helpers look for that once more.

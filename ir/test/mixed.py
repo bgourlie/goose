@@ -54,6 +54,9 @@ STAYS = {"growing.goose": ("copied", "a copy that the program does not ask for")
 BUILDS = re.compile(rb"^building the package .*\n", re.M)
 THREADS = b"JIT mode does not support threads yet"
 TIME = re.compile(rb"\d+(\.\d+)?(?= ?(ns|us|ms|s|sec|seconds)\b)")
+# With an optimizing C compiler, a loop that fills an array is a memset with a size that can wrap.
+FILLED = ROOT / "test" / "runtime" / "resize_fill_overflow.goose"
+FILLS = "fn main() { let a: i64[>..] = []; let n = 2305843009213693952; for i in a.len..n { a.push(default<i64>()); } print(a.len); }\n"
 # The programs of mixed/. One of them has several files, which only one of can run.
 OURS = sorted(f for f in (HERE / "mixed").rglob("*.goose") if "\nfn main()" in f.read_text())
 
@@ -69,11 +72,24 @@ def timeless(file, result):
 
 
 def stacks(args, small, file, choice):
-    """How many data stacks each function needs, or what is wrong."""
+    """How many data stacks each function needs, or what is wrong. Of those with the same name, the most."""
     c = small / f"{abs(hash((file, choice)))}.stacks.c"
     code, out, errors = goose(args, choice, "--stacks", "-o", c, file)
     c.unlink(missing_ok=True)
-    return {name.decode(): (int(own), int(all)) for name, own, all in STACKS.findall(out)} if code == MADE else readable(errors)
+    if code != MADE:
+        return f"exit code {code}: {readable(errors)}"
+    most = {}
+    for name, *n in STACKS.findall(out):
+        most[name.decode()] = tuple(map(max, map(int, n), most.get(name.decode(), (0, 0))))
+    return most
+
+
+def worse(want, got):
+    """What needs more data stacks than before."""
+    if isinstance(want, str) or isinstance(got, str):
+        return f"{want}\n{got}"
+    more = {name: (n, want.get(name)) for name, n in got.items() if name not in want or n[0] > want[name][0] or n[1] > want[name][1]}
+    return f"more than before: {more}" if more else None
 
 
 def functions(args, small, file, choice="all", *flags):
@@ -160,6 +176,15 @@ def written(args, small, file):
         body = re.search(r"^static \w+ wide_g\([^\n]*\{\n.*?^\}", c.read_text(), re.M | re.S)
         if not body or not re.search(r"^    (\w+) = [^\n]*d_g\.data[^\n]*;\n(?:[^\n]*\n)*?    \1\[1\] = ", body[0], re.M):
             return f"FAIL {file}\na store through a slice has no pointer of its own"
+    if file.name == "results.goose":
+        # What shows only in how deep a recursion gets with a C compiler that optimizes: a return
+        # of what a call gives hands on where its own results go, and has nothing to do after it.
+        c = small / "tail.c"
+        goose(args, "all", "-o", c, file)
+        for name, call in ("far", r"far_g\([^\n]*, gs_dst0, gs_rl0, [^\n]*\);\n    return;"), ("down", r"down_g\([^\n]*, gs_dst1, gs_rl1, gs_r2, [^\n]*\);\n    return \w+;"):
+            body = re.search(rf"^static \w+ {name}_g\([^\n]*\{{\n.*?^\}}", c.read_text(), re.M | re.S)
+            if not body or not re.search(call, body[0]):
+                return f"FAIL {file}\nthe call in {name} is not the last thing that it does"
     if file.name == MERGED:
         made = []
         for choice in ("none", "all"):
@@ -195,11 +220,8 @@ def existing(args, small, file):
     if tc.native_imports((ROOT / file).read_text(errors="replace")):
         how = "with a module in C, and not run"
     if names and not wrong:
-        want, got = (stacks(args, small, ROOT / file, choice) for choice in ("none", "all"))
-        if isinstance(want, str) or isinstance(got, str):
-            wrong = f"FAIL {file} --stacks\n{want}\n{got}"
-        elif more := {name: (n, want.get(name)) for name, n in got.items() if name not in want or n[0] > want[name][0] or n[1] > want[name][1]}:
-            wrong = f"FAIL {file} --stacks\nmore than before: {more}"
+        if more := worse(*(stacks(args, small, ROOT / file, choice) for choice in ("none", "all"))):
+            wrong = f"FAIL {file} --stacks\n{more}"
     for debug in ((), ("--debug",)) if names and not wrong and how == "run" else ():
         want, got = goes("none", *debug), goes("all", *debug)
         if THREADS in want[2] and got == want:
@@ -222,6 +244,9 @@ def by_chance(args, small, seed):
     if refusal(want):
         return "refused", 0, None
     named, made = functions(args, small, file)
+    old, new = (stacks(args, small, file, choice) for choice in ("none", "all"))
+    if more := worse(old, new):
+        return "different", 0, f"FAIL {file} --stacks\n{more}"
     void = False
     for choice in ("none", "all", f"chance:{seed}:50", f"chance:{seed + 1}:50"):
         got = goose(args, choice, *debug, file)
@@ -251,7 +276,9 @@ def native(args, small, pool):
     threads = [f for f in threads if f not in OURS and "thread" in f.read_text() and not tc.native_imports(f.read_text())]
     refused = list(pool.map(lambda f: THREADS in goose(args, "none", f, cwd=tempfile.mkdtemp(dir=small))[2], threads))
     others += [f for f, r in zip(threads, refused) if r]
-    sets = [[(f, ("none", "all", "chance:1:50", "chance:2:50")) for f in OURS]] + [[(f, ("none", "all")) for f in others[k::len(kinds)]] for k in range(len(kinds))]
+    fills = small / "fills.goose"
+    fills.write_text(FILLS)
+    sets = [[(f, ("none", "all", "chance:1:50", "chance:2:50")) for f in [*OURS, FILLED, fills]]] + [[(f, ("none", "all")) for f in others[k::len(kinds)]] for k in range(len(kinds))]
     c = lambda file, choice: small / f"{file.stem}-{choice.replace(':', '_')}.c"
     made = list(pool.map(lambda w: (w, goose(args, w[1], "-o", c(*w), w[0])), [(f, choice) for s in sets for f, some in s for choice in some]))
     bad = [f"FAIL {file} GOOSE_IR={choice}\nno C of it: {readable(m[2])}" for (file, choice), m in made if m[0] != MADE]
