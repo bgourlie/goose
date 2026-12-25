@@ -162,9 +162,10 @@ def compare(args, file, debug):
     code, output, errors = run(args, [args.goose_ir, "run", "-"], hir[1])
     if (code, output, hir[2] + errors) != ours:
         return differ("run of what was printed", (code, output, hir[2] + errors), "of the program", ours)
-    code, output, errors = run(args, [args.goose_ir, "run", "--mir", "-"], hir[1])
-    if (code, output, hir[2] + errors) != ours:
-        return differ("as MIR", (code, output, hir[2] + errors), "as HIR", ours)
+    for how in ["--mir"], ["--some", "1"], ["--some", "2"]:
+        code, output, errors = run(args, [args.goose_ir, "run", *how, "-"], hir[1])
+        if (code, output, hir[2] + errors) != ours:
+            return differ(f"as MIR ({' '.join(how)})", (code, output, hir[2] + errors), "as HIR", ours)
     return ("without C" if void else "same"), ""
 
 

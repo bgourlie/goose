@@ -5,34 +5,36 @@ test/codegen/append_references.goose from_slice pick pick#2
 test/codegen/argument_captures.goose f main.h main.h#2 main.h#3 main.h#4 main.g apply
 test/codegen/bulk_default_loops.goose fill grow
 test/codegen/byte_run_equality.goose check_slices check_long_slices check_long_copies
-test/codegen/call_array_adaptation.goose fix tr fixi fixb fix2 sv sv#2
+test/codegen/call_array_adaptation.goose fix grow tr glit fixi fixb fix2 sv asgrow sv#2
 test/codegen/cnames.goose main random memcpy isfinite
 test/codegen/codegen_exec.goose main main_codegen_exec capture_test.note deepr scal_top scal_mid addu8 narrow32 treadd tremul treswap vmod add_two stencil tailgrow bump_any first_any twice_pa sum_gs head2_gs drop_last_gs total_pr inc_pr grow_fo count_fo sum_bf
-test/codegen/codegen_soundness_regressions.goose bump
+test/codegen/codegen_soundness_regressions.goose refill_after_early_exit make_two bump
+test/codegen/compare_order.goose main.change_array
 test/codegen/conditional_argument_assignment.goose main test_branch_argument read_after_init
 test/codegen/continue_restores.goose main
 test/codegen/copy_slice_argument.goose pointee plus plus#2 churn
 test/codegen/cycle_scratch_locals.goose in_block in_loop even outer outer.helper through_block after_call
-test/codegen/cycle_static_stacks.goose build digit size walk
+test/codegen/cycle_static_stacks.goose chain through build digit size walk
 test/codegen/decayed_references.goose both twice back
 test/codegen/defer_exits.goose in_block
 test/codegen/defer_return_from.goose finally_demo
+test/codegen/discarded_resizable_results.goose text twice twice#2 filled
 test/codegen/dispatch_resizable.goose sum sum#2
 test/codegen/dispatch_result_prefix.goose sum
 test/codegen/elementwise_compound.goose evaluation_order.index
 test/codegen/elementwise_scalar.goose evaluation_order.index
-test/codegen/evaluation_order.goose main.setx main.change main.changewrite main.next main.upper main.index main.end
+test/codegen/evaluation_order.goose main.setx main.change main.changewrite main.next main.upper main.index main.end main.change_grow
 test/codegen/export.goose hello_world add weigh
 test/codegen/field_array_views.goose append grow_ref
 test/codegen/fill_evaluation.goose first
 test/codegen/for_element_walks.goose walk_ref heap_push sift_up greater heap_pop sift_hole
 test/codegen/forward_adaptation.goose widened halves small ints three
 test/codegen/frame_object_prefix_exit.goose poison
-test/codegen/funval_array_adaptation.goose pass mk count pass#2 count#2 pass#3 summed ints total summed#2 pass#5 given#2 copied rzarg
+test/codegen/funval_array_adaptation.goose pass mk count pass#2 count#2 pass#3 pass#4 summed ints total summed#2 pass#5 given#2 copied rzpass rzarg
 test/codegen/funval_body_captures.goose apply g apply#2 apply#3 g#2 apply#4 g#3 apply#5 h apply#6 main.g apply#7 main.g#2 apply#8 main.g#3 reapply main.g#4 id reapply2 main.g#5 both main.g#6 main.g#7 apply#9 apply#10 main.g#8 apply#11 apply#12 apply#13 apply#14 apply#15 apply#16 main.g#9 reapply#2 reapply#3 main.g#10 apply#17 main.g#11 apply#18 both#2 both#3 main.g#12 main.g#13 both#4 main.g#14 main.g#15 apply#19 main.add apply#20 main.bump apply#21 main.down apply#22 main.sum main.g#16 apply#23 main.fill apply#24 main.at with_text main.g#17 with_arr main.g#18 reapply#4 main.g#19 reapply#5 main.h apply#25 main.gx apply#26 apply#27 main.gx2 apply#28 main.h#2 find apply#29
 test/codegen/funval_reference_tails.goose length passed count bound given given#2 second plus widened which at length#2 length#3 length#4 given#3
 test/codegen/global_inlined_initializers.goose given plus
-test/codegen/guard_flat_storage.goose stop_at
+test/codegen/guard_flat_storage.goose loops early classify conds stop_at
 test/codegen/initializer_block_captures.goose apply apply#2 each twice outer apply#3 value countdown search apply#4 apply#5 apply#6
 test/codegen/initializer_nested_fns.goose bump fib even odd add scaled sum_to get countdown step each apply again outer outer.inner pick setn
 test/codegen/integer_match_extremes.goose s64 u64s u8s i8s at past
@@ -66,7 +68,7 @@ test/codegen/pop_n.goose main.dropone
 test/codegen/pop_push_values.goose grow take
 test/codegen/push_argument_order.goose grow grow_gs
 test/codegen/range_index.goose main.length_arg
-test/codegen/receiver_order.goose main.change_push main.change_format main.change_resize
+test/codegen/receiver_order.goose main.change main.change_push main.change_format main.change_resize
 test/codegen/recursive_loop_walk.goose fibs fib digits
 test/codegen/reftops_call_sync.goose fill shifted fill#2 fill_noting main.fill_counting main.bump
 test/codegen/relative_optional_null.goose main
@@ -79,7 +81,7 @@ test/codegen/resize_through_var_reference.goose main
 test/codegen/short_circuit_temporaries.goose scratch calls
 test/codegen/simd_uniform_divisor.goose fnv
 test/codegen/simd_versions.goose min max
-test/codegen/slice_argument_results.goose ident depth_fixed depth_grown fixed pick_fixed pick_grown
+test/codegen/slice_argument_results.goose sum sum_ints literal pair ident shapes branch depth_fixed depth_grown sum#2 fixed pick_fixed pick_grown
 test/codegen/spmd_abort_lane.goose divmod
 test/codegen/spmd_arrays.goose next fnv sum_i64
 test/codegen/spmd_basics.goose main next fnv
@@ -138,6 +140,7 @@ test/lifetimes/branch_roots.goose second second#3 pick second#2
 test/lifetimes/break_value_roots.goose main block_view loop_view choose
 test/lifetimes/class_copy_views.goose pick
 test/lifetimes/class_read_views.goose emit emit#2 first_word held clr either through_slot first_word#2 each_put put picked pick nested_fn nested_fn.g walk in_block run first_word#3
+test/lifetimes/construct_grow_ok.goose mk f
 test/lifetimes/construct_grow_other_type.goose count
 test/lifetimes/copied_temporaries.goose total head second
 test/lifetimes/cycle_backedge_outside_passed.goose first_odd
@@ -155,7 +158,7 @@ test/lifetimes/growshrink_elems_stores.goose k k#2 mid
 test/lifetimes/growshrink_literal_views.goose total#2 tail total
 test/lifetimes/growshrink_unrelated_refs.goose hash#3 hash_lanes#3 hash_le64#3 hash_le32#3 hash hash_lanes hash_le64 hash_le32 dict_tag hash#4 hash_lanes#4 hash_le64#4 hash_le32#4 hash#2 hash_lanes#2 hash_le64#2 hash_le32#2
 test/lifetimes/held_refs_tail_shrinks.goose hash#3 hash_lanes#3 hash_le64#3 hash_le32#3 hash hash_lanes hash_le64 hash_le32 dict_tag hash#4 hash_lanes#4 hash_le64#4 hash_le32#4 hash#2 hash_lanes#2 hash_le64#2 hash_le32#2 refill key
-test/lifetimes/holder_contents_readbacks.goose is_space trim trim_start trim_end find
+test/lifetimes/holder_contents_readbacks.goose is_space trim trim_start trim_end find grow_into mk
 test/lifetimes/holder_param_own_locals.goose g
 test/lifetimes/holder_param_readbacks.goose first
 test/lifetimes/holder_param_stores.goose main
@@ -188,7 +191,7 @@ test/lifetimes/slice_ref_views.goose first_word take second_word skip_take next 
 test/lifetimes/static_view_readbacks.goose is_space why none
 test/lifetimes/temporary_bindings.goose pick
 test/lifetimes/temporary_readbacks.goose words count trio
-test/lifetimes/whole_assign_apart.goose replace
+test/lifetimes/whole_assign_apart.goose main.from_y replace main.retarget
 test/lsp/basics.goose add helper.twice
 test/lsp/const_hover.goose inline_candidate bump_i bump_b
 test/lsp/constant_names.goose sum pick
@@ -253,8 +256,8 @@ test/optimizer/divisor_adaptive_width.goose peek
 test/optimizer/format_divisor_receiver.goose main
 test/optimizer/hoisted_branch_check.goose merge
 test/optimizer/inline_argument_lifetime.goose identity
-test/optimizer/inline_call_into_limited.goose each_split
-test/optimizer/inline_call_into_limited_abort.goose each_split
+test/optimizer/inline_call_into_limited.goose mk join each_split pick
+test/optimizer/inline_call_into_limited_abort.goose join each_split mk
 test/optimizer/inline_mixed_width.goose cf_u8 cf_i8
 test/optimizer/inline_nested_calls.goose tally tally.note twice twice.add outer inner inner.add2 look look.bump look.peek after after.move_to weigh weigh.add
 test/optimizer/linear_divisor_writes.goose main make close
@@ -422,7 +425,7 @@ test/typing/appended_literals.goose noisy twice
 test/typing/bindings_in_arguments.goose id split plus twice
 test/typing/bitnot_constant_patterns.goose kind8 kind16 kind32 kind64 kindi8 top listed
 test/typing/bitnot_constants.goose narrow
-test/typing/branch_reference_arguments.goose grow last grow#2 first each
+test/typing/branch_reference_arguments.goose grow last grow#2 first each pick pick_typed pick_break pick_block
 test/typing/branch_reference_copies.goose inc tens pick total
 test/typing/branch_reference_parameters.goose set id same look each fallback
 test/typing/branch_slice_joins.goose zero_first bump total total#2 total#3 first with_pick with_same first_of
@@ -461,8 +464,8 @@ test/typing/explicit_type_args.goose wrap wrap#2 doubled wrap#3 doubled#2 wrap#4
 test/typing/flexible_shifts.goose bit same
 test/typing/for_end_global_names.goose tenths
 test/typing/for_end_local_names.goose tenths apply apply#2 main.upto
-test/typing/funval_reference_params.goose run add_one run#2 run#3 run#4 run_ref run_ref#2 add_one#2 run_copy#2
-test/typing/generic_return_from.goose echo pair via_block recursive_echo choose relay choose#2 relay#2
+test/typing/funval_reference_params.goose run add_one run#2 run#3 run#4 run_ref run_ref#2 run_copy add_one#2 run_copy#2
+test/typing/generic_return_from.goose echo pair via_block recursive_echo choose relay choose#2 relay#2 resizable
 test/typing/inferred_const_bindings.goose trim trim_start is_space trim_end main trim_twice bump_tail bump_tail#2 bump_buf halves rebind pick rebind#2 pick#2
 test/typing/inferred_integer_generics.goose duplicate duplicate#2
 test/typing/inferred_reference_bindings.goose viaparam untyped
@@ -593,16 +596,18 @@ ir/test/mixed/ending.goose passes ends
 ir/test/mixed/fixed.goose one upto over most nothing bytes calls changed before twice eats eaten captured captured.whole captured.change captured.read built nested empty
 ir/test/mixed/growing.goose filled left built first shared more add_to shared.both shared.add fewer sizes spent narrow rounds
 ir/test/mixed/kinds.goose first
-ir/test/mixed/large.goose early most beyond bytes again within within.next set turns slices growers few
+ir/test/mixed/large.goose early ends filled most beyond bytes again within within.next set turns slices growers few
 ir/test/mixed/leaving.goose outer passes_too passes several several.shown several.between first first.second first.second.third silent.turn deeper deeper.call
 ir/test/mixed/modules/modules.goose later sooner
 ir/test/mixed/never.goose given stop
+ir/test/mixed/nowhere.goose hands never other
 ir/test/mixed/reading.goose sum chase push cut raise turns captured captured.grow captured.view captured.deep captured.deep.deeper captured.last counted counted.most mixed mixed.inner refs row
 ir/test/mixed/recursing.goose even sum odd down above collect
 ir/test/mixed/references.goose add either same small inside row turned kept sum captured captured.deep captured.deep.most captured.next#2 captured.next captured.deep#2 captured.deep.most#2 grown more handed at both both#2
+ir/test/mixed/results.goose upto nothing handed around uses pair mixed copied both both.f shrinks within turned sum after counters moved moved.kept moved.size last twice twice.down aliased aliased.hand aliased.give far collect given eats sum#2 two two.more word passes refilled
 ir/test/mixed/said.goose stop
 ir/test/mixed/shrink.goose total turned total#2
 ir/test/mixed/slices.goose rest total first doubled sizes wide greeting same count parts walk walk.step words turns turns.both turns.step sum shorter eaten within nul equal equal#2 equal#3
-ir/test/mixed/stacks.goose plain sum holding above turns captured captured.twice captured.add latest later once total copied second first third instead down
+ir/test/mixed/stacks.goose plain sum holding above turns captured captured.twice captured.add latest later once total copied second first third instead down given waits chain unused three
 ir/test/mixed/structs.goose odd part whole turn blank rest count rest#2
 ir/test/mixed/threads.goose worker wide deep small

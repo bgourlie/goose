@@ -49,6 +49,25 @@ fn third(n: i64) -> i64 {
     while total([k; 600]) == 0 || (total([k; 700]) == 700 || (total([k; 800]) == 1600 && total([n; 900]) == 1800)) { k++; k += second(n) & 1; }
     return k;
 }
+// What a later condition needs is not there yet for the ones before it.
+fn chain(n: i64) -> i64 { return if third(n) == 1 { 1 } else if total([n; 600]) == 1200 { 2 } else { 3 }; }
+// While an array is built it is no different: what comes before it has the stack for itself.
+fn waits(n: i64) -> i64 {
+    var ys: i64[>..] = [third(n), total([n; 513])];
+    ys.push(third(n) + total([n; 514]));
+    ys.append([third(n), total([n; 515])]);
+    let zs: i64[3] = [third(n), total([n; 700]), if n > 2 { return third(n) + total([n; 600]) + ys.len; } else { third(n) }];
+    return total(ys[..]) + total(zs[..]);
+}
+fn given(n: i64) -> i64[>..], i64 { return [third(n), total([n; 513]), third(n)], total([n; 514]); }
+// A result that is not used needs its stack only when the arguments are there.
+fn three(xs: i64[>..], ys: i64[>..]) -> i64[>..], i64, i64[>..] { return copy(ys), xs.len, copy(xs); }
+fn unused(n: i64) -> i64 {
+    let a, b, c = three([1], []);
+    three([third(n), a.len], if n > 1 { copy(c) } else { copy(a) });
+    let d, e, f = three([n, third(n)], [total([n; 513])]);
+    return d[0] + e + f.len;
+}
 recursive fn down(n: i64, xs: i64[>..]&) -> i64 {
     if n == 0 { return 0; }
     xs.push(n);
@@ -68,4 +87,8 @@ fn main() {
     for n in 4 { print(latest(n), " ", second(n), " ", third(n), " ", instead(n)); }
     let ys: i64[>..] = [];
     print(down(5, ys), " ", ys);
+    for n in 4 {
+        let zs, k = given(n);
+        print(waits(n), " ", zs, " ", k, " ", chain(n), " ", unused(n));
+    }
 }

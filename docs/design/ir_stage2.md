@@ -5,7 +5,7 @@ the work goes, what each has to show, and when to stop. Each step still gets a s
 of its own before it is built. If one finds that this plan has to change, it is changed
 here in the same commit.
 
-**Where it is:** steps 1 to 4 are done.
+**Where it is:** steps 1 to 5 are done, and 6 is next.
 
 ## 1. What it is for
 
@@ -49,7 +49,8 @@ functions in them, 2,469 are covered. About that many come within reach step by 
 | `print` | 2,264 | 641 | 6 |
 | `defer`, `return … from`, and exits while something is built | 2,468 | 647 | 8 |
 
-Step 2 came to 770, in 362 programs, step 3 to 1,578, in 506, and step 4 to 1,844, in 555.
+Step 2 came to 770, in 362 programs, step 3 to 1,578, in 506, step 4 to 1,844, in 555, and
+step 5 to 1,884, in 558.
 
 In `bench/goose` it is 31 of 170 functions, and 4 of 32 programs as a whole. That is
 still too little to judge speed.
@@ -165,9 +166,10 @@ Only for what HIR covers. What there is of it so far is described in
   step 8.
 * **What a region is building** lies behind the array, and is not counted in its length
   until the end. A call into a region writes at the top as it is then, and gives its count
-  apart. To give a region up is to set the top back to where the region began to write. That is
-  not where it was entered, since an array that is appended to can change before the first
-  write.
+  apart. The count is what holds, and the top is set by it: a function of today's generator
+  can return with the top elsewhere, if the array changes after that result. To give a region
+  up is to set the top back to where the region began to write. That is not where it was
+  entered, since an array that is appended to can change before the first write.
 * **What an exit does, in order.** It completes its value. Then, for each block that it
   leaves, from the innermost out, it runs the defers, gives up what was being built and
   gives back the room. At the very end the value goes to where it belongs. All of it is
@@ -260,12 +262,11 @@ is no C of one.
 *Done when* the interpreter gives the same for HIR and for MIR, and the C does the same.
 
 **5. Arrays that grow in calls.**
-As results, passed by value, and built by a call in a region. A function that returns a local waits for step 7, since it would need a copy.
-
-Fixed-size arrays in calls, too: those over 4,096 bytes, and fewer copies of those over 256. A
-parameter that is only read is read where the caller has it, and what a call needs last
-is handed on itself. After step 3, a recursion with such arrays gets only a quarter as deep as
-today, or a hundredth if it only reads them, and calls that hand them on take longer.
+As results, passed by value, and built by a call in a region. A result is built on the
+stack that the caller chose, and the caller's array gets it when the call has returned. A
+function that returns a local by its name waits for step 7, since it would need a copy.
+One that a `return … from` can give such a result waits for step 8. So does a call that
+can be left while a result is there that is not returned yet.
 
 **6. `print`.**
 Text is built on a data stack with the runtime's own functions for numbers. A `print` that
@@ -287,6 +288,15 @@ description of what an exit does. The case above is proved first, and built only
 shows that the array and the value really were on the same stack. Also variants with two
 defers in different functions, a push that the next one reads, a destination on another
 stack, and recursive functions in between.
+
+**8b. Arrays of a fixed size in calls.**
+This was part of step 5, but it is about copies, and not about data stacks. It waits until
+after step 8, since only a few functions are left out for it. Arrays over 4,096 bytes can
+be passed and returned then, and those over 256 are copied less often: a parameter that is
+only read is read where the caller has it, and what a call needs last is handed on itself.
+After step 3, a recursion with such arrays gets only a quarter as deep as today, or a
+hundredth if it only reads them, and calls that hand them on take longer. So this has to be
+done before the C from the IR could be the default.
 
 **9. The other results in their place.**
 What the branches of an `if` or a block give is built where it goes, without a temporary.

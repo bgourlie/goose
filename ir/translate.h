@@ -915,13 +915,20 @@ private:
         if (!c->spec) Wrong("a call of nothing", c->line);
         auto callee = Declare(c->spec, c->line);
         for (auto t : c->spec->needs) Leaves(t, c->line);
-        // What never returns can stand for a value of any type, and builds its own.
-        if (!c->spec->record.mayreturn) { sinks.clear(); wants.clear(); }
+        // What never returns can stand for a value of any type. If that is another one, it builds its own.
+        if (!c->spec->record.mayreturn) {
+            vector<TypeId> wanted, given;
+            for (auto s : sinks) wanted.push_back(fn.sinks[s].type);
+            for (auto &w : wants) wanted.push_back(ElemOf(w.type));
+            for (auto t : m.functions[callee].results) if (IsKind(t, T_GROW)) given.push_back(ElemOf(t));
+            if (wanted != given) { sinks.clear(); wants.clear(); }
+        }
         auto n = sinks.size() + wants.size();
+        vector<Want> rest;
         for (auto t : m.functions[callee].results)
-            if (IsKind(t, T_GROW) && !(n && n--)) wants.push_back(Init(Temporary(t)));
+            if (IsKind(t, T_GROW) && !(n && n--)) rest.push_back(Init(Temporary(t)));
         vector<Val> vs;
-        Regions(wants, 0, sinks, [&] { vs = CallInto(c, callee, sinks); }, c->line);
+        Regions(wants, 0, sinks, [&] { vs = CallInto(c, callee, sinks, rest); }, c->line);
         return vs;
     }
 
@@ -944,7 +951,9 @@ private:
         return values;
     }
 
-    vector<Val> CallInto(Call *c, int callee, const vector<int> &sinks) {
+    // `rest`: where the last ones of its results go. They need no place before the arguments
+    // are there.
+    vector<Val> CallInto(Call *c, int callee, vector<int> &sinks, const vector<Want> &rest) {
         auto sp = c->spec;
         auto nodes = c->ValueArgNodes();
         if (nodes.size() != sp->params.size()) Wrong("a call with other arguments than the function has", c->line);
@@ -965,14 +974,16 @@ private:
             with.push_back(StorageRef { id });
         }
         args.insert(args.end(), with.begin(), with.end());
-        for (auto s : sinks) args.push_back(SinkRef { s });
-        auto o = Start(OP_CALL, std::move(args), c->line);
-        o.callee = callee;
         vector<Val> vs;
-        for (auto t : m.functions[callee].results) if (!IsKind(t, T_GROW)) vs.push_back(NewValue("v", t));
-        for (auto &v : vs) o.results.push_back(v.id);
-        to->ops.push_back(std::move(o));
-        if (!sp->record.mayreturn) End(OP_UNREACHABLE, {}, c->line);
+        Regions(rest, 0, sinks, [&] {
+            for (auto s : sinks) args.push_back(SinkRef { s });
+            auto o = Start(OP_CALL, std::move(args), c->line);
+            o.callee = callee;
+            for (auto t : m.functions[callee].results) if (!IsKind(t, T_GROW)) vs.push_back(NewValue("v", t));
+            for (auto &v : vs) o.results.push_back(v.id);
+            to->ops.push_back(std::move(o));
+            if (!sp->record.mayreturn) End(OP_UNREACHABLE, {}, c->line);
+        }, c->line);
         return vs;
     }
 
@@ -1527,7 +1538,10 @@ private:
             Node *n = x;
             for (; auto i = Is<IfExpr>(n); n = i->elseb) {
                 if (i->flat) break;
-                Arm(Value(i->cond, m.Bool()), i->thenb, i->line);
+                // What a condition needs is not there yet for the ones before it.
+                Val c;
+                InScope([&] { c = Value(i->cond, m.Bool()); }, i->line);
+                Arm(c, i->thenb, i->line);
             }
             if (n) Produce(n, want);
         });

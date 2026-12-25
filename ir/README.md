@@ -727,9 +727,10 @@ more than 4,096 bytes, but not in a function that can call itself, where each ro
 would hold on to the stack.
 
 HIR declares the temporaries of a statement before everything that the statement does.
-The `take` comes later, right before the first operation of that block that uses the
-array: a call before that can have the stack. The `give` is at the end of the block, and
-before each exit out of it.
+The `take` comes later, right before the first operation that uses the array: a call
+before that can have the stack. It stands in the same block, or in that of a region or a
+`return` in it, but not in one of an `if` or a loop. The `give` is at the end of the block, and
+before each exit out of it. So a value that an exit brings cannot lead into the array.
 
 **The top of a stack** is where the next element goes. The place of a `T[n]` is all of
 it from the start. For a `T[>..]` this is what the operations do besides:
@@ -741,27 +742,58 @@ it from the start. For a `T[>..]` this is what the operations do besides:
 | `build init`, `build append` | The first `write` or `copy` finds the top at the end of the array, and each moves it. The array has them when the region ends: its length is then as far as the top. |
 | `build assign` | The same, once the array is empty. |
 
-If a region takes the place of one around it, what that has built so far is removed
-first.
+If a `build init` or `build assign` takes the place of one around it, what that has built
+so far is removed first.
 
 So a stack has only one array at a time that can get longer: that of the last `take`.
+
+**A result** that is a `T[>..]` is built where the caller wants it. `build result` writes
+at the top of the stack that the call's `into` leads to: that of an array which the
+caller builds, or one that its own caller wants a result on. That stack has no number
+here. If the caller builds a `T[n]`, there is none, and the elements are copied there. The caller's array gets the elements when the call has returned. Until then it is as
+it was, also for what the rest of the `return` computes. What the results are built of is
+given back within the `return`, when they are done:
+
+```
+mir fn last(%xs: i64[:]) -> i64[>..], i64 {
+    local @a: i64[>..]
+    take 0, @a
+    build init @a as $a {
+        copy $a, %xs
+    }
+    %k = len @a
+    return {
+        build result 0 as $r {
+            copy $r, @a
+        }
+        give @a
+        produce %k
+    }
+}
+```
+
+**An array that is passed by value** belongs to the function that gets it, which can make
+it longer or shorter where it is. Its place still belongs to the caller. The caller's
+`give` comes after the call, and goes back to where the array began.
 
 The verifier checks, whichever way a function goes: that what is used has its place,
 that no two have the same stack at the same time, even if both are empty, that each is
 given back before its block ends or is left, that a call leaves alone the stacks that
 are in use, and that a function that can be called again leaves all of them alone. An
 exit may not leave a region that builds a `T[>..]`, and nor may a call that a
-`return … from` can leave: what is above the array would stay there. A `T[n]` has all its
+`return … from` can leave: what is above the array would stay there. The same is true of
+a `return` once one of its results is built, until it is done. A `T[n]` has all its
 place from the start, and can be given back while it is being built, if the way then
 leads out of there. The interpreter has the stacks as they are, with the size of
-everything in bytes. It checks once more that what gets longer is at the top, and that a
-reference to an array is not used after its `give`.
+everything in bytes. It checks once more that what gets longer is at the top, that a
+reference to an array is not used after its `give`, and that a function has left nothing
+but its result on the caller's stack. If only one of the two functions is in MIR, or
+a `return … from` brings a result, that is kept apart and copied.
 
-Not made into MIR so far: functions with a `defer`, a `return … from` or a `T[>..]` as a
-result, those that call one with such a result or that takes a `T[>..]` by value, and
-those with an exit that gives up an array or a text that is being built. Nor those where
-a call that may not come back, or that may call the function again, finds something of it
-on a stack.
+Not made into MIR so far: functions with a `defer` or a `return … from`, those that return
+a `T[>..]` of their own by its name (`move`), and those with an exit that gives up an
+array or a text that is being built, or a result. Nor those where a call that may not
+come back, or that may call the function again, finds something of it on a stack.
 
 ## C from HIR
 
@@ -784,8 +816,10 @@ their calls, control flow and captured variables. Not if
 * it is not made into [MIR](#mir),
 * there is a `print` in it,
 * an array of more than 4,096 bytes is a parameter or a result, or is copied as a whole,
+* a `return … from` in another function can give it a result that is a `T[>..]`,
 * it needs a copy that the program does not ask for: what `xs.append` gets from an `if`
   or a block is built elsewhere first,
+* a call in it builds a result into a `T[n]`,
 * it is a `simd fn`, or is handed a reusable array,
 * it has a type like `T[>..]&[2]` in it, and the program also has a `T[>..<]` of the same
   elements: with that, it would be one type in HIR and two in C, or
@@ -795,8 +829,14 @@ What a function has to keep to so that both kinds can call each other is asked o
 compiler's generator, and not said twice: the signature, the order of the captured
 variables, which data stacks a call hands on, and what follows a call that a
 `return … from` can leave. No function needs more data stacks from the IR than from the
-other one. What an operation does is in c.h, mostly by one of the functions of [the
-runtime](../src/runtime/runtime.h).
+other one. How long a result is, the callee says, and the top of its stack is set by that:
+a function of the other generator can return with the top elsewhere, if it changes the array
+after that result has been evaluated. What an operation does is in c.h, mostly by one of the
+functions of [the runtime](../src/runtime/runtime.h).
+
+If a function returns just what a call in its `return` gives, the call puts the results where
+its own go, and nothing is left to do after it. C compilers that optimize make a jump of that,
+so that such a recursion can be of any depth.
 
 Each value is computed into a C variable. Those that are not needed at the same time
 share one, since a C compiler that does not optimize, as TinyCC, gives each variable a

@@ -44,7 +44,59 @@ def fails(message, line=7):
 TWICE = ("local @a: TYPE block :b { build init @a as $a { write $a, 1:i64 block :c { build init @a as $c { write $c, 7:i64 "
          "if LEFT { break :c } write $c, 8:i64 } break :b } write $a, 2:i64 } } " + show("@a") + "return")
 
+# Results that are handed on by two functions, and a program that prints what it gets.
+CHAIN = ("fn g(%n: i64) -> i64[>..], i64 { return { build result 0 as $r { write $r, 7:i64 %k = call h(%n) into $r !3 write $r, %k } produce %n } }\n"
+         "fn h(%n: i64) -> i64[>..], i64 { return { build result 0 as $r { %k = call i(%n) into $r !4 write $r, 8:i64 } produce %k } }\n"
+         "fn i(%n: i64) -> i64[>..], i64 { %m = mul %n, 2:i64 !5 return { build result 0 as $r { call list(%n) into $r !5 } produce %m } }")
+
 RESULTS = [
+    # A call builds behind what is there, and what comes after it behind that.
+    (f"fn main() {{ {A} build append @a as $b {{ write $b, 4:i64 call list(2:i64) into $b !3 write $b, 5:i64 call list(0:i64) into $b !3 }} {show('@a')} return }}",
+     "[1, 2, 3, 4, 0, 1, 5]\n", None),
+    (f"fn main() {{ {A} build append @a as $b {{ %k = call g(3:i64) into $b !3 }} push @a, %k {show('@a')} return }}\n{CHAIN}", "[1, 2, 3, 7, 0, 1, 2, 8, 6, 3]\n", None),
+    # Two at a time, of which the second is built first. Each has an array of its own.
+    ("fn main() { local @a: i64[>..] local @b: i64[>..] build init @a as $a { write $a, 1:i64 build init @b as $b { %n = call two() into $a, $b !3 write $b, %n } write $a, %n } "
+     + show("@a", "@b") + "return }\nfn two() -> i64[>..], i64, i64[>..] { return { build result 2 as $b { write $b, 2:i64 write $b, 3:i64 } build result 0 as $a { write $a, 4:i64 } produce 9:i64 } }",
+     "[1, 4, 9][2, 3, 9]\n", None),
+    # In MIR a return from has what it brings somewhere else until it is there, as HIR has.
+    ("fn main() { local @a: i64[>..] build init @a as $a { write $a, 9:i64 call f() into $a !3 } " + show("@a") + "return }\nfn f() -> i64[>..] { call g() !4 unreachable }\n"
+     "mir fn g() { return from f { build result 0 as $r { write $r, 1:i64 } } }", "[9, 1]\n", None),
+    # A recursion adds to the same one, before and after.
+    ("fn main() { local @a: i64[>..] build init @a as $a { call down(3:i64) into $a !3 } " + show("@a") + "return }\n"
+     "fn down(%n: i64) -> i64[>..] { %z = le %n, 0:i64 if %z { return { build result 0 as $e { } } } %m = sub %n, 1:i64 !4 "
+     "return { build result 0 as $r { write $r, %n call down(%m) into $r !4 write $r, %n } } }", "[3, 2, 1, 1, 2, 3]\n", None),
+    # A result of which the return fails is never there.
+    (f"fn main() {{ {A} build append @a as $b {{ %k = call bad() into $b !3 }} return }}\nfn bad() -> i64[>..], i64 {{ return {{ build result 0 as $r {{ write $r, 1:i64 }} abort \"no\" !4 }} }}",
+     "", fails("no", 4)),
+    # A call after a result is built gives it up, with one of its own, or comes back.
+    *(("fn main() { local @c: i64[>..] build init @c as $c { write $c, 1:i64 %k = call f(" + c + ") into $c !3 write $c, %k } " + show("@c") + "return }\n"
+       "fn f(%c: bool) -> i64[>..], i64 { return { build result 0 as $r { write $r, 4:i64 write $r, 5:i64 } %n = call g(%c) !4 produce %n } }\n"
+       "fn g(%c: bool) -> i64 { if %c { return from f { build result 0 as $s { write $s, 7:i64 } produce 2:i64 } } return 3:i64 }", out, None)
+      for c, out in (("true", "[1, 7, 2]\n"), ("false", "[1, 4, 5, 3]\n"))),
+    # In MIR, too, a return from gives what another function's caller wants.
+    ("fn main() { local @c: i64[>..] build init @c as $c { %k = call f() into $c !3 write $c, %k } " + show("@c") + "return }\n"
+     "mir fn f() -> i64[>..], i64 { return { %n = call g() free 0 !4 build result 0 as $r { write $r, 1:i64 } produce %n } }\n"
+     "mir fn g() -> i64 { return from f { build result 0 as $s { write $s, 7:i64 } produce 2:i64 } }", "[7, 2]\n", None),
+    # One is built from the function's own arrays, one of which another call has made.
+    (f"fn main() {{ local @c: i64[>..] build init @c as $c {{ call own(2:i64) into $c !3 }} {show('@c')} return }}\n"
+     f"fn own(%n: i64) -> i64[>..] {{ {A} local @b: i64[>..] build init @b as $b {{ call list(%n) into $b !3 }} push @a, %n return {{ build result 0 as $r {{ copy $r, @b copy $r, @a }} }} }}",
+     "[0, 1, 1, 2, 3, 2]\n", None),
+    # And from one that is only there in the return.
+    ("fn main() { local @c: i64[>..] build init @c as $c { %n = call f() into $c !3 write $c, %n } " + show("@c") + "return }\n"
+     "fn f() -> i64[>..], i64 { return { local @t: i64[>..] build init @t as $t { call list(3:i64) into $t !4 } build result 0 as $r { copy $r, @t } %n = len @t produce %n } }",
+     "[0, 1, 2, 3]\n", None),
+    # Of elements that are arrays themselves.
+    ("fn main() { local @o: i64[2] build init @o as $o { write $o, 1:i64 write $o, 2:i64 } %o = load @o local @c: i64[2][>..] build init @c as $c { call pairs(%o) into $c !3 write $c, %o } "
+     + show("@c") + "return }\nfn pairs(%o: i64[2]) -> i64[2][>..] { local @a: i64[2][>..] build init @a as $a { write $a, %o write $a, %o } return { build result 0 as $r { copy $r, @a } } }",
+     "[[1, 2], [1, 2], [1, 2]]\n", None),
+    # A large one, of which another function gives the contents.
+    ("fn main() { local @a: i64[600] call fill() with @a !3 %v = load @a[7:i64 < 600:i64] " + show("%v") + "return }\n"
+     "fn fill() with @a: i64[600] { count %i = 0:i64, 600:i64 { store @a[%i < 600:i64], %i } return }", "7\n", None),
+    # An array that is handed over gets longer there, or shorter, and is handed on. Its place is free afterwards.
+    *((f"fn main() {{ local @c: i64[>..] build init @c as $c {{ scope {{ {A} %k = call takes(%n) with @a into $c !3 }} write $c, %k {A.replace('@a', '@d').replace('$a', '$d')} copy $c, @d }} {show('@c')} return }}\n"
+       .replace("%n", n) + "fn takes(%n: i64) with own @x: i64[>..] -> i64[>..], i64 { count %i = 0:i64, %n { push @x, %i } truncate @x, %n local @y: i64[>..] build init @y as $y { copy $y, @x } "
+       "call keep() with @y !4 %l = len @x return { build result 0 as $r { copy $r, @x } produce %l } }", out, None)
+      for n, out in (("6:i64", "[1, 2, 3, 0, 1, 2, 6, 1, 2, 3]\n"), ("1:i64", "[1, 1, 1, 2, 3]\n"), ("0:i64", "[0, 1, 2, 3]\n"))),
     # What a region has built is its own, wherever that lies.
     *((TWICE.replace("TYPE", t).replace("LEFT", left), out, None) for t in ("i64[2]", "i64[>..]") for left, out in (("true", "[1, 2]\n"), ("false", "[7, 8]\n"))),
     # An array that a recursion holds. As MIR, each round would need one more stack.
@@ -265,6 +317,8 @@ CLAIMS = [
     "local @r: i64& outlives @x scope { local @x: i64 store @x, 1:i64 } local @z: i64 scope { local @y: i64 store @y, 2:i64 %y = ref @y store @r, %y } return",
     # Each result has its own.
     "fn main() { " + XY + "%a, %b = call f(%x, %y) !3 return } fn f(%p: i64& in #1, %q: i64& in #2) -> i64& in #1, i64& in #2 { return %p, %q }",
+    # A result has only to do with what it consists of, and not with what is there before it.
+    "fn main() { " + XY + REFS + "write $h, %x call f(%y) into $h !3 } return } fn f(%p: i64& in #1) -> i64&[>..] in #1 { return { build result 0 as $r { write $r, %p } } }",
     # A class has to do with what says what it is, and not with others that may lead there.
     "fn main() { " + XY + REFS + "write $h, %x } call f(%y) with @h !3 return } "
     "fn f(%q: i64& in #2) with own @h: i64&[>..] outlives #1 | in #2 given outlives #1 { push @h, %q return }",

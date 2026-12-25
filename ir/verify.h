@@ -1223,6 +1223,10 @@ struct Stacks : FlowWalk<uint8_t> {
     const vector<Returning> &from;      // ReturnsFrom.
     vector<int> cycles;                 // Cycles.
     vector<int> stack;                  // Of each storage that has a take, which one.
+    // Each result that the returns around this build on a stack: whether that is done, which
+    // is known behind the storage, and which scope the return's block is.
+    struct Result { int num; size_t known, scope; };
+    vector<Result> results;
 
     Stacks(Module &_m, vector<Problem> &_problems, const vector<Returning> &_from)
         : FlowWalk(_m, _problems), from(_from), cycles(Cycles(_m)) {}
@@ -1242,6 +1246,7 @@ struct Stacks : FlowWalk<uint8_t> {
         }
         if (!fn.mir) return;
         stack.assign(fn.storage.size(), -1);
+        results.clear();
         auto Find = [&](auto &self, const Block &b) -> void {
             for (auto &o : b.ops) {
                 if (o.kind == OP_TAKE) stack[get<StorageRef>(o.args[0]).id] = o.num;
@@ -1310,6 +1315,7 @@ struct Stacks : FlowWalk<uint8_t> {
         if (from[o.callee].to.empty()) return;
         Each([&](int id) { Bad(cat(callee.name, " can be left, and ", StorageName(id), " would not be given back")); });
         for (auto &r : regions) if (Open(*r.op)) Bad(cat(callee.name, " can be left, and what is being built in ", SinkName(r.op->blocks[0].sink), " would not be given up"));
+        for (auto &r : results) if (at.has[r.known] & H_YES) Bad(cat(callee.name, " can be left, and result ", r.num, " would not be given up"));
     }
 
     // A region writes to an array of a fixed size, or is done with it. One that grows cannot
@@ -1336,15 +1342,31 @@ struct Stacks : FlowWalk<uint8_t> {
             Walk(o.blocks[0]);
             op = &o;
             regions.pop_back();
-            BuildsIn(o);
+            if (o.kind != OP_BUILD_RESULT) BuildsIn(o);
+            else for (auto r = results.rbegin(); r != results.rend(); r++) if (r->num == o.num) { at.has[r->known] = H_YES; break; }
             return;
         }
         auto returns = o.kind == OP_RETURN || o.kind == OP_RETURN_FROM;
-        if (returns && !o.blocks.empty()) Walk(o.blocks[0]);    // It leaves only once it has this.
+        if (returns && !o.blocks.empty()) {
+            // It leaves only once it has this. What is built in it is on a stack until then.
+            auto around = results.size(), known = at.has.size();
+            auto &target = o.kind == OP_RETURN ? *f : m.functions[o.callee];
+            for (size_t i = 0; i < target.results.size(); i++) {
+                if (m.types[target.results[i]].kind != T_GROW) continue;
+                results.push_back({ (int)i, at.has.size(), scopes.size() });
+                at.has.push_back(H_NO);
+            }
+            Walk(o.blocks[0]);
+            results.resize(around);
+            at.has.resize(known);
+        }
         op = &o;
         if (at.reached && (returns || o.kind == OP_BREAK || o.kind == OP_CONTINUE))
             for (auto i = returns ? 0 : scopes[targets[o.label].scope].regions; i < regions.size(); i++)
                 if (Open(*regions[i].op)) Bad(cat("what is being built in ", SinkName(regions[i].op->blocks[0].sink), " is not given up"));
+        if (at.reached && (returns || o.kind == OP_BREAK || o.kind == OP_CONTINUE))
+            for (auto &r : results)
+                if (at.has[r.known] & H_YES && (returns || targets[o.label].scope <= r.scope)) Bad(cat("result ", r.num, " is not given up"));
         if (returns) Leave(0);
         else Control(o);
     }

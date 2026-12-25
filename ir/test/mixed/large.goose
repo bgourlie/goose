@@ -76,7 +76,12 @@ fn early(n: i64) -> i64 {
     }
     return s;
 }
+// A function further in is the first to use it.
+fn filled(n: i64) -> i64 { var big: i64[600]; fn fill() { big = [n; 600]; } fill(); return big[3] + big.len; }
+// A result is built of one, which is given back within the return.
+fn ends(n: i64) -> i64[>..], i64 { let big = [n; 600]; return [big[0], big[599]], big[5] + 1; }
 fn main() {
     for n in 6 { print(early(n)); }
+    for n in 6 { let a, k = ends(n); print(a, " ", k, " ", filled(n)); }
     for n in 6 { print(most(n), " ", beyond(n), " ", bytes(n), " ", again(n), " ", within(n), " ", turns(n), " ", slices(n), " ", growers(n), " ", few(n)); }
 }

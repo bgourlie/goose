@@ -452,11 +452,21 @@ def main():
         return differ(path.with_suffix(".out").read_text(encoding="utf-8").splitlines(), got.splitlines())
 
     def run(text):
-        """As it is, and with all functions made into MIR that can be, which is the same."""
+        """As it is, and with all functions made into MIR that can be, or some, which is the same."""
         text = runs.HEAD + (text if text.startswith(("fn ", "declare ", "mir ")) else f"fn main() {{ {text} }}") + runs.OTHERS
-        hir, (code, out, err) = ir("run", "-", text=text), ir("run", "--mir", "-", text=text)
-        mir = code, out, re.sub(r" free \d+", "", err)     # Which it says of a call.
-        return hir if hir == mir else (code, out, f"{mir}, and not, as HIR, {hir}")
+        hir = ir("run", "-", text=text)
+        for how in ("--mir",), ("--some", "1"), ("--some", "2"), ("--some", "3"):
+            code, out, err = ir("run", *how, "-", text=text)
+            mir = code, out, re.sub(r" free \d+", "", err)     # Which it says of a call.
+            if hir != mir:
+                return code, out, f"{mir} with {' '.join(how)}, and not, as HIR, {hir}"
+        return hir
+
+    def leaves():
+        """--some leaves out main for some numbers, and for others not: in MIR, a call says which stacks are free."""
+        text, where, _ = next(w for w in runs.FALSE if w[1].startswith("call f(%a) !3"))
+        said = {" free " in ir("run", "--some", str(n), "-", text=runs.HEAD + text + runs.OTHERS)[2] for n in range(1, 9)}
+        return None if said == {True, False} else f"with --some, main is {'always' if True in said else 'never'} made into MIR"
 
     def ends(text, out, end):
         want = (1, out, end + "\n") if isinstance(end, str) else (end or 0, out, "")
@@ -529,6 +539,7 @@ def main():
     jobs += [("translate the functions of " + p.name, translated, (p.with_suffix(".goose"), "--functions")) for p in singles]
     jobs += [(text, without, (text, code, message)) for text, code, message in WITHOUT]
     jobs += [(text, single, (text, says)) for text, says in SINGLE]
+    jobs.append(("--some leaves some out", leaves, ()))
     jobs += [("usage", refused, args) for args in (("functions", "x.hir"), ("print", "--functions", "x.hir"), ("run", "--types", "x.hir"), ("print", "--leads", "x.hir"))]
     jobs += [(wrong[0], right, wrong) for wrong in WRONG]
     jobs += [("modules damaged in known ways", shape, ()), ("modules damaged at random", shape, ("300", *programs, *translations, *singles))]

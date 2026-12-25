@@ -49,6 +49,8 @@ fn parted(n: i64, k: u8) -> i64, u8 { let xs = [n, n + 1]; return xs[1], k + 1; 
 fn more(xs: i64[>..]&, v: i64) -> i64 { if xs.len < 12 { xs.push(v); } return xs.len; }
 fn fresh(xs: i64[>..]&, v: i64) -> i64& { return if xs.len < 12 { xs.push(v) } else { xs[v & 7] }; }
 fn large(a: i64[33], var b: i64[33], k: i64) -> i64[33] { b[k & 31] += a[k & 15]; b[32] = k; return b; }
+fn upto(n: i64) -> i64[>..] { let v: i64[>..] = [n]; for i in n & 3 { v.push(i); } return copy(v); }
+fn halves(xs: i64[:], var ys: i64[>..]) -> i64[>..], i64 { ys.append(xs[..xs.len / 2]); return copy(ys), ys.len; }
 fn shown<F>(xs: i64[:]) -> bool { let v: i64[:] = F(xs); defer print(v); return v.len > 1; }
 """
 # Those with a block: what they take, what the block takes and gives, and what they give.
@@ -70,6 +72,7 @@ PLAIN = [("say", ["i64", "bool"], "i64", False), ("stacked", ["i64"], "i64", Fal
 READING = OTHERS[1:] + [
     ("more", ["i64[>..]&", "i64"], "i64", False), ("fresh", ["i64[>..]&", "i64"], "i64&", False), ("large", ["i64[33]", "i64[33]", "i64"], "i64[33]", False),
     ("pick", ["i64[>..]&", "small"], "i64&", False), ("larger", ["i64&[2]", "i64&"], "i64&", False)]
+OWNING = [("upto", ["i64"], "i64[>..]", False), ("halves", ["i64[:]", "i64[>..]"], "i64[>..], i64", False)]
 INTEGERS = {f"{s}{b}": ((0, (1 << b) - 1) if s == "u" else (-(1 << b - 1), (1 << b - 1) - 1)) for s in "iu" for b in (8, 16, 32, 64)}
 FIXED = ["i64[3]", "i64[3]", "i64[2]", "u8[2]", "bool[2]", "i64[2][2]", "i64[2][2]"]
 GROWING = ["i64[>..]", "i64[>..]", "i64[>..]", "i64[>..<]", "u8[>..]", "i64[2][>..]"]
@@ -362,6 +365,12 @@ class Program:
             text = ", ".join(self.value(u, d if "&" in u or u == "i64[:]" else 0) for u in t.split(", "))
             self.scopes = scopes
             return text
+        if self.plain and "[>" in t:
+            # The compiler does not give up a result that is built when another exit takes its place.
+            around, self.returns, self.breaks = (self.returns, self.breaks), [], []
+            text = self.given(t, d)
+            self.returns, self.breaks = around
+            return text
         known = [n for n, _ in self.variables(self.of(t))] if t in GROWING else []
         return self.one(known) if known and self.chance(0.4) else self.given(t, d)
 
@@ -424,7 +433,7 @@ class Program:
         if not top and (len(self.scopes) > 2 or self.deferring or self.breaks):
             return None
         name = name or self.name("h")
-        result = None if name == "main" else self.r.choice([None, "i64", "i64", self.type(), "i64, u8", "i32, bool, u64"] if self.plain == 1 else [None, "i64", "i64", "i64&", "i64[:]", "i64[2]", "i64[33]", "bool", TEXT, "i64&, i64[:]", "i64, i64[2]"] if self.plain else [None, "i64", "i64", "i64[>..]", "i64[2]", "bool", "i64[>..], i64", "i64, i64[2]"])
+        result = None if name == "main" else self.r.choice([None, "i64", "i64", self.type(), "i64, u8", "i32, bool, u64"] if self.plain == 1 else [None, "i64", "i64", "i64&", "i64[:]", "i64[2]", "i64[33]", "bool", TEXT, "i64&, i64[:]", "i64, i64[2]"] + ["i64[>..]", "i64[>..]", "i64[>..], i64", "i64[>..<]", "u8[>..], i64[>..]"] * (self.plain == 3) if self.plain else [None, "i64", "i64", "i64[>..]", "i64[2]", "bool", "i64[>..], i64", "i64, i64[2]"])
         takes = [] if name == "main" else [self.r.choice([self.type()] if self.plain == 1 else ["i64", "i64", "i64&", "i64[:]", "i64[>..]&", "i64[2]", "i64[33]", "i64[2][2]&", TEXT] + ["i64[>..]", "i64[>..<]&"] * (self.plain == 3) if self.plain else ["i64", "i64", "i64&", "i64[:]", "i64[>..]&", "i64[>..<]&", "i64[>..]", "i64[2]", TEXT]) for _ in range(self.r.randint(0, 2))]
         parameters = {self.name("p"): (t, "&" in t or t == "i64[:]") for t in takes}
         if top and self.plain > 1:
@@ -617,7 +626,7 @@ class Program:
         return f"{n} = {self.view(d)};" if t == "i64[:]" else f"{n} .= {self.place(t[:-1], d)};"
 
     def results(self, d):
-        t = self.r.choice(["i64, u8", "i32, bool, u64"] + ["i64[>..], i64"] * (not self.plain) + ["i64&, i64[:]", "i64, i64[2]"] * (self.plain != 1))
+        t = self.r.choice(["i64, u8", "i32, bool, u64"] + ["i64[>..], i64"] * (self.plain in (0, 3)) + ["u8[>..], i64[>..]"] * (self.plain == 3) + ["i64&, i64[:]", "i64, i64[2]"] * (self.plain != 1))
         text, types = self.call(t, d), t.split(", ")
         if not text:
             return None
@@ -639,7 +648,7 @@ class Program:
 def program(seed):
     p = Program(seed)
     text, plain = LIBRARY, []
-    for p.plain, known in (1, PLAIN), (2, PLAIN + READING), (3, PLAIN + READING):
+    for p.plain, known in (1, PLAIN), (2, PLAIN + READING), (3, PLAIN + READING + OWNING):
         p.functions = known + plain
         text += "".join(p.function(3, p.name("sum"), True) for _ in range(p.r.randint(p.plain > 1, [3, 2, 3][p.plain - 1])))
         plain = p.functions[len(known):]

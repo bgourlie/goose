@@ -13,8 +13,8 @@ struct Lowering {
     const vector<Returning> &from;      // ReturnsFrom.
     const Function *f = nullptr;
     Function out;
-    int taken = 0;                      // How many arrays have a place here, and so the first stack that is free.
-    int regions = 0;                    // How many of those around build a T[>..].
+    vector<int> number;                 // The stack of each local that has its place on one.
+    int regions = 0;                    // How many of those around build a T[>..], or are a return with one.
 
     struct NotLowered { string why; };
 
@@ -28,11 +28,11 @@ struct Lowering {
     optional<Function> Lower(int index, string &why) {
         f = &m.functions[index];
         out = *f;
-        taken = regions = 0;
+        number.assign(f->storage.size(), -1);
+        regions = 0;
         scopes.clear();
         try {
             if (f->declared) throw NotLowered { "it has no body here" };
-            for (auto t : f->results) if (Grows(t)) throw NotLowered { "a result that grows" };
             out.body = Lower(f->body, nullptr);
             out.mir = true;
         } catch (NotLowered &e) {
@@ -66,51 +66,72 @@ private:
     }
 
     // Whether an operation has to do with this storage, itself or in its blocks.
-    static bool Uses(const Op &o, int id) {
+    static bool Names(const Op &o, int id) {
         for (auto &a : o.args) {
             if (auto l = get_if<StorageRef>(&a); l && l->id == id) return true;
             if (auto p = get_if<Place>(&a); p && !p->onvalue && p->base == id) return true;
         }
+        return false;
+    }
+    static bool Uses(const Op &o, int id) {
+        if (Names(o, id)) return true;
         for (auto &b : o.blocks) for (auto &inner : b.ops) if (Uses(inner, id)) return true;
         return false;
     }
 
+    // Its block is gone through once, so what is only used in there can wait until then.
+    static bool Once(const Op &o) { return Info(o.kind).Has('R') || o.kind == OP_RETURN; }
+
+    // The first stack that nothing is on.
+    int First() const {
+        auto n = 0;
+        for (auto &s : scopes) for (auto id : s.on) n = max(n, number[id] + 1);
+        return n;
+    }
+
     static bool Builds(const Op &o) { return o.kind == OP_BUILD_INIT || o.kind == OP_BUILD_ASSIGN || o.kind == OP_BUILD_APPEND; }
 
-    // Whether what it builds lies on a stack until its end, or is text.
+    // Whether what it builds lies on a stack until its end, or is text. A return has blocks
+    // only for that, and has what they built until it is done.
     bool Open(const Op *o) {
         if (!o) return false;
-        if (o->kind == OP_PRINT) return true;
+        if (o->kind == OP_PRINT || o->kind == OP_BUILD_RESULT || o->kind == OP_RETURN) return true;
         return Builds(*o) && Grows(Typing { m, *f }.Of(o->args[0]));
     }
 
     // The first of the blocks that an exit leaves.
     size_t Target(const Op &o) const {
         if (o.kind == OP_RETURN || o.kind == OP_RETURN_FROM) return 0;
-        if (o.kind == OP_PRODUCE) return scopes.size() - 1;
+        if (o.kind == OP_PRODUCE) return Closing();
         auto i = scopes.size();
         while (!scopes[--i].op || scopes[i].op->label != o.label) {}
         return i;
     }
 
+    // The same for the end of the innermost. The block of a return is the last one, which
+    // leaves all others: what is built in it can be made of the function's arrays.
+    size_t Closing() const { return scopes.back().op && scopes.back().op->kind == OP_RETURN ? 0 : scopes.size() - 1; }
+
     Block Lower(const Block &b, const Op *of) {
         Block to { b.id, b.binders, b.sink };
         scopes.push_back({ of, {}, {} });
         for (auto &o : b.ops) {
-            erase_if(scopes.back().later, [&](int id) {
-                if (!Uses(o, id)) return false;
-                Do(to, OP_TAKE, id, o.pos, taken++);
-                scopes.back().on.push_back(id);
-                return true;
-            });
+            for (auto &s : scopes)
+                erase_if(s.later, [&](int id) {
+                    if (!(Once(o) ? Names(o, id) : Uses(o, id))) return false;
+                    Do(to, OP_TAKE, id, o.pos, number[id] = First());
+                    s.on.push_back(id);
+                    return true;
+                });
             switch (o.kind) {
                 case OP_DEFER: throw NotLowered { "a defer" };
                 case OP_RETURN_FROM: throw NotLowered { "a return from" };
-                case OP_BUILD_RESULT: case OP_MOVE: throw NotLowered { "a result that grows" };
+                case OP_MOVE: throw NotLowered { "a result that is a variable" };
                 case OP_RETURN: case OP_PRODUCE: case OP_BREAK: case OP_CONTINUE: {
                     auto scope = Target(o);
-                    for (auto i = scope; i < scopes.size(); i++) if (Open(scopes[i].op)) throw NotLowered { "an array or text that is given up" };
-                    Give(to, scope, o.pos);
+                    if (o.kind != OP_PRODUCE)
+                        for (auto i = scope; i < scopes.size(); i++) if (Open(scopes[i].op)) throw NotLowered { "an array or text that is given up" };
+                    if (o.blocks.empty()) Give(to, scope, o.pos);
                     break;
                 }
                 default: break;
@@ -128,8 +149,7 @@ private:
             if (o.kind == OP_LOCAL)
                 if (auto id = get<StorageRef>(o.args[0]).id; OnStack(f->storage[id].type)) scopes.back().later.push_back(id);
         }
-        if (to.ops.empty() || !Info(to.ops.back().kind).Has('E')) Give(to, scopes.size() - 1, -1);
-        taken -= (int)scopes.back().on.size();
+        if (to.ops.empty() || !Info(to.ops.back().kind).Has('E')) Give(to, Closing(), -1);
         scopes.pop_back();
         return to;
     }
@@ -138,8 +158,7 @@ private:
     // of a recursion, is in the way.
     int Free(const Op &o) {
         auto &callee = m.functions[o.callee];
-        for (auto t : callee.results) if (Grows(t)) throw NotLowered { "a call that gives an array that grows" };
-        for (auto l : callee.with) if (callee.storage[l].kind == L_OWNED) throw NotLowered { "a call that takes an array that grows" };
+        auto taken = First();
         if (taken && f->cycle && callee.cycle == f->cycle) throw NotLowered { "an array on a data stack while the function calls itself" };
         if ((taken || regions) && !from[o.callee].to.empty()) throw NotLowered { "an array on a data stack while a call can be left" };
         return taken;
@@ -147,13 +166,16 @@ private:
 };
 
 // Makes MIR of all functions that it can, and gives why it cannot of the others: "" for those
-// that it has lowered.
-inline vector<string> Lower(Module &m) {
+// that it has lowered. With `some`, chance leaves out about half of them, for tests of how
+// both forms call each other.
+inline vector<string> Lower(Module &m, uint32_t some = 0) {
     NumberCycles(m);
     auto from = ReturnsFrom(m);
     vector<string> why(m.functions.size());
     for (size_t i = 0; i < why.size(); i++) {
         if (m.functions[i].mir) continue;
+        auto mixed = ((uint64_t)some << 32 | i) * 0x9e3779b97f4a7c15u;
+        if (some && (mixed ^ mixed >> 32) * 0x9e3779b97f4a7c15u >> 63) { why[i] = "left out"; continue; }
         if (auto made = Lowering { m, from }.Lower((int)i, why[i])) m.functions[i] = std::move(*made);
     }
     return why;

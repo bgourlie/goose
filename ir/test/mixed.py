@@ -48,7 +48,7 @@ STACKS = re.compile(rb"^fn (.*): (\d+) own, (\d+) with callees$", re.M)
 # These need fewer data stacks than with the old generator, and what calls them may, too: a
 # call that is never reached is left out, and with it the function. And a large array is built
 # in its place, and not on another stack first.
-FEWER = {"never.goose": ["given"], "fixed.goose": ["captured"], "large.goose": ["early", "beyond", "bytes", "set", "slices", "growers"]}
+FEWER = {"never.goose": ["given"], "fixed.goose": ["captured"], "large.goose": ["early", "beyond", "bytes", "set", "slices", "growers", "ends"]}
 # And these stay with the old generator, for a reason that is no fault.
 STAYS = {"growing.goose": ("copied", "a copy that the program does not ask for")}
 BUILDS = re.compile(rb"^building the package .*\n", re.M)

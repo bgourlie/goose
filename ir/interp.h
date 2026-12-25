@@ -96,9 +96,15 @@ struct Interpreter {
         int nth = 0;            // and which of those open there this one is.
         bool begun = false;     // An append: something was written.
         int assigned = 0;       // An assign: how often one had ended when this one began.
-        bool behind = false;    // In MIR: what it builds of a T[>..] is not in `cells`, but behind that on its stack,
-        bool raised = false;    // if it has begun.
+        // In MIR: what it builds of a T[>..] is not in `cells`, but at the top of this stack.
+        Stack *stack = nullptr;
+        bool raised = false;    // It has begun.
+        size_t start = 0;       // A result: which cell of the stack is its first,
+        int64_t base = 0;       // and which byte.
     };
+
+    // What a return has built of one of its results.
+    struct Result { Cells cells; Stack *stack = nullptr; size_t start = 0; int64_t base = 0, end = 0; };
 
     // Where each value lies in a frame.
     struct Layout { vector<int64_t> at; int64_t cells = -1; };
@@ -120,7 +126,7 @@ struct Interpreter {
         OpKind kind;
         size_t to;
         Cells values;
-        vector<Cells> results;  // Those that are built. The others are empty.
+        vector<Result> results; // Those that are built. The others are empty.
     };
 
     struct Active {
@@ -132,7 +138,7 @@ struct Interpreter {
         unique_ptr<Exit> leaving;
         int64_t round;          // Of a loop.
         Building building;      // Of a region.
-        vector<Cells> results;  // Of a return.
+        vector<Result> results; // Of a return.
     };
 
     // Used up to the numbers given: what is behind them is kept, since each has
@@ -663,7 +669,10 @@ struct Interpreter {
         a.building.cells.clear();
         a.building.text.clear();
         a.building.to = nullptr;
-        a.building.begun = a.building.behind = a.building.raised = false;
+        a.building.stack = nullptr;
+        a.building.start = 0;
+        a.building.base = 0;
+        a.building.begun = a.building.raised = false;
         a.results.clear();
         if (b.sink >= 0) fr->sinks[b.sink] = &a.building;
         return a;
@@ -735,12 +744,30 @@ struct Interpreter {
         if (b.to && b.to->open != b.nth) Mistake(cat("a region further in builds in ", b.to->name));
         Replaced(b);
         if (b.kind == OP_BUILD_APPEND && !exchange(b.begun, true)) b.to->behind++;
-        if (b.behind && !exchange(b.raised, true)) Behind(*b.to, true);
+        if (b.stack && b.to && !exchange(b.raised, true)) Behind(*b.to, true);
         return b;
     }
-    void Put(Building &b, const Cells &cells) {
-        if (b.behind) Raise(Behind(*b.to, false), Ty(b.to->type).sub, cells);
+    void Put(Building &b, TypeId elem, const Cells &cells) {
+        if (b.stack && b.to) Behind(*b.to, false);
+        if (b.stack) Raise(*b.stack, elem, cells);
         else Extend(b.cells, cells.data(), cells.size());
+    }
+
+    // The return that a `build result` around this belongs to.
+    Active &Returning() {
+        auto i = nactive - 1;
+        while (!active[i].op || (active[i].op->kind != OP_RETURN && active[i].op->kind != OP_RETURN_FROM)) i--;
+        return active[i];
+    }
+
+    // The data stack on which the caller wants a result. There is none if that is HIR. That of
+    // a `return from` is not looked for yet.
+    Stack *Wanted(int result) {
+        if (!fr->call || Returning().op->kind == OP_RETURN_FROM) return nullptr;
+        auto &f = *fr->f;
+        auto nth = f.params.size() + f.with.size();
+        for (auto i = 0; i < result; i++) nth += Ty(f.results[i]).kind == T_GROW;
+        return frames[nframes - 2].sinks[get<SinkRef>(fr->call->args[nth]).id]->stack;
     }
 
     // What a region begins that takes the place of the ones around it, what these have built
@@ -773,11 +800,14 @@ struct Interpreter {
         auto &b = Enter(o.blocks[0], &o).building;
         b.kind = o.kind;
         b.to = to;
+        if (o.kind == OP_BUILD_RESULT && fr->f->mir && (b.stack = Wanted(o.num))) {
+            b.start = b.stack->cells.size();
+            b.base = b.stack->top;
+        }
         if (!to) return;
         b.nth = ++to->open;
         b.assigned = to->assigned;
-        b.behind = fr->f->mir && Ty(to->type).kind == T_GROW;
-        if (b.behind) Behind(*to, true);
+        if (fr->f->mir && Ty(to->type).kind == T_GROW) b.stack = &Behind(*to, true);
     }
 
     // The block that an exit goes to: that of the operation with the label.
@@ -787,11 +817,11 @@ struct Interpreter {
         return i;
     }
 
-    void Leave(OpKind kind, size_t to, Cells values, vector<Cells> results = {}) {
+    void Leave(OpKind kind, size_t to, Cells values, vector<Result> results = {}) {
         active[nactive - 1].leaving = make_unique<Exit>(Exit { kind, to, std::move(values), std::move(results) });
     }
 
-    void Return(const Op &o, Cells values, vector<Cells> results = {}) {
+    void Return(const Op &o, Cells values, vector<Result> results = {}) {
         auto i = nframes - 1;
         if (o.kind == OP_RETURN_FROM) {
             while (frames[i].f != &m.functions[o.callee]) i--;
@@ -799,10 +829,14 @@ struct Interpreter {
         auto &f = *frames[i].f;
         auto value = values.data();
         for (size_t j = 0; j < f.results.size(); j++) {
-            auto built = Ty(f.results[j]).kind == T_GROW;
-            auto n = built ? results[j].size() : (size_t)sizes[f.results[j]];
-            Check(f.resultroots[j], i, built ? results[j].data() : value, n, "result ", to_string(j));
-            if (!built) value += n;
+            if (Ty(f.results[j]).kind == T_GROW) {
+                auto &r = results[j];
+                auto &cells = r.stack ? r.stack->cells : r.cells;
+                Check(f.resultroots[j], i, cells.data() + r.start, cells.size() - r.start, "result ", to_string(j));
+            } else {
+                Check(f.resultroots[j], i, value, (size_t)sizes[f.results[j]], "result ", to_string(j));
+                value += sizes[f.results[j]];
+            }
         }
         Leave(OP_RETURN, frames[i].body, std::move(values), std::move(results));
     }
@@ -860,9 +894,7 @@ struct Interpreter {
             return;
         }
         if (o.kind == OP_BUILD_RESULT) {
-            auto i = nactive - 1;
-            while (!active[i].op || (active[i].op->kind != OP_RETURN && active[i].op->kind != OP_RETURN_FROM)) i--;
-            active[i].results[o.num] = std::move(b.cells);
+            Returning().results[o.num] = { std::move(b.cells), b.stack, b.start, b.base, b.stack ? b.stack->top : 0 };
             return;
         }
         auto &to = *b.to;
@@ -879,7 +911,7 @@ struct Interpreter {
             }
         }
         if (o.kind == OP_BUILD_ASSIGN) to.assigned++;
-        if (!b.behind) Add(to, b.cells);
+        if (!b.stack) Add(to, b.cells);
         else if (b.raised) Publish(to);
         else Behind(to, true);
     }
@@ -933,7 +965,10 @@ struct Interpreter {
         auto into = f.params.size() + f.with.size();
         for (size_t i = 0; i < f.results.size(); i++) {
             if (Ty(f.results[i]).kind != T_GROW) continue;
-            Put(Writes(get<SinkRef>(op->args[into++])), exit.results[i]);
+            auto &r = exit.results[i];
+            auto &to = Writes(get<SinkRef>(op->args[into++]));
+            if (!r.stack) Put(to, Ty(f.results[i]).sub, r.cells);
+            else if (r.stack != to.stack || r.end != r.stack->top) Mistake(cat("result ", i, " is not at the top of its stack"));
         }
     }
 
@@ -1062,7 +1097,7 @@ struct Interpreter {
                 break;
             case OP_WRITE: {
                 auto value = Read(o.args[1]);
-                Put(Writes(get<SinkRef>(o.args[0])), value);
+                Put(Writes(get<SinkRef>(o.args[0])), TypeOf(get<Val>(o.args[1])), value);
                 break;
             }
             case OP_COPY:
@@ -1072,7 +1107,7 @@ struct Interpreter {
                 // It can be of the same stack.
                 for (int64_t i = 0; i < v.len; i++) {
                     auto c = Read(Element(v, i));
-                    Put(to, Cells { c, c + sizes[v.elem] });
+                    Put(to, v.elem, Cells { c, c + sizes[v.elem] });
                 }
                 break;
             }

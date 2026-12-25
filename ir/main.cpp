@@ -25,6 +25,7 @@
 //   goose-ir mir [--types] FILE
 //       Prints it with each function made into MIR that can be (lower.h), and before the
 //       others why not, as a comment. With --mir, `verify` and `run` take it like that.
+//       With --some N in place of --mir, chance leaves out half of them, for N from 1 on.
 //   goose-ir functions FILE
 //       The functions of a .goose program, a line each, and after `not covered: ` why
 //       one is not made into HIR.
@@ -61,7 +62,7 @@
 using namespace goose;
 
 static int Usage() {
-    fputs("usage: goose-ir print [--types] FILE\n       goose-ir mir [--types] FILE\n       goose-ir verify [--mir] FILE\n       goose-ir check FILE\n       goose-ir leads FILE\n       goose-ir run [--unchecked] [--leads] [--mir] FILE\n       goose-ir functions FILE\n       goose-ir ops\n"
+    fputs("usage: goose-ir print [--types] FILE\n       goose-ir mir [--types] FILE\n       goose-ir verify [--mir] FILE\n       goose-ir check FILE\n       goose-ir leads FILE\n       goose-ir run [--unchecked] [--leads] [--mir | --some N] FILE\n       goose-ir functions FILE\n       goose-ir ops\n"
           "FILE is HIR, or a .goose program, which takes [--debug] [--functions] [--stdlib DIR]\n", stderr);
     return 2;
 }
@@ -144,6 +145,7 @@ int main(int argc, char **argv) {
     string command, path, stdlib;
     auto types = false, debug = false, unchecked = false, leads = false, functions = false, mir = false;
     [[maybe_unused]] auto checkers = false;
+    uint32_t some = 0;
     for (int i = 1; i < argc; i++) {
         string arg = argv[i];
         #ifdef GOOSE_IR_PAST
@@ -154,6 +156,7 @@ int main(int argc, char **argv) {
         else if (arg == "--unchecked") unchecked = true;
         else if (arg == "--leads") leads = true;
         else if (arg == "--mir") mir = true;
+        else if (arg == "--some" && i + 1 < argc) mir = (some = (uint32_t)atoi(argv[++i])) != 0;
         else if (arg == "--functions") functions = true;
         else if (arg == "--stdlib" && i + 1 < argc) stdlib = argv[++i];
         else if (command.empty()) command = arg;
@@ -199,7 +202,7 @@ int main(int argc, char **argv) {
     if (mir || command == "mir") {
         // It takes only what is right.
         if (Wrong(m, !unchecked)) return 2;
-        why = hir::Lower(m);
+        why = hir::Lower(m, some);
     }
     if (command == "mir") {
         hir::Printer p { m, nullptr, false, types, &why };
