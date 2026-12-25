@@ -318,6 +318,8 @@ WRONG = [
     ("var k = 0; let v: i64[>..] = loop { k++; break [k, if k < 3 { continue; } else { 99 }]; }; print(v);", "[3, 99]\n"),
     # A `for` over an element, where the array is another one in the next iteration.
     ("var c = [[1, 2], [3, 4]]; var d = [[5, 6], [7, 8]]; var t = c[..]; for x in t[0] { print(x); t = d[..]; }", "1\n6\n"),
+    # Or already in the first, because of the index.
+    ("var c = [[1, 2], [3, 4]]; var t = c[..]; fn next() -> i64 { t = c[1..]; return 0; } for x in t[next()] { print(x); }", "3\n4\n"),
     # The same by reference, where what leads to the element is not known to lead into the other array.
     ("var a = [1, 2]; var b = [3, 4]; var s = a[..]; var r .= a[0]; for &x in s { r .= x; s = b[..]; } print(r);", "",
      2, "mistake: in main, a.goose:1: store @r, %x !1: what goes into @r leads into @b, which its roots do not say\n"),

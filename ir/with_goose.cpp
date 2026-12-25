@@ -59,6 +59,7 @@ bool EmitFromIr(CodeGen &cg, FnSpec *sp, bool er) {
         if (why.empty()) why = "no HIR";
     } else {
         if (cg.linedirs) why = "-g";
+        else if (choice->how == "none") why = "not chosen";    // Nothing of c.h is in play then.
         else why = ToC { cg, *made, sp, it->second }.Why();
         if (why.empty() && !choice->Takes(name)) why = "not chosen";
     }
@@ -79,6 +80,7 @@ bool EmitFromIr(CodeGen &cg, FnSpec *sp, bool er) {
         cg.L("if (!gs_ran) { gs_ran = 1; gs_os_write_stderr((sl_u8) { (uint8_t *)", CodeGen::CStr(line), ", ", line.size(), " }); }");
     }
     auto decls = ToC { cg, *made, sp, it->second }.Body();
+    decls += cg.HoistAggregateDecls(cg.body);       // Of what the generator itself has written.
     cg.cscopes.clear();
     cg.stackown[sp] = std::max(cg.stackown[sp], 0);
     auto ret = cg.SigRet(sp);

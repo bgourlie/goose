@@ -57,6 +57,7 @@ struct Translator {
     };
     vector<Source> table;
     unordered_map<const FnSpec *, int> indices;
+    map<TypeId, set<ArrayKind>> grows;      // Which of T[>..] and T[>..<] there are, of each T.
     Line LineOf(const Pos &p) const { return { p.line, sources[p.file] }; }
 
     // A function that the program can get to, and if it is not covered, what was in the way.
@@ -222,7 +223,10 @@ private:
                 auto a = t->arr;
                 if (a->akind == A_VAR || a->akind == A_LIMITED) throw NotCovered { "an array of another kind", l };
                 auto sub = Within(TypeOf(a->sub, l), l);
-                return a->akind == A_FIXED ? m.Fixed(sub, a->size) : m.Grow(sub);
+                if (a->akind == A_FIXED) return m.Fixed(sub, a->size);
+                auto grow = m.Grow(sub);
+                grows[grow].insert(a->akind);
+                return grow;
             }
             case TY_SLICE:
                 return m.Slice(Within(TypeOf(t->sub, l), l));

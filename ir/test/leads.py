@@ -619,9 +619,9 @@ def main():
     exe = str(args.goose_ir.resolve())
     counts = Counter()
 
-    def ir(*how, text=None, cwd=ROOT):
+    def ir(*how, text=None, cwd=ROOT, seconds=100):
         try:
-            r = subprocess.run([exe, *how], input=text and text.encode(), capture_output=True, timeout=100, cwd=cwd)
+            r = subprocess.run([exe, *how], input=text and text.encode(), capture_output=True, timeout=seconds, cwd=cwd)
         except subprocess.TimeoutExpired:
             return None, b"", b"it does not end"
         return r.returncode, r.stdout, r.stderr
@@ -646,10 +646,14 @@ def main():
             wrong.append(f"expected {sorted(same)}, got {sorted(really)}")
         return "\n     ".join(wrong)
 
-    def both(how, text=None, what="programs", fine=None):
+    def both(how, text=None, what="programs", fine=None, endless=False):
         """Whether it ends the same way with --leads. It has to run, and may only end with a
-        mistake that `fine` matches, which the verifier must not have found."""
-        plain = ir("run", *how, text=text)
+        mistake that `fine` matches, which the verifier must not have found. `endless`: it may
+        also have no end, with and without."""
+        plain = ir("run", *how, text=text, seconds=20 if endless else 100)
+        if endless and plain[0] is None:
+            counts[f"{what} that do not end"] += 1
+            return None
         ran = plain[0] == 0 or ((plain[0] or 0) > 0 and (not plain[2] or bool(re.search(rb"^(goose runtime error|stopped): ", plain[2], re.M))))
         if not ran and not (plain[0] == 2 and fine and fine.search(plain[2]) and ir("verify", *how, text=text)[0] == 0):
             return f"it cannot be compared: {plain[0]} {plain[2][-500:]}"
@@ -702,7 +706,7 @@ def main():
             if random and ir("print", *STDLIB, str(file))[0] in (1, 4):
                 counts[f"{what} that are refused, or not covered"] += 1
                 return None
-            return both([*STDLIB, str(file)], None, what)
+            return both([*STDLIB, str(file)], None, what, endless=random)
 
     jobs += [(text, goose, (text, "programs of failures.py")) for text in failures.PROGRAMS]
     jobs += [(f"randoms.py {seed}", lambda seed: goose(randoms.program(seed), "programs of randoms.py", True), (seed,)) for seed in seeds]

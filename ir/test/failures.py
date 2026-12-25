@@ -66,6 +66,15 @@ PROGRAMS += [
     "fn main() {\n    let a: i8[2] = [1, -128];\n    print(\n        -a);\n}\n",
     "fn main() {\n    var a = [1, 2];\n    a /=\n        [1, 0];\n}\n",
     "fn main() {\n    let a = [\n        [1, 2],\n        [3, 4]];\n    var i = 0;\n    while a[\n        i] != [0, 0] { i++; }\n}\n",
+    # A check in a function without a print, for each kind of array. The first call succeeds:
+    # today's compiler removes the check of a slice that always fails (#637).
+    *(f"fn at(a: {t}, i: i64) -> i64 {{\n    return a\n        [\n        i];\n}}\nfn main() {{\n    var a: {of} = [1, 2, 3];\n    print(at({arg}, 1));\n    print(at({arg}, {i}));\n}}\n"
+      for t, of, arg in (("i64[3]&", "i64[3]", "a"), ("i64[>..]&", "i64[>..]", "a"), ("i64[:]", "i64[3]", "a[..]")) for i in (-1, 2, 3, 77)),
+    *(f"fn part(a: {t}, i: i64, k: i64) -> i64 {{\n    return a\n        [\n        i..k].len;\n}}\n"
+      f"fn main() {{\n    var a: {of} = [1, 2, 3];\n    print(part({arg}, 1, 3));\n    print(part({arg}, {i}, {k}));\n}}\n"
+      for t, of, arg in (("i64[3]&", "i64[3]", "a"), ("i64[>..]&", "i64[>..]", "a"), ("i64[:]", "i64[3]", "a[..]")) for i, k in ((-1, 2), (2, 1), (1, 4), (0, 3), (3, 3), (-2, -1))),
+    # Text with a byte that is 0, as what a function ends with.
+    "fn stop(n: i64) -> i64 {\n    if n > 1 { return n; }\n    abort(\"a\\0b\");\n}\nfn main() {\n    print(stop(2));\n    print(stop(1));\n}\n",
     # Text that is not there as a slice.
     *(f"fn main() {{\n    var a{t} = \"a line\\n\";\n    {more}\n}}\n" for t in (": u8[7]", ": u8[>..]", "") for more in (
         "abort(\n        a);", "let r .= a;\n    abort(\n        r);")),

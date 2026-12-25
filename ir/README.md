@@ -700,10 +700,19 @@ build/ir/goose-with-ir -o FILE.c FILE.goose
 GOOSE_IR=none build/ir/goose-with-ir FILE.goose   # nothing from HIR
 ```
 
-Printed so far: functions in which every value and variable is an integer or a `bool`,
-with their calls, control flow and captured variables. Not if there is a `print`, a `defer`
-or a `return … from` in the function itself, or if it is a `simd fn`. A `return … from` in
-a function that it calls may leave it, or end in it.
+Printed so far: functions with integers, `bool`, references, slices and arrays of a fixed
+size, with their calls, control flow and captured variables. Not if
+
+* something in it changes how long an array is, or it has a `T[>..]` of its own,
+* one of its own arrays or values has more than 4,096 bytes,
+* it gives a `T[>..]`, or calls a function that takes one by value or gives one, though it may
+  take one itself,
+* there is a `print`, a `defer` or a `return … from` in it. One in a function that it calls
+  may leave it, or end in it,
+* it is a `simd fn`, or is handed a reusable array,
+* it has a type like `T[>..]&[2]` in it, and the program also has a `T[>..<]` of the same
+  elements: with that, it would be one type in HIR and two in C, or
+* it builds an array while the same one is being built around that.
 
 What a function has to keep to so that both kinds can call each other is asked of the
 compiler's generator, and not said twice: the signature, the order of the captured
@@ -713,7 +722,10 @@ the functions of [the runtime](../src/runtime/runtime.h).
 
 Each value is computed into a C variable. Those that are not needed at the same time share
 one, since a C compiler that does not optimize, as TinyCC, gives each variable a place in
-the function's frame. Without that, a recursion got only a third as deep as it does today.
+the function's frame. Without that, a recursion with integers got only a third as deep as it
+does today. With arrays of a fixed size as parameters or results it still gets only about half as deep. If
+they have more than 256 bytes, it is a quarter, or, if they are only read and handed on, a
+hundredth: each is copied up to three times, where the other generator hands on a pointer.
 
 A function is looked through before anything of it is written. If something in it cannot
 be printed, nothing of it has been.

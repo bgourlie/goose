@@ -1,5 +1,5 @@
-// A recursion gets about as deep as with functions of today's generator, also where a C
-// compiler does not optimize: values that are not needed at once share a variable.
+// A recursion with numbers gets about as deep as with functions of today's generator, also where
+// a C compiler does not optimize: values that are not needed at once share a variable.
 recursive fn steps(n: i64) -> i64 {
     if n == 0 { return 0; }
     let a = n * 3 + 1;
@@ -33,6 +33,20 @@ fn round(n: i64) -> i64 {
     while s % 7 != 0 { s += { let b = s + k; b - s }; if s > 10000 { break; } }
     return s + k;
 }
+// Each call has copies of an array, so with these it does not get as deep.
+recursive fn walk(next: i64[64], at: i64, n: i64) -> i64 {
+    if n == 0 { return at; }
+    return walk(next, next[at], n - 1) + 1;
+}
+recursive fn turned(a: i64[40], n: i64) -> i64[40] {
+    if n == 0 { return a; }
+    var b = a;
+    b[n % 40] += n;
+    return turned(b, n - 1);
+}
 fn main() {
     print(steps(230000), " ", eval(60000, 3), " ", round(5), " ", round(9));
+    var next = [0; 64];
+    for &x, i in next { x = (i * 5 + 3) % 64; }
+    print(walk(next, 0, 20000), " ", turned([1; 40], 15000)[7]);
 }

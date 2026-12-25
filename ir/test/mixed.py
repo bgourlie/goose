@@ -9,8 +9,8 @@
 3. The compiler's tests, samples and benchmarks, as far as they have such a function:
    with all of them from HIR, and with none. printed.txt has their names, and those of
    mixed/, a line for each program. If one is missing, that is a failure, and new ones are
-   named. Those that need a package with C or C++ in it are not run, nor are those that
-   TinyCC refuses. Times that a program prints are not compared. If it prints something
+   named. Those that need a package of the library with C or C++ in it are not run, nor are
+   those that TinyCC refuses. Times that a program prints are not compared. If it prints something
    else each time, only how it ends counts.
 4. With --random N, instead of all that, N random programs, where chance decides.
 5. With --native, also instead: the programs of 1 with gcc and clang, optimized or not,
@@ -45,6 +45,9 @@ MERGED = "copies.goose"
 DEFINED = re.compile(r"^static \w+ (\w+)\(.*\) \{$", re.M)
 # In these, a call that is never reached is left out, and with it the stacks that this function would need.
 FEWER = {"never.goose": b"fn given: "}
+# What today's generator makes of `x -= { return 1; y };`, in a debug build and otherwise.
+VOID = re.compile(rb"CodeGen::FixedSize\(goose::TypeExpr\*\): Assertion `false' failed|declaration of void object")
+BUILDING = re.compile(rb"^building the package .*\n", re.M)
 THREADS = b"JIT mode does not support threads yet"
 TIME = re.compile(rb"\d+(\.\d+)?(?= ?(ns|us|ms|s|sec|seconds)\b)")
 # The programs of mixed/. One of them has several files, which only one of can run.
@@ -124,6 +127,23 @@ def written(args, small, file):
         got = stacks(choice)
         if got != want:
             return differ(choice, got, want, file, "--stacks")
+    if file.name == "fixed.goose":
+        # What no output shows: that a T[0] has an element in C, which is copied with it, has
+        # a value. And that the other generator does hand over the same array twice.
+        c = small / "zero.c"
+        goose(args, "all", "-o", c, file)
+        body = re.search(r"^static a0_i64 empty_g\([^\n]*\{\n.*?^\}", c.read_text(), re.M | re.S)
+        if not body or body[0].count("memset(") != 4:
+            return f"FAIL {file}\nthe element of a T[0] has no value in C"
+        if not re.search(r"before_g\(&(\w+), 4, &\1\)", c.read_text()):
+            return f"FAIL {file}\nno function is handed the same array twice"
+    if file.name == "slices.goose":
+        # What is wrong without it only with MSVC: that a store through a slice has a pointer of its own.
+        c = small / "wide.c"
+        goose(args, "all", "-o", c, file)
+        body = re.search(r"^static \w+ wide_g\([^\n]*\{\n.*?^\}", c.read_text(), re.M | re.S)
+        if not body or not re.search(r"^    (\w+) = [^\n]*d_g\.data[^\n]*;\n(?:[^\n]*\n)*?    \1\[1\] = ", body[0], re.M):
+            return f"FAIL {file}\na store through a slice has no pointer of its own"
     if file.name == MERGED:
         made = []
         for choice in ("none", "all"):
@@ -152,8 +172,9 @@ def existing(args, small, file):
     if b"internal error" in made[2]:
         wrong = f"FAIL {file}\n{readable(made[2])}"
     def goes(choice, *debug):
-        """Some of them write files where they are."""
-        return timeless(ROOT / file, goose(args, choice, *debug, ROOT / file, cwd=tempfile.mkdtemp(dir=small)))
+        """Some of them write files where they are. The first to need a package builds it."""
+        got = timeless(ROOT / file, goose(args, choice, *debug, ROOT / file, cwd=tempfile.mkdtemp(dir=small)))
+        return *got[:2], BUILDING.sub(b"", got[2])
     how = "run"
     if tc.native_imports((ROOT / file).read_text(errors="replace")):
         how = "with a package in C, and not run"
@@ -178,12 +199,17 @@ def by_chance(args, small, seed):
     want = run(args, [args.goose_ir, "run", "--stdlib", args.stdlib, *debug, str(file)])
     if refusal(want):
         return "refused", 0, None
-    named = functions(args, small, file)[0]
+    named, made = functions(args, small, file)
+    void = False
     for choice in ("none", "all", f"chance:{seed}:50", f"chance:{seed + 1}:50"):
         got = goose(args, choice, *debug, file)
+        # If it fails without c.h, that is no surprise with it.
+        if VOID.search(got[2]) and (void or choice == "none"):
+            void = True
+            continue
         if got != want and not (endless(got) and endless(want) and (got[1].startswith(want[1]) or want[1].startswith(got[1]))):
             return "different", 0, f"FAIL {file}\n" + difference(f"GOOSE_IR={choice}", got, "as HIR", want)
-    return "same", sum(what == "ir" for _, what in named), None
+    return "without C from today's generator" if void else "same", sum(what == "ir" for _, what in named), None
 
 
 def native(args, small, pool):

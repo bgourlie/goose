@@ -5,7 +5,7 @@ the work goes, what each has to show, and when to stop. Each step still gets a s
 of its own before it is built. If one finds that this plan has to change, it is changed
 here in the same commit.
 
-**Where it is:** steps 1 and 2 are done.
+**Where it is:** steps 1 to 3 are done.
 
 ## 1. What it is for
 
@@ -49,7 +49,7 @@ functions in them, 2,469 are covered. About that many come within reach step by 
 | `print` | 2,264 | 641 | 6 |
 | `defer`, `return … from`, and exits while something is built | 2,468 | 647 | 8 |
 
-Step 2 came to 770, in 362 programs.
+Step 2 came to 770, in 362 programs, and step 3 to 1,578, in 506.
 
 In `bench/goose` it is 31 of 170 functions, and 4 of 32 programs as a whole. That is
 still too little to judge speed.
@@ -79,10 +79,12 @@ count of data stacks stay with today's generator, which works them out for all f
 alike. [Section 4](#4-what-both-generators-have-to-keep-to) says what a body has to keep to.
 
 **4. HIR still does not point into the tree.** The translation gives a table beside it:
-which specialization a function is, which variable a parameter or storage, and which type
-of the tree a type. Only the printing of C uses that table. One type in HIR can be two in
-C: an `i64[>..]&[2]` and an `i64[>..<]&[2]`. If a program has both, the functions that use
-them stay with today's generator. Only 1 of the 2,469 has such a type at all.
+which specialization a function is, which variable each storage is that it is handed, and
+which kinds of a `T[>..]` the program has. Only the printing of C uses that table. The
+other parameters are in the same order in both, and the types of the tree are made again
+from those of HIR. One type in HIR can be two in C: an `i64[>..]&[2]` and an
+`i64[>..<]&[2]`. If a program has the one, and an `i64[>..<]` anywhere, the functions that
+use it stay with today's generator. Only 1 of the 2,469 has such a type at all.
 
 **5. MIR is not another format.** It has the same data structures, text form, reader and
 printer, with more operations. The table of operations says for each whether it is for
@@ -123,6 +125,10 @@ A function from the IR is called by functions of today's generator, and calls th
   variable of the caller, and twice the same. The body never writes through it. As a
   caller, the IR always makes a copy when the argument's turn comes, and gives a fresh
   place for a result.
+* **Bugs of C compilers.** Two that today's generator works around concern the IR as well,
+  [msvc-block-local-address and msvc-slice-header-copy](../../test/cc_bugs/README.md): it
+  declares all variables at the start of the function, and stores through a slice by way of
+  a pointer of its own. It has not been tried with MSVC.
 * **Long returns.** A function that such a return can end in, with an array that grows as
   a result, saves the channel for that when it begins and puts it back at each exit. After
   a call, `gs_rf` is looked at before the results are, and cleared where the return ends.
@@ -232,8 +238,10 @@ by name or by chance, so that a wrong one can be found by halving.
 *Done when* these functions are printed by the IR, and the tests of section 7 pass.
 
 **3. References, slices and fixed-size arrays.**
-Places, loads and stores, and lengths and elements of arrays that grow but are only read.
-Arrays over 4,096 bytes wait for step 4.
+Places, loads and stores, and arrays that grow as far as their length stays the same: it is
+read, and their elements are read and changed. That can be an array that the function was
+given by value, too. Making one for a call waits for step 5, and arrays over 4,096 bytes
+wait for step 4.
 
 **4. A function's own stacks: the first real MIR.**
 Arrays that grow, reached by reference or local, and large fixed-size arrays: when they
@@ -245,6 +253,11 @@ is a result or passed by value yet, and no region can be left early.
 **5. Arrays that grow in calls.**
 As results, passed by value, and built by a call in a region; and whole assignment. A
 function that returns a local waits for step 7, since it would need a copy.
+
+Fixed-size arrays in calls, too: those over 4,096 bytes, and fewer copies of those over 256. A
+parameter that is only read is read where the caller has it, and what a call needs last
+is handed on itself. After step 3, a recursion with such arrays gets only a quarter as deep as
+today, or a hundredth if it only reads them, and calls that hand them on take longer.
 
 **6. `print`.**
 Text is built on a data stack with the runtime's own functions for numbers. A `print` that
@@ -279,8 +292,12 @@ on how many functions are still left out after step 8.
 The C is compared with that of today's generator from the same tree: speed with clang and
 TinyCC, size, the time that the compiler takes, and how deep a recursion can get. If TinyCC
 shows a real loss in any of these, values are folded into expressions, by all the rules of
-[ir.md, Appendix B](ir.md#appendix-b-folding-temporaries-into-c). What stage 2 cost and
-found is written down, with a recommendation for stage 3.
+[ir.md, Appendix B](ir.md#appendix-b-folding-temporaries-into-c). Today's generator also
+makes loops faster by itself, without the optimizer: it keeps the top and the length of an
+array that gets longer in C variables, fills arrays with `memset`, and divides by a magic
+number where the divisor stays the same. The C from the IR has none of that, so it is
+measured what that costs. What stage 2 cost and found is written down, with a
+recommendation for stage 3.
 
 After step 6 stage 3 could begin, if there is reason to: the optimization would have
 functions and whole programs to work on.
@@ -290,8 +307,9 @@ functions and whole programs to work on.
 * **The compiler's test suite**, run with `goose-with-ir` twice: with no function from the
   IR, and with all that are covered. Both have to fail in the same tests, those about the
   optimizer and BCE, and with gcc 16 two that write floats, which today's `goose -O0` fails
-  as well. A test that looks for something in the text of the C can
-  fail with the IR alone. So far one does: "loop shapes keep_chain_value".
+  as well. A test that looks for something in the text of the C can fail with the IR alone.
+  So far three do: "loop shapes keep_chain_value" and "shape_strip_div", and "bulk default
+  loops".
 * **A list of the functions that are covered**, as there is one of the programs. If one
   is no longer printed by the IR, that is a failure. For the others the reason is shown.
 * **Calls in all directions**: from the old generator to the IR, back, and between
