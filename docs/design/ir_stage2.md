@@ -5,7 +5,7 @@ the work goes, what each has to show, and when to stop. Each step still gets a s
 of its own before it is built. If one finds that this plan has to change, it is changed
 here in the same commit.
 
-**Where it is:** steps 1 to 8b are done.
+**Where it is:** steps 1 to 8b are done. Step 9 is not needed, as was measured.
 
 ## 1. What it is for
 
@@ -308,7 +308,7 @@ to this, the interpreter's stacks and the verifier for MIR. Calls hand on the fi
 stack. No array that grows is a result or passed by value yet, and no region can be left
 early. Whole assignment is covered, unlike planned, since that is only another region. A
 function stays with today's generator if its HIR makes a copy that the program does not ask
-for, until step 9.
+for. Step 9 says what more it would take.
 *Done when* the interpreter gives the same for HIR and for MIR, and the C does the same.
 
 **5. Arrays that grow in calls.**
@@ -336,7 +336,7 @@ of the place, once the local has been given back. The spec has it built behind t
 moved down, which does the same, as long as no exit takes that result back.
 
 A copy that the program did not ask for is right here, but for some of them the spec
-guarantees that there is none. Those are for step 9: where a call is handed the array, and
+guarantees that there is none. Step 9 is about those: where a call is handed the array, and
 only reads it.
 
 Today's generator does not look at what comes after the local in the same return. In
@@ -395,12 +395,44 @@ What is left out, until there are more functions that need it:
   without a copy. HIR does not say which slices are `const`.
 
 **9. The other results in their place.**
-What the branches of an `if` or a block give is built where it goes, without a temporary.
-For named results that the text does not settle, there have to be summaries of what a
-function reads and changes ([ir.md, 4.7](ir.md#47-effects)). `leads.h` says where a
-reference leads, and is needed for them, but does not say that. How far this goes depends
-on how many functions are still left out after step 8.
-*Done when* what is still left out is listed with its reason.
+The plan was to build what the branches of an `if` or a block give where it goes, without a
+temporary, and to have summaries of what each function reads and changes, for named results
+that the text of a function does not settle. How far that goes should depend on how many
+functions are left out without it. That was measured with the compiler's tests, samples and
+benchmarks, and it is none:
+
+* Of 7,888 functions, 2,452 come from the IR. 5,399 have no HIR, because of a struct (2,677 of them),
+  an enum (518), a float (505), an array of another kind (494), a global variable (396), an
+  optional (167), a coroutine (115), an extern function (107), a parallel loop (91), or something
+  that is rarer. If a function has several of these, only the first was counted.
+* 37 have HIR, and still are not from the IR: 16 are `simd` functions, 14 are tied by a
+  `return … from` to one without HIR, 4 have an array of more than 4,096 bytes, and 3 have to do
+  with reusable arrays. None is left out because of a copy that the program does not ask for.
+* 5 functions copy an array of their own into a result, and today's generator copies in each of
+  them, too. None puts a result aside.
+
+So **none of it is built**: not one more function would come from the IR. What is known, if
+there is a program that needs it one day:
+
+* *After a `guard`, the rest of a function is a branch of an `if`* in the syntax tree. In
+  `guard c else { return []; }  var r = f(); r.push(1); r`, that branch gives `r`, which is
+  copied. With `return r;` at the end it is not. HIR has no such branch any more, but a `copy`
+  where the `return` has a `move`, so translate.h has to say that `r` is a named result. And
+  [named.h](../../ir/named.h) leaves out what is declared in the block of a `return`, as `r` is
+  here.
+* *A call that only reads.* `return a, sum(a[..])` copies `a`, since the call could change it.
+  For that, each function would need a summary: whether it changes an array that it did not make
+  itself, also through a slice, a reference to an element, a captured variable, or another
+  function that it calls. If stage 3 needs summaries of effects, they should do for this as well.
+* *`xs.append(if c { f() } else { g() })`* builds an array of its own first, as `f` could change
+  `xs`, and so could a `defer` in a branch. The same summary would do for `f`, but not for the
+  `defer`. Functions with that come from today's generator.
+* *A `return` in what gives a result, with a `break` in it that has a value.* That `break` can be
+  what gives the result outside of the `return`, while the array of the `return` has been begun.
+  So this too is built in an array of its own first, and comes from today's generator.
+* *Arrays of a fixed size in the branches of an `if`* are copied once more than with today's
+  generator if they are literals. How many functions that concerns was not counted: they come
+  from the IR all the same.
 
 **10. Measure and decide.**
 The C is compared with that of today's generator from the same tree: speed with clang and

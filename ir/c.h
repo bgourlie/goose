@@ -27,7 +27,7 @@ struct ToC {
     // before this has said "", and then nothing can be in the way.
     string Why() {
         if (sp->sf->issimd) return "a simd fn";
-        // Until it is built where it belongs (docs/design/ir_stage2.md, step 9).
+        // What it would take to do without is in docs/design/ir_stage2.md, step 9.
         if (t.table[index].copies) return "a copy that the program does not ask for";
         stack.assign(f.storage.size(), -1);
         FindStacks(f.body);

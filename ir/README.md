@@ -978,9 +978,9 @@ compiler's generator, and not said twice: the signature, the order of the captur
 variables, which data stacks a call hands on, and what follows a call that a
 `return … from` can leave. No function needs more data stacks from the IR than from the
 other one, unless it puts results aside, or that builds an array where a result goes which is
-copied here: because it should be, or until step 9 of the plan, because a later call in the
-same `return` or in a `defer` could change it. How long a result is, the callee says, and the top of its stack
-is set by that: a function of the other generator can return with the top elsewhere, if it
+copied here: because it should be, or because a later call in the same `return` or in a
+`defer` could change it. How long a result is, the callee says, and the top of its stack is
+set by that: a function of the other generator can return with the top elsewhere, if it
 changes the array after that result has been evaluated. What an operation does is in c.h, mostly by one of the
 functions of [the runtime](../src/runtime/runtime.h).
 
