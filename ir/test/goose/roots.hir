@@ -319,7 +319,7 @@ fn pick(%a: i64& in #1 exact, %b: i64& in #2 exact, %first: bool) -> i64& in #1 
     return %v !5
 }
 
-fn after(%s: i64[:] in #1, %n: i64) -> i64[:] in #1 !12 {
+fn after(%s: i64[:] in #1, %n: i64) -> i64[:] in #1 cycle 1 !12 {
     %v = eq %n, 0:i64 !13
     if %v !13 {
         return %s !13
@@ -434,7 +434,7 @@ fn guessed() !22 {
     return !22
 }
 
-fn deeper(%n: i64) -> i64& !24 {
+fn deeper(%n: i64) -> i64& cycle 2 !24 {
     %v = add %n, 1:i64 !24
     %v#2 = call deeper(%v) !24
     local @r: i64& !24

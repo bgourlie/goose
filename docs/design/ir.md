@@ -44,7 +44,8 @@
 
 This is a proposal, written in December 2026. Its first stage is built, in
 [ir/](../../ir). [The HIR reference](../../ir/README.md) says what HIR consists of
-now, and what each operation means. The MIR syntax here is still a placeholder.
+now, and what each operation means, and [what there is of MIR](../../ir/README.md#mir) so
+far. The MIR syntax here is still a placeholder.
 
 ## 0. Summary
 
@@ -618,8 +619,9 @@ fn fill(%out: i64[>..]&, %xs: i64[:], %limit: i64) -> i64 {
 }
 ```
 
-**MIR.** The defer appears at both exits, and each push is three steps. The
-loop is a counted one, since nothing in the body can change `xs`:
+**MIR.** The defer appears at both exits, and each push is three steps. (As built so
+far, a `push` stays whole in MIR, and these are what it is said to do.) The loop is a
+counted one, since nothing in the body can change `xs`:
 
 ```
 fn fill(%out: ref i64[>..], %xs: slice i64, %limit: i64) -> i64
@@ -1324,7 +1326,8 @@ Some of those need more than a new operation:
 
 **MIR** keeps the control, scalar, check, place and call operations, except
 `defer`, `return from`, `for` over a path and the parallel loops. It replaces
-the rest with:
+the rest with the following. (Built so far are `take` and `give` for the room of an array,
+and what a call may use. `push`, `pop`, `truncate` and the regions stay as they are.)
 
 | Group | Operations |
 |---|---|

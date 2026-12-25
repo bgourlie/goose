@@ -89,13 +89,15 @@ using Operand = variant<Val, Place, StorageRef, SinkRef, Text>;
 //   a  a place or a slice value      t  text
 //   s  text, or a slice of bytes
 //   x  a value, a place or text      T  a type (Op::type, before the others)
-//   N  a result's number (Op::num)
+//   N  a number (Op::num): of a result, or of a data stack
 // Results: 0 none, 1 one, ? none or one, * as many as a callee or nothing.
 // Flags: R has a region which is written to through a sink, S has a syntax of
-// its own in the text form, E ends its block.
+// its own in the text form, E ends its block, H is only in HIR, M only in MIR.
 #define GOOSE_HIR_OPS(X) \
     /* Storage and memory. */ \
     X(LOCAL,         "local",          "@",     '0', "S") \
+    X(TAKE,          "take",           "N@",    '0', "M") \
+    X(GIVE,          "give",           "@",     '0', "M") \
     X(LOAD,          "load",           "p",     '1', "") \
     X(STORE,         "store",          "pv",    '0', "") \
     X(REF,           "ref",            "p",     '1', "") \
@@ -144,7 +146,7 @@ using Operand = variant<Val, Place, StorageRef, SinkRef, Text>;
     X(BUILD_RESULT,  "build result",   "N",     '0', "R") \
     X(WRITE,         "write",          "$v",    '0', "") \
     X(COPY,          "copy",           "$a",    '0', "") \
-    X(MOVE,          "move",           "$p",    '0', "") \
+    X(MOVE,          "move",           "$p",    '0', "H") \
     X(PRINT,         "print",          "",      '0', "R") \
     X(RENDER,        "render",         "$x",    '0', "") \
     /* Control. */ \
@@ -156,7 +158,7 @@ using Operand = variant<Val, Place, StorageRef, SinkRef, Text>;
     X(FOR,           "for",            "a",     '0', "S") \
     X(FOR_REF,       "for ref",        "a",     '0', "S") \
     X(COUNT,         "count",          "vv",    '0', "S") \
-    X(DEFER,         "defer",          "",      '0', "S") \
+    X(DEFER,         "defer",          "",      '0', "SH") \
     X(PRODUCE,       "produce",        "",      '0', "SE") \
     X(BREAK,         "break",          "",      '0', "SE") \
     X(CONTINUE,      "continue",       "",      '0', "SE") \
@@ -209,7 +211,8 @@ struct Op {
     vector<Operand> args;       // A call's: values, then storage, then sinks.
     vector<Block> blocks;
     TypeId type = NOTYPE;       // conv and wrap: the type to convert to.
-    int num = -1;               // build result: which one, from 0.
+    int num = -1;               // build result: which one, from 0. take: the stack.
+                                // call, in MIR: the first of the function's stacks that the callee may use.
     int label = -1;             // block and loops: its name, or -1. break, continue: its target.
     int callee = -1;            // call: Module::functions. return from: the function it leaves.
 };
@@ -273,6 +276,10 @@ struct Sink { string name; TypeId type = NOTYPE; };
 // are not in the module.
 //
 // `exported`: what is not in the module may call it, too.
+//
+// `mir`: it has been lowered (lower.h).
+//
+// `cycle`: those that can call each other have the same number, from 1. 0 says nothing.
 struct Function {
     string name;                // Unique in the module: one per specialization.
     int pos = -1;
@@ -286,7 +293,8 @@ struct Function {
     vector<string> labels;
     Block body;
     int nextop = 0, nextblock = 0;
-    bool exported = false, declared = false, returnsfrom = false;
+    bool exported = false, declared = false, returnsfrom = false, mir = false;
+    int cycle = 0;
     vector<int> leaves;         // Module::functions, or -1.
 };
 
@@ -345,6 +353,24 @@ struct Module {
         auto unused = ty.kind == T_BOOL ? 63 : 64 - ty.bits;
         v <<= unused;
         return { -1, t, ty.sign ? (uint64_t)((int64_t)v >> unused) : v >> unused };
+    }
+
+    // How many bytes a type takes in C, and what the address has to be a multiple of. Those of a
+    // T[>..] are its elements', which lie elsewhere. (A T[0] has room for one element there,
+    // which is not counted here.)
+    struct Room { int64_t size, align; };
+    Room RoomOf(TypeId t) const {
+        auto &i = types[t];
+        switch (i.kind) {
+            case T_BOOL:  return { 1, 1 };
+            case T_INT:   return { i.bits / 8, i.bits / 8 };
+            case T_REF:   return { types[i.sub].kind == T_GROW ? 16 : 8, 8 };
+            case T_SLICE: return { 16, 8 };
+            case T_GROW:  return { 0, RoomOf(i.sub).align };
+            case T_FIXED: break;
+        }
+        auto [size, align] = RoomOf(i.sub);
+        return { i.count && size > INT64_MAX / i.count ? INT64_MAX : size * i.count, align };
     }
 
     int AddPos(Pos p) {

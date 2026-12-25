@@ -49,6 +49,9 @@ PROGRAMS += [
       for what in ("xs[\n        i] = 7", "xs[\n        i] += 7", "xs.\n        pop_n(i)", "xs.resize(\n        i)", "xs.resize(\n        i & 9223372036854775811, 6)")),
     "fn main() {\n    var xs: i64[>..] = [1];\n    xs.pop();\n    print(xs);\n    print(1,\n        xs.pop());\n}\n",
     "fn main() {\n    var xs: i64[>..] = [1];\n    xs.resize(\n        -1, 5);\n}\n",
+    # The same in a function with no `print` in it, of which the C comes from the IR.
+    *(f"fn f(xs: i64[>..]&, n: i64) -> i64 {{\n    {what};\n    return xs.len;\n}}\nfn main() {{\n    var xs: i64[>..] = [1, 2];\n    print(f(xs, {n}));\n    print(f(xs, {n}));\n    print(f(xs, {n}));\n}}\n"
+      for n in (-1, 0, 1, 2, 3) for what in ("xs.\n        pop()", "xs.\n        pop_n(n)", "xs.resize(\n        n)", "xs.resize(\n        n, 6)")),
     # What comes first: the length, the index, the value, then the check.
     "fn main() {\n    var xs: i64[>..] = [1, 2];\n    print(xs[\n        block { xs.push(5); 2 }]);\n}\n",
     "fn main() {\n    var g: i64[>..] = [1, 2, 3];\n    fn grow() -> i64 { g.push(4); 4 }\n    print(g[\n        0..grow()]);\n}\n",
@@ -78,6 +81,9 @@ PROGRAMS += [
     # Text that is not there as a slice.
     *(f"fn main() {{\n    var a{t} = \"a line\\n\";\n    {more}\n}}\n" for t in (": u8[7]", ": u8[>..]", "") for more in (
         "abort(\n        a);", "let r .= a;\n    abort(\n        r);")),
+    # What takes the place of the array that is being built never gets finished.
+    *(f"fn f(c: bool) -> i64 {{\n    {how} block {{ [1, if c {{ break [7, abort(\n        \"stop\")]; }} else {{ 2 }}] }};\n    return xs[0];\n}}\n"
+      "fn main() {\n    print(f(false));\n    print(f(true));\n}\n" for how in ("var xs: i64[>..] = [5];\n    xs =", "let xs: i64[>..] =", "let xs: i64[2] =")),
     # What never returns can stand for a value of any type.
     "fn stop() -> i64[>..] { abort(\"stop\"); }\nfn main() {\n    let a: bool[>..] =\n        stop();\n    print(a);\n}\n",
     "fn stop() -> i64[>..], i64 { abort(\"stop\"); }\nfn main() {\n    let a, b =\n        stop();\n    print(a, b);\n}\n",

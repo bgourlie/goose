@@ -68,6 +68,8 @@ template<typename T> struct FlowWalk : Checks {
     virtual void Does(const Op &o) = 0;
     // An iteration of a loop begins, of which there may be another.
     virtual void Begins(const Op &) {}
+    // A block ends, or is left, and its defers have run.
+    virtual void Ends(size_t) {}
 
     // The T of each storage, and behind those what is known only further in. A
     // state further in only has more at its end.
@@ -96,7 +98,7 @@ template<typename T> struct FlowWalk : Checks {
     vector<Region> regions;
 
     // The blocks around this, and the defers they have come past.
-    struct Scope { size_t known, regions; vector<const Op *> defers; };
+    struct Scope { size_t known, regions; vector<const Op *> defers; vector<int> locals; };
     vector<Scope> scopes;
 
     // Where a break or continue to each label leads: out of which block, and
@@ -140,16 +142,18 @@ template<typename T> struct FlowWalk : Checks {
     void Bad(const string &message) { Found(Here(message)); }
 
     void Walk(const Block &b) {
-        scopes.push_back({ at.has.size(), regions.size(), {} });
+        scopes.push_back({ at.has.size(), regions.size(), {}, {} });
         const Op *before = nullptr;
         for (auto &o : b.ops) {
             op = &o;
             // Whether a call returns is not known here.
             if (o.kind == OP_UNREACHABLE && at.reached && !(before && before->kind == OP_CALL)) Bad("it can be reached");
             Does(o);
+            if (o.kind == OP_LOCAL) scopes.back().locals.push_back(get<StorageRef>(o.args[0]).id);
             before = &o;
         }
         Defers(scopes.back().defers);
+        if (at.reached) Ends(scopes.size() - 1);
         scopes.pop_back();
     }
 
@@ -182,6 +186,7 @@ template<typename T> struct FlowWalk : Checks {
             regions.resize(scopes[i].regions);
             at.has.resize(scopes[i].known);
             Defers(scopes[i].defers);
+            if (at.reached) Ends(i);
         }
         regions = within;
         auto left = at;

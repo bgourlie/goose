@@ -690,7 +690,8 @@ def main():
     jobs += [(text, false, (text,)) for text, *_ in runs.FALSE]
     ends = [text for text, *_ in runs.RESULTS] + [text for text, code, _ in runs.ENDS if code != 2] + runs.CLAIMS
     jobs += [(text, both, (["-"], whole(text), "programs of runs.py")) for text in ends]
-    jobs += [(text, both, (["-"], whole(text), "programs of runs.py", re.compile(re.escape(message.encode()) + rb"$", re.M))) for text, _, message in runs.MISTAKES]
+    jobs += [(text, both, (["-"], whole(text), "programs of runs.py", re.compile(re.escape(message.encode()) + rb"$", re.M))) for text, _, message in runs.MISTAKES
+             if not text.startswith("mir ")]
     jobs += [(p.name, both, ([*STDLIB, str(p)],)) for p in sorted((HERE / "goose").glob("*.goose")) + sorted((HERE / "programs").glob("*.goose"))]
     jobs += [(p.name, both, ([str(p)],)) for p in sorted((HERE / "programs").glob("*.hir"))]
     jobs += [(p, both, ([*STDLIB, p],)) for p in (HERE / "covered.txt").read_text().split()]

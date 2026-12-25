@@ -520,7 +520,7 @@ struct Watcher : Interpreter {
         if (holds.size() != k.holding.size()) Mistake("it ends, which was not found");
         for (size_t i = 0; i < holds.size(); i++) {
             auto &name = k.names[k.holding[i]];
-            auto Each = [&](const Object *o) { Fits(o->cells.data(), o->cells.size(), holds[i], cat("what is in ", o->name, " leads into ")); };
+            auto Each = [&](const Object *o) { Fits(Start(*o), Count(*o), holds[i], cat("what is in ", o->name, " leads into ")); };
             if (!name.level) { if (auto o = fr->storage[name.storage]; o && o->there) Each(o); }
             else for (auto &[o, born] : began[nframes - 1][k.holding[i]]) if (o->there && o->born == born) Each(o);
         }
@@ -554,7 +554,7 @@ struct Watcher : Interpreter {
                 Add((int)n, Slot(v), (size_t)sizes[fr->f->values[v].type]);
             }
             if (!name.level && fr->storage[name.storage]) is[n].insert({ fr->storage[name.storage], fr->storage[name.storage]->born });
-            if (name.next >= 0) for (auto &[o, _] : is[n]) Add(name.next, o->cells.data(), o->cells.size());
+            if (name.next >= 0) for (auto &[o, _] : is[n]) Add(name.next, Start(*o), Count(*o));
         }
         for (auto a : k.handed) for (auto b : k.handed) {
             if (a >= b || k.same.count({ a, b })) continue;

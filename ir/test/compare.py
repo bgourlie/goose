@@ -6,7 +6,8 @@ Without files it takes all of test/, samples/ and goose/ beside this, and the
 programs in failures.py. Each program is translated and run, as in a debug and as
 in a release build, and has to print the same, fail with the same message at the
 same place, and end with the same exit code. Its HIR also has to be the same after
-it was printed and read, and do the same. Programs that the compiler refuses are left
+it was printed and read, and do the same. So has what is made of it with every function
+as MIR that can be (functions.py says which). Programs that the compiler refuses are left
 out, if the translation refuses them for the same reason or the compiler does so later.
 So are those with something that HIR or the translation does not cover yet, which are
 counted by what it is.
@@ -19,7 +20,8 @@ only what they printed until then is compared, and the program counts as too muc
 
 With --random N it takes N random programs instead, those of the seeds from --seed
 on. `python ir/test/randoms.py SEED` prints one. A difference can also be a fault of
-the compiler, of the kind that WRONG has.
+the compiler, of the kind that WRONG has. One of these is so common there (VOID) that such
+a program is only compared as HIR and as MIR, and counts as "without C".
 """
 import argparse
 import os
@@ -83,6 +85,10 @@ def endless(result):
     return code is None or bool(FULL.search(errors)) or (code == STOPPED and b"stopped: " in errors)
 
 
+# What the compiler makes of `x -= { return 1; y };`, in a debug build of it and otherwise.
+VOID = re.compile(rb"CodeGen::FixedSize\(goose::TypeExpr\*\): Assertion `false' failed|declaration of void object")
+
+
 def refusal(result):
     """The errors that say why a program was refused, if it was. There can be warnings, and
     lists of directories, which depend on where the program is."""
@@ -113,7 +119,7 @@ def difference(this, ours, that, theirs):
 
 
 def compare(args, file, debug):
-    """What came of it (same, refused, not covered, too much, different), and the details."""
+    """What came of it (same, refused, not covered, too much, without C, different), and the details."""
     flags = ["--stdlib", str(args.stdlib), *(["--debug"] if debug else []), str(file)]
     ways = [args.goose_ir, "run", *flags], [args.goose, f"-O{args.O}", *flags]
 
@@ -149,13 +155,17 @@ def compare(args, file, debug):
         # Neither has an end. What they printed until they were stopped has to agree.
         if ours[1].startswith(theirs[1]) or theirs[1].startswith(ours[1]):
             return "too much", readable(ours[2]).strip().split("\n")[-1] or "it had to be stopped"
-    if ours != theirs or crashed:
+    void = args.random and VOID.search(theirs[2])
+    if (ours != theirs and not void) or crashed:
         return differ("as HIR", ours, "by the compiler", theirs)
     # The compiler's warnings come with the program, and not with its text.
     code, output, errors = run(args, [args.goose_ir, "run", "-"], hir[1])
     if (code, output, hir[2] + errors) != ours:
         return differ("run of what was printed", (code, output, hir[2] + errors), "of the program", ours)
-    return "same", ""
+    code, output, errors = run(args, [args.goose_ir, "run", "--mir", "-"], hir[1])
+    if (code, output, hir[2] + errors) != ours:
+        return differ("as MIR", (code, output, hir[2] + errors), "as HIR", ours)
+    return ("without C" if void else "same"), ""
 
 
 def mended(args, wrong, file):
@@ -235,7 +245,7 @@ def main():
         print(f"in WRONG, but the compiler gets it right: {text}")
     for reason, n in reasons.most_common():
         print(f"{n:6} not covered: {reason}")
-    print(", ".join(f"{ways[w]} {w}" for w in ("same", "different", "too much", "not covered", "refused")))
+    print(", ".join(f"{ways[w]} {w}" for w in ("same", "different", "too much", "without C", "not covered", "refused")))
     compared = ways["same"] + ways["different"] + ways["too much"]
     if not compared:
         print("nothing was compared")

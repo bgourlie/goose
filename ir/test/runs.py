@@ -22,6 +22,7 @@ A = "local @a: i64[>..] build init @a as $a { write $a, 1:i64 write $a, 2:i64 wr
 # An array of a reference to storage that has ended, which may be there but not be read.
 GONE = "local @r: i64&[>..] build init @r as $r { } scope { local @x: i64 store @x, 4:i64 %r = ref @x push @r, %r } %n = len @r "
 # An array @x that a function gave its contents.
+PLACED = "local @a: i64[>..] take 0, @a build init @a as $a { write $a, 1:i64 write $a, 2:i64 }"
 ONE = "local @o: i64[1] build init @o as $o { write $o, 1:i64 } %o = load @o local @x: i64[1] call put(%o) with @x !3 "
 
 
@@ -39,7 +40,22 @@ def fails(message, line=7):
     return f"goose runtime error: {message} (a.goose:{line})"
 
 
+# @a is built, and within that another time. That is all of it, or it is left.
+TWICE = ("local @a: TYPE block :b { build init @a as $a { write $a, 1:i64 block :c { build init @a as $c { write $c, 7:i64 "
+         "if LEFT { break :c } write $c, 8:i64 } break :b } write $a, 2:i64 } } " + show("@a") + "return")
+
 RESULTS = [
+    # What a region has built is its own, wherever that lies.
+    *((TWICE.replace("TYPE", t).replace("LEFT", left), out, None) for t in ("i64[2]", "i64[>..]") for left, out in (("true", "[1, 2]\n"), ("false", "[7, 8]\n"))),
+    # An array that a recursion holds. As MIR, each round would need one more stack.
+    ("fn main() { %n = call f(3:i64) !3 " + show("%n") + "return } fn f(%n: i64) -> i64 { local @a: i64[>..] build init @a as $a { write $a, %n } %c = gt %n, 0:i64 "
+     "if %c { %k = sub %n, 1:i64 !4 %m = call f(%k) !4 push @a, %m } %x = pop @a return %x }", "0\n", None),
+    # Two functions that call each other, of which only one says so.
+    ("fn main() { %n = call f(3:i64) !3 " + show("%n") + "return } fn f(%n: i64) -> i64 cycle 3 { %c = gt %n, 0:i64 if %c { %m = call g(%n) !4 return %m } return %n } "
+     "fn g(%n: i64) -> i64 { %k = sub %n, 1:i64 !5 %m = call f(%k) !5 return %m }", "0\n", None),
+    # A number that another cycle has is not given again.
+    ("fn main() { call f(1:i64) !3 return } mir fn f(%n: i64) cycle 1 { local @a: i64[>..] take 0, @a call g(%n) free 1 !4 give @a %c = gt %n, 1:i64 "
+     "if %c { call f(%n) free 0 !5 } return } fn g(%n: i64) { %c = gt %n, 1:i64 if %c { call g(%n) !6 } return }", "", None),
     # Integers.
     (calc("add", "127:i8", "1:i8"), "", fails("integer overflow (debug): 127 + 1 at i8")),
     (calc("add", "255:u8", "1:u8"), "0\n", None),
@@ -436,6 +452,16 @@ MISTAKES = [
     (A + "%q = ref @a build append @a as $b { build assign %q.* as $c { write $b, 1:i64 } } return", "write $b, 1:i64", "a region further in builds in @a"),
     # Control.
     (A + "call look() with @a !3 unreachable", "unreachable", "it is reached"),
+    # What refers to an array that has given back its place on a data stack.
+    (f"mir fn main() {{ {PLACED} %r = ref @a[0:i64 < 2:i64] give @a %v = load %r.* return }}", "%v = load %r.*", "the storage that it refers to has ended"),
+    (f"mir fn main() {{ {PLACED} %r = ref @a give @a %n = len %r.* return }}", "%n = len %r.*", "the storage that it refers to has ended"),
+    (f"mir fn main() {{ {PLACED} %n = len @a %s = slice @a, 0:i64, %n, %n give @a for %x in %s !1 {{ }} return }}", "for %x in %s !1",
+     "the storage that it refers to has ended"),
+    ("mir fn main() { local @a: i64[600] take 0, @a store @a[0:i64 < 600:i64], 5:i64 %r = ref @a[0:i64 < 600:i64] give @a %v = load %r.* return }", "%v = load %r.*",
+     "the storage that it refers to has ended"),
+    # It has nothing in it when it gets a place again.
+    ("mir fn main() { local @a: i64[600] count %i = 0:i64, 2:i64 { take 0, @a %n = eq %i, 1:i64 if %n { %v = load @a[7:i64 < 600:i64] } "
+     "store @a[7:i64 < 600:i64], 5:i64 give @a } return }", "%v = load @a[7:i64 < 600:i64]", "this part of @a was never stored"),
 ]
 
 # Ends that are none of the program's: exit code and what is said.

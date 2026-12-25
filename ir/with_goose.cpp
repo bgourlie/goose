@@ -16,6 +16,7 @@ namespace goose::hir {
 #include "hir_text.h"
 #include "flow.h"
 #include "verify.h"
+#include "lower.h"
 #include "translate.h"
 #include "c.h"
 
@@ -23,6 +24,7 @@ namespace goose::hir {
 
 // The program that is being compiled.
 static unique_ptr<Translator> made;
+static vector<string> staysHir;     // Of each function, why it is not made into MIR, or "".
 static unique_ptr<Choice> choice;
 
 // Once the program is checked, and before the generator has touched the tree.
@@ -31,6 +33,9 @@ void MakeForC(Ast &ast) {
     made->Functions();
     if (auto wrong = Verify(made->m); !wrong.empty())
         throw CompileError { cat("internal error: this HIR is not right: ", ProblemText(made->m, wrong[0])) };
+    staysHir = Lower(made->m);
+    if (auto wrong = Verify(made->m); !wrong.empty())
+        throw CompileError { cat("internal error: this MIR is not right: ", ProblemText(made->m, wrong[0])) };
     choice = make_unique<Choice>();
 }
 
@@ -54,13 +59,15 @@ bool EmitFromIr(CodeGen &cg, FnSpec *sp, bool er) {
     auto here = it != made->indices.end() && !made->m.functions[it->second].declared;
     auto name = here ? made->m.functions[it->second].name : string(sp->sf->qname);
     string why;
+    unique_ptr<ToC> c;
     if (!here) {
         for (auto &[one, reason] : made->tried) if (one == sp) why = cat("no HIR: ", reason.what);
         if (why.empty()) why = "no HIR";
     } else {
         if (cg.linedirs) why = "-g";
         else if (choice->how == "none") why = "not chosen";    // Nothing of c.h is in play then.
-        else why = ToC { cg, *made, sp, it->second }.Why();
+        else if (auto &stays = staysHir[it->second]; !stays.empty()) why = stays;
+        else why = (c = make_unique<ToC>(cg, *made, sp, it->second))->Why();
         if (why.empty() && !choice->Takes(name)) why = "not chosen";
     }
     Log(name, cat(cg.ast.sources[sp->sf->line.fileidx].first, ":", sp->sf->line.line), why.empty() ? "ir" : why);
@@ -79,10 +86,10 @@ bool EmitFromIr(CodeGen &cg, FnSpec *sp, bool er) {
         cg.L("static GS_TLS uint8_t gs_ran;");
         cg.L("if (!gs_ran) { gs_ran = 1; gs_os_write_stderr((sl_u8) { (uint8_t *)", CodeGen::CStr(line), ", ", line.size(), " }); }");
     }
-    auto decls = ToC { cg, *made, sp, it->second }.Body();
+    auto decls = c->Body();
     decls += cg.HoistAggregateDecls(cg.body);       // Of what the generator itself has written.
     cg.cscopes.clear();
-    cg.stackown[sp] = std::max(cg.stackown[sp], 0);
+    cg.stackown[sp] = std::max(cg.stackown[sp], c->nstacks);
     auto ret = cg.SigRet(sp);
     auto &cname = cg.curinfo->cname;
     CodeGen::SpecText st { sp, false, cg.code.size(), 0, { cname } };

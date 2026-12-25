@@ -12,6 +12,7 @@
 #include "../hir_text.h"
 #include "../flow.h"
 #include "../verify.h"
+#include "../lower.h"
 #include "../interp.h"
 #include "../leads.h"
 
@@ -333,6 +334,37 @@ static string Watched(Module &m, const function<void(vector<LeadsTo::Known> &)> 
     return in.Run().message;
 }
 
+// The interpreter finds what is wrong with places on data stacks by itself. The verifier
+// would not have let it come to that.
+static const struct { const char *message, *text; } unverified[] = {
+    { "@a has no place on a stack", "local @a: i64[>..] build init @a as $a { } return" },
+    { "@a has no place on a stack", "local @a: i64[>..] give @a return" },
+    { "@a has no place on a stack", "local @a: i64[2] build init @a as $a { write $a, 1:i64 write $a, 1:i64 } give @a return" },
+    { "@a still has its place on a stack", "scope { local @a: i64[>..] take 0, @a } return" },
+    { "@a has its place on this stack", "local @a: i64[>..] take 0, @a local @b: i64[>..] take 0, @b give @b give @a return" },
+    { "@a has its place on this stack", "local @a: i64[>..] take 2, @a call g() free 1 give @a return" },
+    { "@a has its place already", "local @a: i64[>..] take 0, @a take 1, @a return" },
+    { "@a is still being built", "local @a: i64[>..] take 0, @a build init @a as $a { give @a } return" },
+    { "elements are being built behind @a", "local @a: i64[>..] take 0, @a build init @a as $a { write $a, 1:i64 } "
+      "block :b { build append @a as $b { write $b, 2:i64 break :b } } push @a, 3:i64 give @a return" },
+    { "elements are being built behind @a", "local @a: i64[>..] take 0, @a build init @a as $a { write $a, 1:i64 } "
+      "block :b { build append @a as $b { write $b, 2:i64 break :b } } give @a return" },
+    { "elements are being built behind @a", "local @a: i64[>..] take 0, @a build init @a as $a { write $a, 1:i64 } "
+      "build append @a as $b { block :c { build append @a as $c { write $c, 2:i64 break :c } } write $b, 3:i64 } exit 0:i64" },
+    { "@a has no contents yet", "local @a: i64[2] take 0, @a build init @a as $a { write $a, 1:i64 write $a, 1:i64 } give @a %x = load @a return" },
+};
+
+// What a module prints, and how it ends.
+static string Ran(const Module &m, Outcome::How *how = nullptr) {
+    string s;
+    Interpreter in { m, [&](const string &line) { s += line; } };
+    in.steps = 20000;
+    in.calls = 2000;
+    auto end = in.Run();
+    if (how) *how = end.how;
+    return cat(s, (int)end.how, " ", end.code, " ", end.message, "\n");
+}
+
 static int Known() {
     auto good = ReadModule(source);
     auto failed = 0;
@@ -348,6 +380,13 @@ static int Known() {
         if (s.find(d.message) == string::npos) {
             failed++;
             printf("FAIL damage\n     expected: %s\n     got: %s", d.message, s.empty() ? "nothing\n" : s.c_str());
+        }
+    }
+    for (auto &u : unverified) {
+        auto m = ReadModule(cat("module debug mir fn main() { ", u.text, " } mir fn g() { local @b: i64[>..] take 1, @b give @b return }"));
+        if (auto s = Ran(m); Said(m).empty() || s.find(u.message) == string::npos) {
+            failed++;
+            printf("FAIL %s\n     expected: %s\n     got: %s", u.text, u.message, s.c_str());
         }
     }
     // What runs for ever can be stopped, even if it has no operation to count.
@@ -423,7 +462,7 @@ struct Random {
             if (o.args.empty()) o.args.push_back(Any(m, f));
             return o.args[Below(o.args.size())];
         };
-        switch (Below(34)) {
+        switch (Below(36)) {
             case 0:  o.kind = (OpKind)Below(OP_COUNT_ + 1); break;
             case 1:  Arg() = Any(m, f); break;
             case 2:  o.args.push_back(Any(m, f)); break;
@@ -445,8 +484,8 @@ struct Random {
             case 18: f.results.push_back(Index(m.types.size())); if (Below(4)) f.resultroots.emplace_back(); break;
             case 19: f.params.push_back(Index(f.values.size())); break;
             case 20: f.with.push_back(Index(f.storage.size())); break;
-            case 21: m.types[Below(m.types.size())] = { (TypeKind)Below(7), Below(2) != 0, 8, Index(m.types.size()), Below(3) }; break;
-            case 22: m.positions[Below(m.positions.size())] = { Below(2), Below(3) - 1 }; break;
+            case 21: if (!m.types.empty()) m.types[Below(m.types.size())] = { (TypeKind)Below(7), Below(2) != 0, 8, Index(m.types.size()), Below(3) }; break;
+            case 22: if (!m.positions.empty()) m.positions[Below(m.positions.size())] = { Below(2), Below(3) - 1 }; break;
             case 23: if (!m.types.empty()) m.types.pop_back(); break;
             case 24: m.Slice(Below(m.types.size())); break;
             case 25: if (!f.storage.empty()) f.storage[Below(f.storage.size())].kind = (StorageKind)Below(5); break;
@@ -468,21 +507,13 @@ struct Random {
             case 29: if (!f.storage.empty()) (Below(2) ? f.storage[Below(f.storage.size())].roots : f.storage[Below(f.storage.size())].given).push_back(AnyRoot(m, f)); break;
             case 30: if (!f.resultroots.empty()) f.resultroots[Below(f.resultroots.size())].push_back(AnyRoot(m, f)); break;
             case 31: { auto &said = Below(3) ? Below(2) ? f.declared : f.returnsfrom : f.exported; said = !said; break; }
+            case 33: f.mir = !f.mir; break;
+            case 34: f.cycle = Below(4) - 1; break;
             case 32: f.leaves.push_back(Index(m.functions.size())); break;
             default: o.id = Index((size_t)f.nextop); break;
         }
     }
 };
-
-// What the module prints, and how it ends.
-static string Ran(const Module &m) {
-    string s;
-    Interpreter in { m, [&](const string &line) { s += line; } };
-    in.steps = 20000;
-    in.calls = 2000;
-    auto end = in.Run();
-    return cat(s, (int)end.how, " ", end.code, " ", end.message, "\n");
-}
 
 int main(int argc, char **argv) {
     if (argc < 3) return Known();
@@ -503,6 +534,16 @@ int main(int argc, char **argv) {
                 auto again = ReadModule(PrintModule(m));
                 if (auto t = Said(again); !t.empty()) { printf("FAIL %s, seed %d:\n%s", argv[i], n, t.c_str()); return 1; }
                 if (auto a = Ran(m), b = Ran(again); a != b) { printf("FAIL %s, seed %d:\n%sand\n%s", argv[i], n, a.c_str(), b.c_str()); return 1; }
+                // Made into MIR it is right, too, and does the same, if it does not take too long.
+                auto lowered = m;
+                Lower(lowered);
+                if (auto t = Said(lowered); !t.empty()) { printf("FAIL %s, seed %d, as MIR:\n%s", argv[i], n, t.c_str()); return 1; }
+                Outcome::How how[2];
+                auto Mask = [](string s) { for (size_t at; (at = s.find(" free ")) != string::npos;) s.erase(at, s.find_first_not_of("0123456789", at + 6) - at); return s; };
+                if (auto a = Ran(m, &how[0]), b = Ran(lowered, &how[1]); how[0] != Outcome::STOPPED && how[1] != Outcome::STOPPED && Mask(a) != Mask(b)) {
+                    printf("FAIL %s, seed %d:\n%sand as MIR\n%s", argv[i], n, a.c_str(), b.c_str());
+                    return 1;
+                }
                 // And references lead only where they were found to.
                 if (auto a = Watched(m, [](auto &) {}, 20000); a.find("not found") != string::npos) { printf("FAIL %s, seed %d:\n%s\n", argv[i], n, a.c_str()); return 1; }
             }

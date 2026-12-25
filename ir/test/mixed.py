@@ -1,17 +1,18 @@
-"""Tests goose-with-ir, where the C of some functions comes from HIR:
+"""Tests goose-with-ir, where the C of some functions comes from the IR:
 
     python ir/test/mixed.py --goose build/ir/goose-with-ir --goose-ir build/ir/goose-ir
 
-1. The programs in mixed/, with many choices of which functions come from HIR, in each way
+1. The programs in mixed/, with many choices of which functions come from the IR, in each way
    that GOOSE_IR has. Those have to have run, and need as many data stacks as with the old
    generator.
 2. The small programs that fail, in failures.py. What each does is known from its HIR.
 3. The compiler's tests, samples and benchmarks, as far as they have such a function:
-   with all of them from HIR, and with none. printed.txt has their names, and those of
+   with all of them from the IR, and with none. printed.txt has their names, and those of
    mixed/, a line for each program. If one is missing, that is a failure, and new ones are
-   named. Those that need a package of the library with C or C++ in it are not run, nor are
-   those that TinyCC refuses. Times that a program prints are not compared. If it prints something
-   else each time, only how it ends counts.
+   named. None may need more data stacks than with the old generator. Those that need one of
+   the modules in C or C++ that come with Goose are not run, nor are those that TinyCC
+   refuses. Times that a program prints are not compared. If it prints something else each
+   time, only how it ends counts.
 4. With --random N, instead of all that, N random programs, where chance decides.
 5. With --native, also instead: the programs of 1 with gcc and clang, optimized or not,
    with and without the checks of a debug build, with sanitizers, and split. Those of 2,
@@ -30,7 +31,7 @@ from concurrent.futures import ThreadPoolExecutor
 from itertools import combinations
 from pathlib import Path
 
-from compare import MADE, NOT_COVERED, difference, endless, readable, refusal, run
+from compare import MADE, NOT_COVERED, VOID, difference, endless, readable, refusal, run
 from failures import PROGRAMS
 from randoms import program
 
@@ -43,11 +44,14 @@ RAN = re.compile(rb"^ran: (\S+)\n", re.M)
 # In this one, the generator makes a function twice, and only one stays, wherever it comes from.
 MERGED = "copies.goose"
 DEFINED = re.compile(r"^static \w+ (\w+)\(.*\) \{$", re.M)
-# In these, a call that is never reached is left out, and with it the stacks that this function would need.
-FEWER = {"never.goose": b"fn given: "}
-# What today's generator makes of `x -= { return 1; y };`, in a debug build and otherwise.
-VOID = re.compile(rb"CodeGen::FixedSize\(goose::TypeExpr\*\): Assertion `false' failed|declaration of void object")
-BUILDING = re.compile(rb"^building the package .*\n", re.M)
+STACKS = re.compile(rb"^fn (.*): (\d+) own, (\d+) with callees$", re.M)
+# These need fewer data stacks than with the old generator, and what calls them may, too: a
+# call that is never reached is left out, and with it the function. And a large array is built
+# in its place, and not on another stack first.
+FEWER = {"never.goose": ["given"], "fixed.goose": ["captured"], "large.goose": ["early", "beyond", "bytes", "set", "slices", "growers"]}
+# And these stay with the old generator, for a reason that is no fault.
+STAYS = {"growing.goose": ("copied", "a copy that the program does not ask for")}
+BUILDS = re.compile(rb"^building the package .*\n", re.M)
 THREADS = b"JIT mode does not support threads yet"
 TIME = re.compile(rb"\d+(\.\d+)?(?= ?(ns|us|ms|s|sec|seconds)\b)")
 # The programs of mixed/. One of them has several files, which only one of can run.
@@ -64,8 +68,16 @@ def timeless(file, result):
     return (result[0], *(TIME.sub(b"#", part) for part in result[1:])) if reads else result
 
 
+def stacks(args, small, file, choice):
+    """How many data stacks each function needs, or what is wrong."""
+    c = small / f"{abs(hash((file, choice)))}.stacks.c"
+    code, out, errors = goose(args, choice, "--stacks", "-o", c, file)
+    c.unlink(missing_ok=True)
+    return {name.decode(): (int(own), int(all)) for name, own, all in STACKS.findall(out)} if code == MADE else readable(errors)
+
+
 def functions(args, small, file, choice="all", *flags):
-    """The names of the functions in the C of a program, and for each `ir` or why it is not from HIR."""
+    """The names of the functions in the C of a program, and for each `ir` or why it is not from the IR."""
     log = small / f"{abs(hash((file, choice, flags)))}.log"
     result = goose(args, choice, *flags, "-o", log.with_suffix(".c"), file, GOOSE_IR_LOG=str(log))
     lines = [line.split("\t") for line in log.read_text().splitlines()] if log.exists() else []
@@ -89,9 +101,12 @@ def differ(choice, got, want, file, *flags):
 
 def written(args, small, file):
     """A program of mixed/."""
-    names = [name for name, what in functions(args, small, file)[0] if what == "ir"]
+    all = functions(args, small, file)[0]
+    names = [name for name, what in all if what == "ir"]
     if not names:
-        return f"FAIL {file}\nnone of it comes from HIR"
+        return f"FAIL {file}\nnone of it comes from the IR"
+    if file.name in STAYS and STAYS[file.name] not in all:
+        return f"FAIL {file}\nnot so: {STAYS[file.name]}"
 
     def some(choice, *flags, says="ir"):
         named, made = functions(args, small, file, choice, *flags)
@@ -99,15 +114,15 @@ def written(args, small, file):
     for choice, want in [("none", []), ("chance:7:0", []), ("chance:7:100", names), (f"range:1:{len(names)}", names[1:]),
                          *((f"range:{i}:{i + 1}", [name]) for i, name in enumerate(names))]:
         if (got := some(choice)) != want:
-            return f"FAIL {file}\nchosen: {choice}, but these come from HIR: {' '.join(got)}"
+            return f"FAIL {file}\nchosen: {choice}, but these come from the IR: {' '.join(got)}"
     if some("all", "-g") or not set(names) <= set(some("all", "-g", says="-g")):
-        return f"FAIL {file}\nsome of it comes from HIR with -g, or there is no C of it"
-    stacks = lambda choice: goose(args, choice, "--stacks", "-o", small / f"{file.stem}-{abs(hash(choice))}.c", file)
+        return f"FAIL {file}\nsome of it comes from the IR with -g, or there is no C of it"
     for debug in ((), ("--debug",)):
         want = goose(args, "none", *debug, file)
-        hir = run(args, [args.goose_ir, "run", "--stdlib", args.stdlib, *debug, str(file)])
-        if hir[0] != NOT_COVERED and hir != want:
-            return f"FAIL {file}\n" + difference("as HIR", hir, "none", want)
+        for how in (), ("--mir",):
+            hir = run(args, [args.goose_ir, "run", *how, "--stdlib", args.stdlib, *debug, str(file)])
+            if hir[0] != NOT_COVERED and hir != want:
+                return f"FAIL {file}\n" + difference("as MIR" if how else "as HIR", hir, "none", want)
         threads = THREADS in want[2]
         for choice in choices(names):
             got = goose(args, choice, *debug, file, GOOSE_IR_MARK="1")
@@ -117,16 +132,17 @@ def written(args, small, file):
             got = *got[:2], RAN.sub(b"", got[2])
             if got != want:
                 return differ(choice, got, want, file, *debug)
-    want = stacks("none")
-    if want[0] != MADE:
-        return f"FAIL {file} --stacks\n{readable(want[2])}"
-    if file.name in FEWER:
-        lines = want[1].splitlines(True), want[2].splitlines(True)
-        want = want[0], *(b"".join(line for line in part if not line.startswith(FEWER[file.name])) for part in lines)
-    for choice in choices(names) if file.name not in FEWER else ["all"]:
-        got = stacks(choice)
-        if got != want:
-            return differ(choice, got, want, file, "--stacks")
+    # With so little room, a stack is soon full that is not given back.
+    want, got = (goose(args, choice, "--stack-reserve", "64K", file) for choice in ("none", "all"))
+    if got != want:
+        return differ("all", got, want, file, "--stack-reserve 64K")
+    want = stacks(args, small, file, "none")
+    for choice in choices(names):
+        got = stacks(args, small, file, choice)
+        fewer = FEWER.get(file.name, [])
+        if (isinstance(want, str) or isinstance(got, str) or not {*want} - {*fewer} <= {*got} <= {*want}
+                or any(n[0] != want[f][0] and f not in fewer or n[0] > want[f][0] or n[1] != want[f][1] and not fewer or n[1] > want[f][1] for f, n in got.items())):
+            return f"FAIL {file} --stacks, GOOSE_IR={choice}\n{got}\nand not\n{want}"
     if file.name == "fixed.goose":
         # What no output shows: that a T[0] has an element in C, which is copied with it, has
         # a value. And that the other generator does hand over the same array twice.
@@ -165,7 +181,7 @@ def failing(args, file):
 
 
 def existing(args, small, file):
-    """What is wrong or None, the names that come from HIR, why the others do not, and how it was compared."""
+    """What is wrong or None, the names that come from the IR, why the others do not, and how it was compared."""
     named, made = functions(args, small, file)
     names = [name for name, what in named if what == "ir"]
     wrong = None
@@ -173,11 +189,17 @@ def existing(args, small, file):
         wrong = f"FAIL {file}\n{readable(made[2])}"
     def goes(choice, *debug):
         """Some of them write files where they are. The first to need a package builds it."""
-        got = timeless(ROOT / file, goose(args, choice, *debug, ROOT / file, cwd=tempfile.mkdtemp(dir=small)))
-        return *got[:2], BUILDING.sub(b"", got[2])
+        code, out, errors = timeless(ROOT / file, goose(args, choice, *debug, ROOT / file, cwd=tempfile.mkdtemp(dir=small)))
+        return code, out, BUILDS.sub(b"", errors)
     how = "run"
     if tc.native_imports((ROOT / file).read_text(errors="replace")):
-        how = "with a package in C, and not run"
+        how = "with a module in C, and not run"
+    if names and not wrong:
+        want, got = (stacks(args, small, ROOT / file, choice) for choice in ("none", "all"))
+        if isinstance(want, str) or isinstance(got, str):
+            wrong = f"FAIL {file} --stacks\n{want}\n{got}"
+        elif more := {name: (n, want.get(name)) for name, n in got.items() if name not in want or n[0] > want[name][0] or n[1] > want[name][1]}:
+            wrong = f"FAIL {file} --stacks\nmore than before: {more}"
     for debug in ((), ("--debug",)) if names and not wrong and how == "run" else ():
         want, got = goes("none", *debug), goes("all", *debug)
         if THREADS in want[2] and got == want:
@@ -215,7 +237,6 @@ def by_chance(args, small, seed):
 def native(args, small, pool):
     """Each kind of build has the programs of mixed/, and a part of those that fail. Many
     programs are in one executable."""
-    os.environ["GOOSE_HOME"] = str(small / "home")
     tc.use_sanitizer_suppressions()
     kinds = [(cc, *how) for cc in tc.find_ccs().values() for how in ((0, ("GS_DEBUG=1",), ()), (2, (), ()), (2, ("GS_DEBUG=1",), ()))]
     if tc.find_clang_c():
@@ -296,12 +317,13 @@ def main():
     bad, reasons = [], Counter()
     with tempfile.TemporaryDirectory(prefix="goose-mixed-") as small, ThreadPoolExecutor(args.jobs) as pool:
         small = Path(small)
+        os.environ["GOOSE_HOME"] = str(small / "home")
         if args.native:
             bad = native(args, small, pool)
         elif args.random:
             results = list(pool.map(lambda s: by_chance(args, small, s), range(args.seed, args.seed + args.random)))
             bad = [r[2] for r in results if r[2]]
-            print(", ".join(f"{n} {what}" for what, n in Counter(r[0] for r in results).items()), f"with {sum(r[1] for r in results)} functions from HIR")
+            print(", ".join(f"{n} {what}" for what, n in Counter(r[0] for r in results).items()), f"with {sum(r[1] for r in results)} functions from the IR")
         else:
             files = []
             for i, text in enumerate(dict.fromkeys(PROGRAMS)):
@@ -321,7 +343,7 @@ def main():
                 for line in LIST.read_text().splitlines():
                     file, *names = line.split()
                     if lost := set(names) - set(printed.get(file, ())):
-                        bad.append(f"FAIL {file}\nnot from HIR any more: {' '.join(sorted(lost))}")
+                        bad.append(f"FAIL {file}\nnot from the IR any more: {' '.join(sorted(lost))}")
                     printed[file] = [n for n in printed.get(file, ()) if n not in names]
                 for f, names in printed.items():
                     if names:
@@ -329,7 +351,7 @@ def main():
             for reason, n in reasons.most_common():
                 print(f"{n:6} {reason}")
             made = [r for r in third if r[1]]
-            print(f"{sum(len(r[1]) for r in made)} functions come from HIR, in {len(made)} programs:")
+            print(f"{sum(len(r[1]) for r in made)} functions come from the IR, in {len(made)} programs:")
             for how, n in Counter(r[3] for r in made).most_common():
                 print(f"{n:6} {how}, with {sum(len(r[1]) for r in made if r[3] == how)} functions")
     print("\n".join(bad))

@@ -1,4 +1,4 @@
-// Goose IR — C from HIR, for goose-with-ir (docs/design/ir_stage2.md). It prints the
+// Goose IR — C from MIR, for goose-with-ir (docs/design/ir_stage2.md). It prints the
 // body of one function after the other, between those of the compiler's own generator.
 //
 // What a function has to keep to so that both kinds can call each other comes from that
@@ -26,16 +26,33 @@ struct ToC {
     // before this has said "", and then nothing can be in the way.
     string Why() {
         if (sp->sf->issimd) return "a simd fn";
+        // Until it is built where it belongs (docs/design/ir_stage2.md, step 9).
+        if (t.table[index].copies) return "a copy that the program does not ask for";
+        stack.assign(f.storage.size(), -1);
+        FindStacks(f.body);
+        if (nstacks && !cg.sinfo.at(sp).needssp) return "a data stack that the signature does not have";
         for (auto &v : f.values) if (auto why = Why(v.type); !why.empty()) return cat("a value of type ", why);
-        for (auto &s : f.storage) {
-            // Of the caller's, only what is in it matters.
+        for (size_t i = 0; i < f.storage.size(); i++) {
+            // Of the caller's, and where it has its place on a data stack, only what is in it matters.
+            auto &s = f.storage[i];
             auto grows = m.types[s.type].kind == T_GROW;
-            if (grows && s.kind == L_LOCAL) return "a local array that grows";
-            if (auto why = Why(grows ? m.types[s.type].sub : s.type, s.kind == L_LOCAL); !why.empty()) return cat("storage of type ", why);
+            if (auto why = Why(grows ? m.types[s.type].sub : s.type, s.kind == L_LOCAL && stack[i] < 0 && !f.cycle); !why.empty()) return cat("storage of type ", why);
         }
         for (auto r : f.results) if (auto why = Why(r); !why.empty()) return cat("a result of type ", why);
         auto why = Taken(index);
         return why.empty() ? Why(f.body) : why;
+    }
+
+    // Of each storage, the number of the data stack that it has its place on, or -1. And how
+    // many the function uses.
+    vector<int> stack;
+    int nstacks = 0;
+    void FindStacks(const Block &b) {
+        for (auto &o : b.ops) {
+            if (o.kind == OP_TAKE) stack[get<StorageRef>(o.args[0]).id] = o.num;
+            if (o.kind == OP_TAKE) nstacks = max(nstacks, o.num + 1);
+            for (auto &inner : o.blocks) FindStacks(inner);
+        }
     }
 
     // What of a type is in the way. `whole`: there are values of it, or local storage.
@@ -63,7 +80,9 @@ struct ToC {
         for (auto &o : b.ops) {
             switch (o.kind) {
                 case OP_LOCAL: case OP_LOAD: case OP_STORE: case OP_REF: case OP_LEN: case OP_SLICE: case OP_TEXT:
-                case OP_BUILD_INIT: case OP_WRITE: case OP_COPY: case OP_CHECK_BOUNDS: case OP_CHECK_SLICE:
+                case OP_TAKE: case OP_GIVE: case OP_PUSH: case OP_POP: case OP_TRUNCATE:
+                case OP_BUILD_INIT: case OP_BUILD_ASSIGN: case OP_BUILD_APPEND: case OP_WRITE: case OP_COPY:
+                case OP_CHECK_BOUNDS: case OP_CHECK_SLICE: case OP_CHECK_POP: case OP_CHECK_POP_N: case OP_CHECK_RESIZE: case OP_CHECK_SHRINK:
                 case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: case OP_MOD:
                 case OP_AND: case OP_OR: case OP_XOR: case OP_SHL: case OP_SHR:
                 case OP_NEG: case OP_INV: case OP_NOT:
@@ -73,12 +92,8 @@ struct ToC {
                 case OP_PRODUCE: case OP_BREAK: case OP_CONTINUE: case OP_ABORT: case OP_EXIT: case OP_UNREACHABLE:
                     break;
                 case OP_RETURN:
-                    if (!o.blocks.empty()) return "a return that builds";
                     break;
                 case OP_CALL: {
-                    auto &callee = m.functions[o.callee];
-                    for (auto r : callee.results) if (m.types[r].kind == T_GROW) return "a call that gives an array that grows";
-                    for (auto w : callee.with) if (callee.storage[w].kind == L_OWNED) return "a call that takes an array that grows";
                     if (auto why = Taken(o.callee); !why.empty()) return why;
                     break;
                 }
@@ -99,7 +114,7 @@ struct ToC {
     // same variables.
     string Taken(int function) {
         auto &callee = m.functions[function];
-        auto &[spec, with] = t.table[function];
+        auto &[spec, with, _] = t.table[function];
         set<const VarDef *> here, there;
         for (size_t i = 0; i < with.size(); i++) if (callee.storage[callee.with[i]].kind == L_CAPTURED) here.insert(with[i]);
         for (auto vd : cg.sinfo.at(spec).freevars) {
@@ -143,10 +158,13 @@ struct ToC {
     // ---- Names --------------------------------------------------------------
 
     vector<string> values, places;      // Each value, and each storage as what can be assigned to.
-    vector<string> stacks;              // Of each storage that grows.
+    vector<string> stacks;              // Of each storage that grows, a pointer to its data stack.
+    vector<string> vars;                // The variable of each storage.
+    vector<string> ours;                // Pointers to the function's own data stacks.
 
-    // What builds a T[n].
-    struct Sink { int storage = -1; string at; };
+    // What a region builds. In a T[n], where the next element comes. A T[>..] has them at the
+    // top of its stack.
+    struct Sink { TypeId elem; string x, at, stack; };
     vector<Sink> sinks;
 
     struct Target {
@@ -175,7 +193,7 @@ struct ToC {
     Spot At(const Operand &o, bool stored = false) {
         if (holds_alternative<Val>(o)) return { Of(o), TypeOf(o), "" };
         auto &p = get<Place>(o);
-        auto spot = p.onvalue ? Spot { values[p.base], f.values[p.base].type, "" } : Spot { places[p.base], f.storage[p.base].type, stacks[p.base] };
+        auto spot = p.onvalue ? Spot { values[p.base], f.values[p.base].type, "" } : Whole(p.base);
         for (auto &s : p.steps) {
             if (stored && s.kind == S_INDEX && m.types[spot.type].kind == T_SLICE) {
                 auto start = Temp(CType(m.types[spot.type].sub) + " *");
@@ -239,6 +257,8 @@ struct ToC {
         values.resize(f.values.size());
         places.resize(f.storage.size());
         stacks.resize(f.storage.size());
+        vars.resize(f.storage.size());
+        ours.resize(nstacks);
         labels.resize(f.labels.size());
         sinks.resize(f.sinks.size());
         for (size_t i = 0; i < f.with.size(); i++) {
@@ -344,8 +364,14 @@ struct ToC {
         for (auto &o : b.ops)
             if (o.kind == OP_LOCAL) {
                 auto id = get<StorageRef>(o.args[0]).id;
-                unused[Kind(true, CType(f.storage[id].type))].push_back(places[id]);
+                unused[Kind(true, StoredCType(id))].push_back(vars[id]);
             }
+    }
+
+    // That of the variable of some storage. A T[n] on a data stack has a pointer to it.
+    string StoredCType(int id) {
+        auto ty = f.storage[id].type;
+        return m.types[ty].kind == T_GROW ? "gs_rhdr" : stack[id] >= 0 ? CType(ty) + " *" : CType(ty);
     }
 
     void Inside(const Block &b, const Op *around) {
@@ -377,7 +403,23 @@ struct ToC {
         switch (o.kind) {
             case OP_LOCAL: {
                 auto id = get<StorageRef>(o.args[0]).id;
-                places[id] = Variable(f.storage[id].name, CType(f.storage[id].type), true);
+                auto &x = vars[id] = Variable(f.storage[id].name, StoredCType(id), true);
+                places[id] = stack[id] >= 0 && m.types[f.storage[id].type].kind != T_GROW ? cat("(*", x, ")") : x;
+                break;
+            }
+            case OP_TAKE: {
+                auto id = get<StorageRef>(o.args[0]).id;
+                auto &s = ours[o.num];
+                if (s.empty()) s = Variable("", "gs_stack *", false);
+                stacks[id] = s;
+                cg.L(s, " = ", cg.SpIdx(o.num), ";");
+                if (m.types[f.storage[id].type].kind == T_GROW) cg.L(vars[id], ".base = ", s, "->top;");
+                else cg.L(vars[id], " = (", CType(f.storage[id].type), " *)", s, "->top; ", s, "->top += sizeof *", vars[id], ";");
+                break;
+            }
+            case OP_GIVE: {
+                auto id = get<StorageRef>(o.args[0]).id;
+                cg.L(stacks[id], "->top = ", m.types[f.storage[id].type].kind == T_GROW ? vars[id] + ".base" : "(uint8_t *)" + vars[id], ";");
                 break;
             }
             case OP_LOAD: Gives(At(o.args[0]).x); break;
@@ -430,29 +472,66 @@ struct ToC {
                 break;
             case OP_CHECK_DIVISOR: cg.L("if (", A(0), " == 0) gs_divfail(", Loc(), ");"); break;
             case OP_CHECK_ASSERT: cg.L("if (!", A(0), ") gs_abort(GS_E_ASSERT, ", Loc(), ");"); break;
+            case OP_CHECK_POP: cg.L("if (", A(0), " <= 0) gs_abort(GS_E_POP, ", Loc(), ");"); break;
+            case OP_CHECK_POP_N: cg.L("if ((uint64_t)", A(0), " > (uint64_t)", A(1), ") gs_abort(GS_E_POPN, ", Loc(), ");"); break;
+            case OP_CHECK_RESIZE: cg.L("if (", A(0), " < 0) gs_abort(GS_E_RESIZENEG, ", Loc(), ");"); break;
+            case OP_CHECK_SHRINK: cg.L("if (", A(0), " > ", A(1), ") gs_abort(GS_E_RESIZEFILL, ", Loc(), ");"); break;
 
-            // Only of a T[n].
-            case OP_BUILD_INIT: {
+            case OP_PUSH: {
+                auto a = At(o.args[0]);
+                Raise(a.stack, m.types[a.type].sub, A(1));
+                cg.L(a.x, ".len++;");
+                if (!o.results.empty()) Refer(values[o.results[0]], Element(a, cat(a.x, ".len - 1")));
+                break;
+            }
+            case OP_POP: {
+                auto a = At(o.args[0]);
+                auto elem = m.types[a.type].sub;
+                cg.L(a.x, ".len--;");
+                cg.L(a.stack, "->top -= ", SizeOf(elem), ";");
+                if (!o.results.empty()) Gives(cat("*(", CType(elem), " *)", a.stack, "->top"));
+                break;
+            }
+            case OP_TRUNCATE: {
+                auto a = At(o.args[0]);
+                cg.L(a.stack, "->top = ", a.x, ".base + ", A(1), " * ", SizeOf(m.types[a.type].sub), ";");
+                cg.L(a.x, ".len = ", A(1), ";");
+                break;
+            }
+
+            case OP_BUILD_INIT:
+            case OP_BUILD_ASSIGN:
+            case OP_BUILD_APPEND: {
+                auto a = o.kind == OP_BUILD_INIT ? Whole(get<StorageRef>(o.args[0]).id) : At(o.args[0]);
+                auto elem = m.types[a.type].sub;
                 auto &to = sinks[o.blocks[0].sink];
-                to = { get<StorageRef>(o.args[0]).id, Temp("int64_t") };
+                if (m.types[a.type].kind == T_GROW) {
+                    to = { elem, a.x, "", a.stack };
+                    // Nobody looks at it before its end.
+                    if (o.kind == OP_BUILD_ASSIGN) cg.L(a.stack, "->top = ", a.x, ".base;");
+                    Walk(o.blocks[0], &o);
+                    cg.L(a.x, ".len = (", CType(elem), " *)", a.stack, "->top - ", Start(a), ";");
+                    break;
+                }
+                to = { elem, a.x, Temp("int64_t"), "" };
                 // C gives a T[0] an element, which is copied with it.
-                if (auto &x = places[to.storage]; cg.HasUninitSlots(Tree(f.storage[to.storage].type))) cg.L("memset(&", x, ", 0, sizeof ", x, ");");
+                if (cg.HasUninitSlots(Tree(a.type))) cg.L("memset(&", a.x, ", 0, sizeof ", a.x, ");");
                 cg.L(to.at, " = 0;");
                 Walk(o.blocks[0], &o);
                 break;
             }
             case OP_WRITE: {
                 auto &to = sinks[get<SinkRef>(o.args[0]).id];
-                cg.L(places[to.storage], ".e[", to.at, "++] = ", A(1), ";");
+                if (to.at.empty()) Raise(to.stack, to.elem, A(1));
+                else cg.L(to.x, ".e[", to.at, "++] = ", A(1), ";");
                 break;
             }
             case OP_COPY: {
                 auto &to = sinks[get<SinkRef>(o.args[0]).id];
                 auto from = At(o.args[1]);
-                auto elem = m.types[from.type].sub;
-                cg.L("gs_memcpy(", places[to.storage], ".e + ", to.at, ", ", Start(from), ", (size_t)(", LenOf(from), " * ",
-                     cg.FixedSize(Tree(elem)), "));");
-                cg.L(to.at, " += ", LenOf(from), ";");
+                cg.L("gs_memcpy(", to.at.empty() ? to.stack + "->top" : cat(to.x, ".e + ", to.at), ", ", Start(from), ", (size_t)(", LenOf(from), " * ", SizeOf(to.elem), "));");
+                if (to.at.empty()) cg.L(to.stack, "->top += ", LenOf(from), " * ", SizeOf(to.elem), ";");
+                else cg.L(to.at, " += ", LenOf(from), ";");
                 break;
             }
 
@@ -532,6 +611,15 @@ struct ToC {
         }
     }
 
+    Spot Whole(int storage) const { return { places[storage], f.storage[storage].type, stacks[storage] }; }
+    int64_t SizeOf(TypeId ty) { return cg.FixedSize(Tree(ty)); }
+
+    // An element at the top of a data stack.
+    void Raise(const string &stack, TypeId elem, const string &x) {
+        cg.L("*(", CType(elem), " *)", stack, "->top = ", x, ";");
+        cg.L(stack, "->top += ", SizeOf(elem), ";");
+    }
+
     // The divisor is not 0. The helpers look for that once more.
     void Divide(const Op &o, const string &a, const string &b, const string &loc) {
         auto s = StorageOf(TypeOf(o.args[0]));
@@ -582,6 +670,7 @@ struct ToC {
             if ((int)i == info.cret) own = x;
             else args.push_back(cat("&", x));
         }
+        cg.stknext = o.num;
         // With what else the callee takes, and what follows if it was left by a
         // `return … from`: then it has given nothing.
         cg.EmitSpecInvoke(to, info.cname, args, {}, line, own, false);

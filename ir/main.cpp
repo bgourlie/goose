@@ -4,7 +4,7 @@
 //   goose-ir print [--types] FILE
 //       Prints HIR in its standard form; with the types of its values, and the
 //       numbers of its operations and blocks, as comments.
-//   goose-ir verify FILE
+//   goose-ir verify [--mir] FILE
 //       Says what is wrong with it, a line each. Nothing, if it is right.
 //   goose-ir check FILE
 //       Says where a variable may be used before it has a value, and where a `let`
@@ -14,7 +14,7 @@
 //       2 if the HIR is wrong; both say so on standard error.
 //   goose-ir leads FILE
 //       Says where each reference and slice may lead, a line each (leads.h).
-//   goose-ir run [--unchecked] [--leads] FILE
+//   goose-ir run [--unchecked] [--leads] [--mir] FILE
 //       Runs it, as the program it was made from would run. If something is
 //       wrong with it, it says so on standard error: after `mistake: `, with
 //       exit code 2, whether that shows before it runs or only then. If it has
@@ -22,6 +22,9 @@
 //       --unchecked, a use of a variable without a value is only a mistake if it
 //       happens. With --leads, where references lead is compared with what `leads`
 //       says, and not with the roots.
+//   goose-ir mir [--types] FILE
+//       Prints it with each function made into MIR that can be (lower.h), and before the
+//       others why not, as a comment. With --mir, `verify` and `run` take it like that.
 //   goose-ir functions FILE
 //       The functions of a .goose program, a line each, and after `not covered: ` why
 //       one is not made into HIR.
@@ -41,6 +44,7 @@
 #include "hir_text.h"
 #include "flow.h"
 #include "verify.h"
+#include "lower.h"
 #include "assigned.h"
 #include "interp.h"
 #include "leads.h"
@@ -57,7 +61,7 @@
 using namespace goose;
 
 static int Usage() {
-    fputs("usage: goose-ir print [--types] FILE\n       goose-ir verify FILE\n       goose-ir check FILE\n       goose-ir leads FILE\n       goose-ir run [--unchecked] [--leads] FILE\n       goose-ir functions FILE\n       goose-ir ops\n"
+    fputs("usage: goose-ir print [--types] FILE\n       goose-ir mir [--types] FILE\n       goose-ir verify [--mir] FILE\n       goose-ir check FILE\n       goose-ir leads FILE\n       goose-ir run [--unchecked] [--leads] [--mir] FILE\n       goose-ir functions FILE\n       goose-ir ops\n"
           "FILE is HIR, or a .goose program, which takes [--debug] [--functions] [--stdlib DIR]\n", stderr);
     return 2;
 }
@@ -138,7 +142,7 @@ int main(int argc, char **argv) {
         for (auto f : { stdin, stdout, stderr }) _setmode(_fileno(f), _O_BINARY);
     #endif
     string command, path, stdlib;
-    auto types = false, debug = false, unchecked = false, leads = false, functions = false;
+    auto types = false, debug = false, unchecked = false, leads = false, functions = false, mir = false;
     [[maybe_unused]] auto checkers = false;
     for (int i = 1; i < argc; i++) {
         string arg = argv[i];
@@ -149,6 +153,7 @@ int main(int argc, char **argv) {
         else if (arg == "--debug") debug = true;
         else if (arg == "--unchecked") unchecked = true;
         else if (arg == "--leads") leads = true;
+        else if (arg == "--mir") mir = true;
         else if (arg == "--functions") functions = true;
         else if (arg == "--stdlib" && i + 1 < argc) stdlib = argv[++i];
         else if (command.empty()) command = arg;
@@ -156,13 +161,13 @@ int main(int argc, char **argv) {
         else return Usage();
     }
     auto goose = path.ends_with(".goose");
-    if ((types && command != "print") || ((unchecked || leads) && command != "run") || (!goose && (debug || functions || !stdlib.empty() || command == "functions"))) return Usage();
+    if ((types && command != "print" && command != "mir") || ((unchecked || leads) && command != "run") || (mir && (leads || (command != "run" && command != "verify"))) || (!goose && (debug || functions || !stdlib.empty() || command == "functions"))) return Usage();
     if (command == "ops" && path.empty()) {
         string names;
         for (int i = 0; i < hir::OP_COUNT_; i++) Append(names, hir::Info((hir::OpKind)i).name, "\n");
         return WriteOut(names) ? 0 : 1;
     }
-    if (path.empty() || (command != "print" && command != "verify" && command != "check" && command != "leads" && command != "run" && command != "functions")) return Usage();
+    if (path.empty() || (command != "print" && command != "mir" && command != "verify" && command != "check" && command != "leads" && command != "run" && command != "functions")) return Usage();
     hir::Module m;
     if (goose) {
         auto made = hir::TranslateFile(path, stdlib, argv[0], debug, functions || command == "functions");
@@ -189,6 +194,17 @@ int main(int argc, char **argv) {
             fprintf(stderr, "%s:%d: error: %s\n", path.c_str(), e.line, e.message.c_str());
             return 1;
         }
+    }
+    vector<string> why;
+    if (mir || command == "mir") {
+        // It takes only what is right.
+        if (Wrong(m, !unchecked)) return 2;
+        why = hir::Lower(m);
+    }
+    if (command == "mir") {
+        hir::Printer p { m, nullptr, false, types, &why };
+        p.Print();
+        return WriteOut(p.s) ? 0 : 1;
     }
     if (command == "run") return Run(m, !unchecked, leads);
     if (command == "print") return WriteOut(hir::PrintModule(m, types)) ? 0 : 1;

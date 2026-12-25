@@ -35,8 +35,37 @@ fn captured(n: i64) -> i64 {
     return xs[0] + k;
 }
 
+// A temporary has its stack only while it is needed: not in a call before it is made, nor
+// where the condition is that it was made for.
+fn total(xs: const i64[:]) -> i64 { var s = 0; for x in xs { s += x; } return s; }
+fn once(n: i64) -> i64 { return n + total([n; 513]); }
+fn later(n: i64) -> i64 { return once(n) + total([n; 513]); }
+fn latest(n: i64) -> i64 { return later(n) + total([n; 513]) + total(copied(n)[..]); }
+fn copied(n: i64) -> i64[2] { let xs: i64[>..] = [n, once(n)]; return [xs[1], xs[0]]; }
+fn first(n: i64) -> i64 { if total([n; 600]) == 1200 && n > 0 { return later(n); } return 0; }
+fn second(n: i64) -> i64 { if n < 0 || total([n; 600]) == 1200 { return first(n); } return 1; }
+fn third(n: i64) -> i64 {
+    var k = 0;
+    while total([k; 600]) == 0 || (total([k; 700]) == 700 || (total([k; 800]) == 1600 && total([n; 900]) == 1800)) { k++; k += second(n) & 1; }
+    return k;
+}
+recursive fn down(n: i64, xs: i64[>..]&) -> i64 {
+    if n == 0 { return 0; }
+    xs.push(n);
+    return down(n - 1, xs) + total(copy(xs)[..]);
+}
+// What is assigned takes the place of what has been built so far.
+fn instead(c: i64) -> i64 {
+    var xs: i64[>..] = [5];
+    xs = block { [1, if c > 4 { break [7, abort("stop")]; } else { c }] };
+    return xs[1];
+}
+
 fn main() {
     let xs: i64[>..] = [plain(2), holding(3), above(4)];
     print(xs);
     print(turns(5), " ", captured(6));
+    for n in 4 { print(latest(n), " ", second(n), " ", third(n), " ", instead(n)); }
+    let ys: i64[>..] = [];
+    print(down(5, ys), " ", ys);
 }

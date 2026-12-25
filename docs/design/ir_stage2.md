@@ -5,7 +5,7 @@ the work goes, what each has to show, and when to stop. Each step still gets a s
 of its own before it is built. If one finds that this plan has to change, it is changed
 here in the same commit.
 
-**Where it is:** steps 1 to 3 are done.
+**Where it is:** steps 1 to 4 are done.
 
 ## 1. What it is for
 
@@ -49,7 +49,7 @@ functions in them, 2,469 are covered. About that many come within reach step by 
 | `print` | 2,264 | 641 | 6 |
 | `defer`, `return … from`, and exits while something is built | 2,468 | 647 | 8 |
 
-Step 2 came to 770, in 362 programs, and step 3 to 1,578, in 506.
+Step 2 came to 770, in 362 programs, step 3 to 1,578, in 506, and step 4 to 1,844, in 555.
 
 In `bench/goose` it is 31 of 170 functions, and 4 of 32 programs as a whole. That is
 still too little to judge speed.
@@ -144,7 +144,8 @@ that HIR does not have.
 
 ## 5. What MIR has to say
 
-Only for what HIR covers. Names are placeholders.
+Only for what HIR covers. What there is of it so far is described in
+[the reference](../../ir/README.md#mir).
 
 * **Which stack.** Every array that can grow has a stack: number *k* of this function,
   the destination of result *i*, or the one that came with a parameter or a captured
@@ -156,8 +157,12 @@ Only for what HIR covers. Names are placeholders.
 * **Large fixed-size arrays have a place, too.** Over 4,096 bytes that is a data stack,
   but in a recursion the native one. The place has to last until the last use, which can
   be after the block that made the value has ended.
-* **How a top moves.** `push`, `pop`, `truncate` and the `build` regions become: write
-  at the top, move the top, change the length, and set the top back.
+* **How a top moves.** The reference says for `push`, `pop`, `truncate` and the `build`
+  regions what they do to the top and when. They are not taken apart into writing at the top,
+  moving it and changing the length, as was planned first: nothing needs these parts by
+  themselves so far, and a `push` that is whole can be recognized as one. An exit that
+  gives up what is being built does need to set the top back by itself. That comes with
+  step 8.
 * **What a region is building** lies behind the array, and is not counted in its length
   until the end. A call into a region writes at the top as it is then, and gives its count
   apart. To give a region up is to set the top back to where the region began to write. That is
@@ -172,11 +177,11 @@ Only for what HIR covers. Names are placeholders.
 
 Control flow stays structured: `if`, loops, and blocks that can be left.
 
-**The interpreter gets real stacks for MIR.** Today it keeps values in cells, and what is
-being built apart from everything else. For MIR each data stack is a run of bytes with a
-top. It still knows which storage each byte belongs to, whether it was ever written, and
-whether its element is still there. The same address and type do not show that. A
-push has to find its array's end at the top.
+**The interpreter gets real stacks for MIR.** For HIR it keeps what is being built apart from
+everything else. For MIR each data stack is a run of values with a top, which is
+measured in bytes as in C. It still knows which storage each value belongs to, whether it was
+ever written, and whether its element is still there. The same address and type do not show
+that. A push has to find its array's end at the top.
 
 **The verifier for MIR** checks what the text shows:
 
@@ -244,15 +249,18 @@ given by value, too. Making one for a call waits for step 5, and arrays over 4,0
 wait for step 4.
 
 **4. A function's own stacks: the first real MIR.**
-Arrays that grow, reached by reference or local, and large fixed-size arrays: when they
-take a stack and when they give it back. The step that lowers to this, the interpreter's
-stacks and the verifier for MIR. Calls hand on the first free stack. No array that grows
-is a result or passed by value yet, and no region can be left early.
+Arrays that grow, reached by reference or local, and fixed-size arrays of more than 4,096
+bytes that are local: when they take a stack and when they give it back. The step that lowers
+to this, the interpreter's stacks and the verifier for MIR. Calls hand on the first free
+stack. No array that grows is a result or passed by value yet, and no region can be left
+early. Whole assignment is covered, unlike planned, since that is only another region. A
+function stays with today's generator if its HIR makes a copy that the program does not ask
+for, until step 9. Until step 6, a function in MIR can still have a `print` in it, but there
+is no C of one.
 *Done when* the interpreter gives the same for HIR and for MIR, and the C does the same.
 
 **5. Arrays that grow in calls.**
-As results, passed by value, and built by a call in a region; and whole assignment. A
-function that returns a local waits for step 7, since it would need a copy.
+As results, passed by value, and built by a call in a region. A function that returns a local waits for step 7, since it would need a copy.
 
 Fixed-size arrays in calls, too: those over 4,096 bytes, and fewer copies of those over 256. A
 parameter that is only read is read where the caller has it, and what a call needs last
@@ -296,7 +304,10 @@ shows a real loss in any of these, values are folded into expressions, by all th
 makes loops faster by itself, without the optimizer: it keeps the top and the length of an
 array that gets longer in C variables, fills arrays with `memset`, and divides by a magic
 number where the divisor stays the same. The C from the IR has none of that, so it is
-measured what that costs. What stage 2 cost and found is written down, with a
+measured what that costs. The worst found so far is a loop that pushes bytes, or fills an
+array with them: that takes up to 40 times as long with clang and gcc, since a store through
+a `uint8_t *` could change the top itself, and so the top is loaded and stored for each
+byte. With `i64` nothing is lost. What stage 2 cost and found is written down, with a
 recommendation for stage 3.
 
 After step 6 stage 3 could begin, if there is reason to: the optimization would have

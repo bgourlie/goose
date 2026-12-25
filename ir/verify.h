@@ -47,6 +47,75 @@ inline vector<Returning> ReturnsFrom(const Module &m) {
     return from;
 }
 
+// Of each function, the number of those that it can call and that can call it, from 1. 0 if
+// it cannot call itself. Only what the module shows.
+inline vector<int> Cycles(const Module &m) {
+    vector<set<int>> callees(m.functions.size());
+    for (size_t i = 0; i < callees.size(); i++) {
+        auto Walk = [&](auto &self, const Block &b) -> void {
+            for (auto &o : b.ops) {
+                if (o.kind == OP_CALL) callees[i].insert(o.callee);
+                for (auto &sub : o.blocks) self(self, sub);
+            }
+        };
+        Walk(Walk, m.functions[i].body);
+    }
+    // Tarjan's, with a stack of its own.
+    vector<int> cycle(callees.size()), number(callees.size()), low(callees.size()), open;
+    vector<char> isopen(callees.size());
+    struct At { int function; set<int>::const_iterator next; };
+    vector<At> path;
+    auto numbers = 0, cycles = 0;
+    auto Enter = [&](int i) {
+        number[i] = low[i] = ++numbers;
+        open.push_back(i);
+        isopen[i] = 1;
+        path.push_back({ i, callees[i].begin() });
+    };
+    for (size_t i = 0; i < callees.size(); i++) {
+        if (number[i]) continue;
+        for (Enter((int)i); !path.empty();) {
+            auto [at, next] = path.back();
+            if (next != callees[at].end()) {
+                path.back().next++;
+                if (!number[*next]) Enter(*next);
+                else if (isopen[*next]) low[at] = min(low[at], number[*next]);
+                continue;
+            }
+            path.pop_back();
+            if (!path.empty()) low[path.back().function] = min(low[path.back().function], low[at]);
+            if (low[at] != number[at]) continue;
+            auto alone = open.back() == at && !callees[at].count(at);
+            if (!alone) cycles++;
+            for (auto last = -1; last != at;) {
+                last = open.back();
+                open.pop_back();
+                isopen[last] = 0;
+                cycle[last] = alone ? 0 : cycles;
+            }
+        }
+    }
+    return cycle;
+}
+
+// Gives the functions that can call each other a number, where they have none.
+inline void NumberCycles(Module &m) {
+    auto cycles = Cycles(m);
+    map<int, int> given;
+    auto most = 0;
+    for (size_t i = 0; i < cycles.size(); i++) {
+        auto has = m.functions[i].cycle;
+        most = max(most, has);
+        if (cycles[i] && has) given.insert({ cycles[i], has });
+    }
+    for (size_t i = 0; i < cycles.size(); i++) {
+        if (!cycles[i] || m.functions[i].cycle) continue;
+        auto [it, fresh] = given.insert({ cycles[i], most + 1 });
+        most += fresh;
+        m.functions[i].cycle = it->second;
+    }
+}
+
 template<typename T, typename U> bool InRange(const T &table, U id) { return id >= 0 && (size_t)id < table.size(); }
 
 // ---- Shape ------------------------------------------------------------------
@@ -56,6 +125,7 @@ struct Shape : Checks {
     struct Entry { int defs = 0; bool used = false; };
     vector<Entry> values, storage, sinks, labels;
     set<int> ops, blocks;                           // Which ids are taken.
+    set<int> taken;                                 // The storage that there is a take of.
     int depth = 0;                                  // How many blocks are around this.
 
     bool ValidType(TypeId t) const { return InRange(m.types, t); }
@@ -216,6 +286,9 @@ struct Shape : Checks {
         labels.assign(fn.labels.size(), {});
         ops.clear();
         blocks.clear();
+        taken.clear();
+        if (fn.mir && fn.declared) Bad("it is only declared, which is neither HIR nor MIR");
+        if (fn.cycle < 0) Bad("a cycle's number is from 1");
         for (auto v : fn.params) DefineValue(v);
         for (auto l : fn.with) storage[l].defs++;
         if (!fn.body.binders.empty() || fn.body.sink >= 0) Bad("the function's body has binders or a sink");
@@ -376,7 +449,11 @@ struct Shape : Checks {
         }
 
         if (strchr(info.args, 'T') ? !ValidType(o.type) : o.type != NOTYPE) Bad("not the type that it takes");
-        if (strchr(info.args, 'N') ? o.num < 0 : o.num != -1) Bad("not the number that it takes");
+        if (o.kind == OP_CALL ? f->mir ? o.num < 0 : o.num != -1 : strchr(info.args, 'N') ? o.num < 0 : o.num != -1)
+            Bad(o.kind != OP_CALL ? "not the number that it takes" : f->mir ? "it does not say which stacks are free" : "only in MIR it says which stacks are free");
+        if (info.Has(f->mir ? 'H' : 'M')) Bad(cat("there is no ", info.name, " in ", f->mir ? "MIR" : "HIR"));
+        if (o.kind == OP_TAKE && !o.args.empty())
+            if (auto l = get_if<StorageRef>(&o.args[0]); l && !taken.insert(l->id).second) Bad("what it names has another take");
         if (o.kind == OP_CALL || o.kind == OP_RETURN_FROM ? !InRange(m.functions, o.callee) : o.callee != -1) Bad("not the function that it takes");
 
         auto named = loops || o.kind == OP_BLOCK || o.kind == OP_LOOP, jumps = o.kind == OP_BREAK || o.kind == OP_CONTINUE;
@@ -768,6 +845,12 @@ struct Types : Checks {
             case OP_EXIT:
                 Want(o, 0, i64, "the code");
                 break;
+            case OP_TAKE: case OP_GIVE: {
+                auto id = get<StorageRef>(o.args[0]).id;
+                if (f->storage[id].kind != L_LOCAL) Bad(cat(StorageName(id), " is not a local of ", f->name));
+                else if (!Array(f->storage[id].type)) Bad(cat(An(f->storage[id].type), " has no place on a data stack"));
+                break;
+            }
             case OP_LOCAL: case OP_LOAD: case OP_REF: case OP_TEXT: case OP_SCOPE: case OP_BLOCK: case OP_LOOP: case OP_DEFER:
             case OP_UNREACHABLE: case OP_COUNT_:
                 break;
@@ -1000,6 +1083,9 @@ struct Flow : FlowWalk<uint8_t> {
             case OP_LOCAL:
                 at.has[get<StorageRef>(o.args[0]).id] = H_NO;
                 break;
+            case OP_GIVE:
+                at.has[get<StorageRef>(o.args[0]).id] = H_NO;
+                break;
             case OP_PUSH:
             case OP_POP:
             case OP_TRUNCATE:
@@ -1129,6 +1215,150 @@ struct Flow : FlowWalk<uint8_t> {
     }
 };
 
+// ---- Data stacks ------------------------------------------------------------
+
+// Of a function in MIR: that its arrays have their places when they are used, no two the
+// same, and that whichever way it goes, each is given back.
+struct Stacks : FlowWalk<uint8_t> {
+    const vector<Returning> &from;      // ReturnsFrom.
+    vector<int> cycles;                 // Cycles.
+    vector<int> stack;                  // Of each storage that has a take, which one.
+
+    Stacks(Module &_m, vector<Problem> &_problems, const vector<Returning> &_from)
+        : FlowWalk(_m, _problems), from(_from), cycles(Cycles(_m)) {}
+
+    void Run(const Function &fn) {
+        f = &fn;
+        op = nullptr;
+        // Those that can call each other have to know it. In HIR it can be left out, and of two
+        // that differ only one is named.
+        auto index = &fn - m.functions.data();
+        for (size_t i = 0; cycles[index] && i < cycles.size(); i++) {
+            auto has = m.functions[i].cycle;
+            if (cycles[i] != cycles[index] || (has && has == fn.cycle)) continue;
+            if (!fn.mir && (!has || !fn.cycle || m.functions[i].mir || i > (size_t)index)) continue;
+            Bad(cat("it can call ", m.functions[i].name, " and be called by it, but they have not the same cycle"));
+            break;
+        }
+        if (!fn.mir) return;
+        stack.assign(fn.storage.size(), -1);
+        auto Find = [&](auto &self, const Block &b) -> void {
+            for (auto &o : b.ops) {
+                if (o.kind == OP_TAKE) stack[get<StorageRef>(o.args[0]).id] = o.num;
+                for (auto &sub : o.blocks) self(self, sub);
+            }
+        };
+        Find(Find, fn.body);
+        FlowWalk::Run(fn, vector<uint8_t>(fn.storage.size(), H_NO));
+    }
+
+    bool Needs(int id) const { return f->storage[id].kind == L_LOCAL && (stack[id] >= 0 || m.types[f->storage[id].type].kind == T_GROW); }
+    void Used(int id) {
+        if (!at.reached || !Needs(id) || at.has[id] == H_YES) return;
+        // Once is enough. But what was found in a loop is forgotten when it is gone through again.
+        auto what = cat(StorageName(id), " has no place on a data stack");
+        auto Told = [&](auto &p) { return p.function == f->name && p.message.starts_with(what); };
+        if (none_of(problems.begin(), problems.end(), Told)) Bad(cat(what, at.has[id] & H_YES ? " on some of the ways here" : ""));
+        at.has[id] = H_NO;
+    }
+    // The path of a loop is followed again in each round.
+    void Begins(const Op &o) override {
+        for (auto &a : o.args) if (auto p = get_if<Place>(&a); p && !p->onvalue) Used(p->base);
+    }
+    // Those that have a place, if only on some of the ways here.
+    template<typename F> void Each(F f) { for (size_t i = 0; i < stack.size(); i++) if (at.has[i] & H_YES) f((int)i); }
+
+    void Does(const Op &o) override {
+        if (!at.reached) { Inside(o); return; }
+        auto id = o.args.empty() || !holds_alternative<StorageRef>(o.args[0]) ? -1 : get<StorageRef>(o.args[0]).id;
+        switch (o.kind) {
+            case OP_LOCAL:
+                at.has[id] = H_NO;
+                return;
+            case OP_TAKE:
+                Each([&](int other) {
+                    if (other == id) Bad(cat(StorageName(id), " has a place already"));
+                    else if (stack[other] == o.num) Bad(cat(StorageName(other), " has its place on stack ", o.num));
+                });
+                at.has[id] = H_YES;
+                return;
+            case OP_GIVE:
+                if (stack[id] < 0) Bad(cat(StorageName(id), " never has a place on a data stack"));
+                else Used(id);
+                // An array of a fixed size only counts what it has so far. If the way leads out
+                // of the region from here, nothing has to be given up first.
+                for (auto &r : regions)
+                    if (Builds(*r.op, id) && Open(*r.op)) Bad(cat(StorageName(id), " is being built in ", SinkName(r.op->blocks[0].sink)));
+                at.has[id] = H_NO;
+                return;
+            default: break;
+        }
+        for (auto &a : o.args) {
+            if (auto p = get_if<Place>(&a); p && !p->onvalue) Used(p->base);
+            if (auto l = get_if<StorageRef>(&a)) Used(l->id);
+            if (auto s = get_if<SinkRef>(&a))
+                for (auto &r : regions) if (r.op->blocks[0].sink == s->id) BuildsIn(*r.op);
+        }
+        if (o.kind == OP_CALL) Call(o);
+        Inside(o);
+    }
+
+    void Call(const Op &o) {
+        auto &callee = m.functions[o.callee];
+        Each([&](int id) { if (stack[id] >= o.num) Bad(cat(StorageName(id), " has its place on stack ", stack[id], ", which it leaves to ", callee.name)); });
+        if (f->cycle && callee.cycle == f->cycle && o.num) Bad(cat(callee.name, " can call ", f->name, ", so it has to leave all stacks to it"));
+        if (from[o.callee].to.empty()) return;
+        Each([&](int id) { Bad(cat(callee.name, " can be left, and ", StorageName(id), " would not be given back")); });
+        for (auto &r : regions) if (Open(*r.op)) Bad(cat(callee.name, " can be left, and what is being built in ", SinkName(r.op->blocks[0].sink), " would not be given up"));
+    }
+
+    // A region writes to an array of a fixed size, or is done with it. One that grows cannot
+    // have been given back in it.
+    void BuildsIn(const Op &region) {
+        if (region.args.empty() || Open(region)) return;
+        if (auto l = get_if<StorageRef>(&region.args[0])) Used(l->id);
+        if (auto p = get_if<Place>(&region.args[0]); p && !p->onvalue) Used(p->base);
+    }
+
+    // Whether a region builds in this storage. It can also be what a reference leads to, which only the interpreter sees.
+    static bool Builds(const Op &o, int id) {
+        auto l = o.args.empty() ? nullptr : get_if<StorageRef>(&o.args[0]);
+        auto p = o.args.empty() ? nullptr : get_if<Place>(&o.args[0]);
+        return (l && l->id == id) || (p && !p->onvalue && p->base == id && p->steps.empty());
+    }
+
+    // Whether what a region builds lies on a data stack until its end.
+    bool Open(const Op &o) { return o.kind == OP_BUILD_RESULT || (o.kind != OP_PRINT && m.types[Typing { m, *f }.Of(o.args[0])].kind == T_GROW); }
+
+    void Inside(const Op &o) {
+        if (Info(o.kind).Has('R')) {
+            regions.push_back({ &o, 0, 0 });
+            Walk(o.blocks[0]);
+            op = &o;
+            regions.pop_back();
+            BuildsIn(o);
+            return;
+        }
+        auto returns = o.kind == OP_RETURN || o.kind == OP_RETURN_FROM;
+        if (returns && !o.blocks.empty()) Walk(o.blocks[0]);    // It leaves only once it has this.
+        op = &o;
+        if (at.reached && (returns || o.kind == OP_BREAK || o.kind == OP_CONTINUE))
+            for (auto i = returns ? 0 : scopes[targets[o.label].scope].regions; i < regions.size(); i++)
+                if (Open(*regions[i].op)) Bad(cat("what is being built in ", SinkName(regions[i].op->blocks[0].sink), " is not given up"));
+        if (returns) Leave(0);
+        else Control(o);
+    }
+
+    // Each way out of a block has to have given back what has its place in it.
+    void Ends(size_t scope) override {
+        for (auto id : scopes[scope].locals) {
+            if (!(at.has[id] & H_YES)) continue;
+            Bad(cat(StorageName(id), " is not given back", at.has[id] & H_NO ? " on some of the ways here" : ""));
+            at.has[id] = H_NO;
+        }
+    }
+};
+
 // Everything that is wrong with the module, or nothing. Without `contents`, that
 // storage may be used before it has contents is not said, unless it is a T[>..]. For
 // that is a rule of Goose's as well, which assigned.h looks after.
@@ -1145,7 +1375,7 @@ inline vector<Problem> Verify(Module &m, bool contents = true) {
     for (auto &fn : m.functions) shape.Claims(fn);
     if (!problems.empty()) return problems;
     auto from = ReturnsFrom(m);
-    if (Part(Types { { m, problems }, from }) && Part(Scopes { { m, problems } })) Part(Flow { m, problems, from, contents });
+    if (Part(Types { { m, problems }, from }) && Part(Scopes { { m, problems } }) && Part(Stacks { m, problems, from })) Part(Flow { m, problems, from, contents });
     return problems;
 }
 

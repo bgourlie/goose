@@ -54,6 +54,7 @@ struct Translator {
     struct Source {
         FnSpec *spec = nullptr;
         vector<VarDef *> with;
+        bool copies = false;    // Something new is built in a temporary, and copied to where it belongs.
     };
     vector<Source> table;
     unordered_map<const FnSpec *, int> indices;
@@ -142,6 +143,7 @@ private:
     unordered_map<const VarDef *, Home> homes;
     deque<Target> targets;          // One stays where it is while others are put behind it.
     vector<int> temps;              // Storage for the statement that is being made.
+    bool copies = false;            // As in Source.
 
     // What was found on a path that is followed again and stays the same: its
     // indices, and what it starts with if that is no variable.
@@ -406,6 +408,7 @@ private:
         temps.clear();
         homes.clear();
         Source source { sp, {} };
+        copies = false;
         for (auto &n : names) n.clear();
         vector<pair<VarDef *, Val>> values;
         for (size_t i = 0; i < sp->params.size(); i++) {
@@ -446,6 +449,7 @@ private:
         Claims();
         m.functions[index] = std::move(fn);
         table.resize(std::max(table.size(), (size_t)index + 1));
+        source.copies = copies;
         table[index] = std::move(source);
     }
 
@@ -587,6 +591,13 @@ private:
 
     void Export() {
         for (auto sp : beyond) if (indices.count(sp)) m.functions[indices[sp]].exported = true;
+        map<const FnSpec *, int> cycles;
+        for (size_t i = 0; i < made.size(); i++) {
+            const FnSpec *head = made[i];
+            if (!head->incycle) continue;
+            while (head->cyclelink) head = head->cyclelink;
+            m.functions[i].cycle = cycles.try_emplace(head, (int)cycles.size() + 1).first->second;
+        }
     }
 
     static int DepthOf(const Block &b) {
@@ -839,8 +850,14 @@ private:
 
     Val BinaryOf(Binary *b) {
         if (b->op == T_ANDAND || b->op == T_OROR) {
-            auto left = Value(b->left, m.Bool());
-            auto Right = [&] { return Value(b->right, m.Bool()); };
+            // What an operand needs for itself ends with it, and not with the statement.
+            auto Operand = [&](Node *n) {
+                Val v;
+                InScope([&] { v = Value(n, m.Bool()); }, n->line);
+                return v;
+            };
+            auto left = Operand(b->left);
+            auto Right = [&] { return Operand(b->right); };
             return b->op == T_ANDAND ? And(left, Right, b->line) : Or(left, Right, b->line);
         }
         auto op = OpOf(b->op);
@@ -1187,6 +1204,7 @@ private:
             // An i64[2] stays one: a T[>..] has a data stack, which no function
             // may hold when it calls itself.
             auto id = Temporary(Gives(n));
+            copies = copies || IsKind(Gives(n), T_GROW);
             Construct(n, Init(id));
             Region(want, [&](int sink) { Do(OP_COPY, { SinkRef { sink }, Spot(id) }, l); }, l);
         } else {

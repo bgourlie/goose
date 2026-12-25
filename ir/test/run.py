@@ -33,7 +33,7 @@ from itertools import zip_longest
 from pathlib import Path
 
 import runs
-from wrong import FLOW, OTHERS, RIGHT, TYPES
+from wrong import FLOW, OTHERS, RIGHT, STACKS, TYPES
 
 HERE = Path(__file__).resolve().parent
 STDLIB = ("--stdlib", HERE.parents[1] / "stdlib")
@@ -106,6 +106,11 @@ ERRORS = [
     ("fn f() { local @a: i64& static | nowhere }", 3, "expected static, in or outlives, found nowhere"),
     ("fn f(%a: i64& in #0) { return }", 3, "classes are numbered from 1"),
     ("fn f(%a: i64& in #a) { return }", 3, "expected a class, found a"),
+    ("fn f() cycle 0 { return }", 3, "cycles are numbered from 1"),
+    ("mir declare fn f()", 3, "expected 'fn', found declare"),
+    ("mir fn f() { call f() free }", 3, "expected a stack's number, found }"),
+    ("mir fn f() { local @a: i64[>..] take @a }", 3, "expected a stack's number, found @a"),
+    ("mir fn f() { local @a: i64[>..] take -1, @a }", 3, "-1 is out of range for a stack's number"),
     ("fn f() {\n local @a: i64& in @b of g\n return }", 4, "there is no function g"),
     ("fn f() {\n local @a: i64& in @b of g\n return }\nfn g() { return }", 4, "there is no @b in g"),
     ("fn f(%a: i64[>..][2]) { return }", 3, "i64[>..] cannot be an element"),
@@ -422,7 +427,7 @@ def main():
         return None if got == want else f"expected: {want}\n     got: {got}"
 
     def verify(text, where=None, message=None):
-        text = HEAD + (text if text.startswith(("fn ", "declare ")) else f"fn f() {{ {text} }}") + OTHERS
+        text = HEAD + (text if text.startswith(("fn ", "declare ", "mir ")) else f"fn f() {{ {text} }}") + OTHERS
         code, out, err = ir("verify", "-", text=text)
         # The operation's position is the one that it names.
         line = re.search(r" !(\d+)$", where or "")
@@ -435,8 +440,8 @@ def main():
         got = ir("verify", path)
         return None if got == (0, "", "") else f"got: {got}"
 
-    def outputs(path):
-        code, out, err = ir("run", path)
+    def outputs(path, *how):
+        code, out, err = ir("run", *how, path)
         got = out + err + (f"exit code {code}\n" if code else "")
         return differ(path.with_suffix(".out").read_text(encoding="utf-8").splitlines(), got.splitlines())
 
@@ -447,7 +452,11 @@ def main():
         return differ(path.with_suffix(".out").read_text(encoding="utf-8").splitlines(), got.splitlines())
 
     def run(text):
-        return ir("run", "-", text=runs.HEAD + (text if text.startswith(("fn ", "declare ")) else f"fn main() {{ {text} }}") + runs.OTHERS)
+        """As it is, and with all functions made into MIR that can be, which is the same."""
+        text = runs.HEAD + (text if text.startswith(("fn ", "declare ", "mir ")) else f"fn main() {{ {text} }}") + runs.OTHERS
+        hir, (code, out, err) = ir("run", "-", text=text), ir("run", "--mir", "-", text=text)
+        mir = code, out, re.sub(r" free \d+", "", err)     # Which it says of a call.
+        return hir if hir == mir else (code, out, f"{mir}, and not, as HIR, {hir}")
 
     def ends(text, out, end):
         want = (1, out, end + "\n") if isinstance(end, str) else (end or 0, out, "")
@@ -508,9 +517,9 @@ def main():
     jobs += [(name, layout, (text, want)) for name, text, want in LAYOUTS]
     jobs += [(message or "an empty module", error, (text, line, message)) for text, line, message in ERRORS]
     jobs += [("verify " + p.name, verified, (p,)) for p in programs + translations + singles]
-    jobs += [(text, verify, (text, where, message)) for text, where, message in TYPES + FLOW]
+    jobs += [(text, verify, (text, where, message)) for text, where, message in TYPES + FLOW + STACKS]
     jobs += [(text, verify, (text,)) for text in RIGHT]
-    jobs += [("run " + p.name, outputs, (p,)) for p in programs]
+    jobs += [(f"run {' '.join(how)}{p.name}", outputs, (p, *how)) for p in programs for how in ((), ("--mir",))]
     jobs += [("translate and run " + p.name, made, (p,)) for p in sorted((HERE / "programs").glob("*.goose"))]
     jobs += [(text, ends, (text, out, end)) for text, out, end in runs.RESULTS]
     jobs += [(text, stops, (text, code, message)) for text, code, message in runs.ENDS]

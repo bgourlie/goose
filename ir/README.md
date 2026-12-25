@@ -1,8 +1,8 @@
 # HIR reference
 
 HIR is the form a Goose program takes right after type checking. This file says
-what it consists of and what each operation means.
-[The design](../docs/design/ir.md) says why.
+what it consists of and what each operation means, and what [MIR](#mir), its next
+form, has besides. [The design](../docs/design/ir.md) says why.
 
 | File | |
 |---|---|
@@ -15,8 +15,9 @@ what it consists of and what each operation means.
 | [leads.h](leads.h) | [where references lead](#where-references-lead), without the roots, and a run that is compared with that |
 | [translate.h](translate.h) | the translator: makes HIR of a program that the type checker has accepted |
 | [from_goose.cpp](from_goose.cpp) | from a file to HIR: the compiler's parser and checker, then the translator |
+| [lower.h](lower.h) | makes [MIR](#mir) of HIR |
 | [main.cpp](main.cpp) | `goose-ir`, the program that works on it |
-| [c.h](c.h) | prints a function as [C](#c-from-hir), and chooses which ones |
+| [c.h](c.h) | prints a function in MIR as [C](#c-from-hir), and chooses which ones |
 | [with_goose.cpp](with_goose.cpp) | `goose-with-ir`, the compiler with that in it |
 | [patched.cmake](patched.cmake) | makes changed copies of the compiler's files, for `goose-with-ir` ([with_ir.cmake](with_ir.cmake)) and `goose-ir-past` ([past.cmake](test/past.cmake)) |
 | [test/](test) | programs written in HIR by hand and in Goose, and the test scripts |
@@ -28,6 +29,7 @@ build/ir/goose-ir verify ir/test/programs/receiver_push.hir    # says what is wr
 build/ir/goose-ir run ir/test/programs/receiver_push.hir       # does what the program does
 build/ir/goose-ir check ir/test/programs/receiver_push.hir     # which variables may have no value
 build/ir/goose-ir leads ir/test/programs/receiver_push.hir     # where references may lead
+build/ir/goose-ir mir ir/test/programs/receiver_push.hir       # as MIR. --mir verifies or runs that
 build/ir/goose-ir print --debug ir/test/goose/forms.goose      # the same with a Goose program
 build/ir/goose-ir functions ir/test/single/parts.goose         # which of its functions are covered
 build/ir/goose-ir print --functions ir/test/single/parts.goose # each of these by itself
@@ -686,13 +688,89 @@ elements that a loop goes over, what is in all storage after a reference was wri
 call has ended, and which of a function's names are the same storage.
 If something is not among the answers, that is a mistake, `… which was not found`.
 
+## MIR
+
+In HIR an array that can grow has contents, and nothing says where they are. MIR says
+that: which data stack an array has its place on, from when to when, and which stacks a
+call may use. [lower.h](lower.h) makes it of HIR, one function at a time. A function
+with `mir` before its `fn` is in MIR. What cannot be made into MIR yet stays HIR, and a
+module can have both.
+
+```
+mir fn total(%xs: i64[:]) -> i64 !1 {
+    local @all: i64[>..] !2
+    take 0, @all !2
+    build init @all as $all !2 {
+        copy $all, %xs
+    }
+    %r = ref @all
+    call more(%r) free 1 !3
+    %n = len @all
+    give @all !4
+    return %n !4
+}
+```
+
+All that MIR has in common with HIR means the same in both. It has no `move` and no
+`defer`, and these besides:
+
+| | |
+|---|---|
+| `take K, @x` | `@x`, a `T[>..]` or `T[n]` of the function's own, gets its place at the top of the function's data stack `K`. They are counted from 0. There is only one `take` of an array in the whole text. |
+| `give @x` | It ends there: the top of its stack is again where it was at the `take`. Its contents are gone, if it had any. |
+| `call f(%a) free N` | `f` may use the function's stacks from `N` on. Its own stack 0 is that one. |
+| `fn f() cycle N` | Those with the same number can call each other, and so be called again before they are done. HIR can say it, too, and MIR has to. |
+
+A `T[>..]` has to have a place when it is used, and so has a `T[n]` that there is a
+`take` of. Without one, a `T[n]` is a variable of the function. It gets one if it has
+more than 4,096 bytes, but not in a function that can call itself, where each round
+would hold on to the stack.
+
+HIR declares the temporaries of a statement before everything that the statement does.
+The `take` comes later, right before the first operation of that block that uses the
+array: a call before that can have the stack. The `give` is at the end of the block, and
+before each exit out of it.
+
+**The top of a stack** is where the next element goes. The place of a `T[n]` is all of
+it from the start. For a `T[>..]` this is what the operations do besides:
+
+| | |
+|---|---|
+| `push` | The top has to be at the end of the array. The element is written there, the top goes behind it, and the length is one more. |
+| `pop`, `truncate` | The length gets less, and the top goes to the new end. |
+| `build init`, `build append` | The first `write` or `copy` finds the top at the end of the array, and each moves it. The array has them when the region ends: its length is then as far as the top. |
+| `build assign` | The same, once the array is empty. |
+
+If a region takes the place of one around it, what that has built so far is removed
+first.
+
+So a stack has only one array at a time that can get longer: that of the last `take`.
+
+The verifier checks, whichever way a function goes: that what is used has its place,
+that no two have the same stack at the same time, even if both are empty, that each is
+given back before its block ends or is left, that a call leaves alone the stacks that
+are in use, and that a function that can be called again leaves all of them alone. An
+exit may not leave a region that builds a `T[>..]`, and nor may a call that a
+`return … from` can leave: what is above the array would stay there. A `T[n]` has all its
+place from the start, and can be given back while it is being built, if the way then
+leads out of there. The interpreter has the stacks as they are, with the size of
+everything in bytes. It checks once more that what gets longer is at the top, and that a
+reference to an array is not used after its `give`.
+
+Not made into MIR so far: functions with a `defer`, a `return … from` or a `T[>..]` as a
+result, those that call one with such a result or that takes a `T[>..]` by value, and
+those with an exit that gives up an array or a text that is being built. Nor those where
+a call that may not come back, or that may call the function again, finds something of it
+on a stack.
+
 ## C from HIR
 
-`goose-with-ir` is `goose`, but the body of a function comes from HIR if [c.h](c.h) can
-print all of it. The other functions, and everything around them, come from the
-compiler's own generator, into the same C file. So does all of a program that is
-compiled with `-g`. The optimizer and the removal of bounds checks are off, for all
-functions: both would change the tree that HIR was made from.
+`goose-with-ir` is `goose`, but the body of a function comes from the IR if [c.h](c.h)
+can print all of it: its HIR is made into [MIR](#mir), and that is printed. The other
+functions, and everything around them, come from the compiler's own generator, into the
+same C file. So does all of a program that is compiled with `-g`. The optimizer and the
+removal of bounds checks are off, for all functions: both would change the tree that HIR
+was made from.
 
 ```sh
 build/ir/goose-with-ir FILE.goose               # runs it, as `goose` does
@@ -700,15 +778,14 @@ build/ir/goose-with-ir -o FILE.c FILE.goose
 GOOSE_IR=none build/ir/goose-with-ir FILE.goose   # nothing from HIR
 ```
 
-Printed so far: functions with integers, `bool`, references, slices and arrays of a fixed
-size, with their calls, control flow and captured variables. Not if
+Printed so far: functions with integers, `bool`, references, slices and arrays, with
+their calls, control flow and captured variables. Not if
 
-* something in it changes how long an array is, or it has a `T[>..]` of its own,
-* one of its own arrays or values has more than 4,096 bytes,
-* it gives a `T[>..]`, or calls a function that takes one by value or gives one, though it may
-  take one itself,
-* there is a `print`, a `defer` or a `return … from` in it. One in a function that it calls
-  may leave it, or end in it,
+* it is not made into [MIR](#mir),
+* there is a `print` in it,
+* an array of more than 4,096 bytes is a parameter or a result, or is copied as a whole,
+* it needs a copy that the program does not ask for: what `xs.append` gets from an `if`
+  or a block is built elsewhere first,
 * it is a `simd fn`, or is handed a reusable array,
 * it has a type like `T[>..]&[2]` in it, and the program also has a `T[>..<]` of the same
   elements: with that, it would be one type in HIR and two in C, or
@@ -717,15 +794,17 @@ size, with their calls, control flow and captured variables. Not if
 What a function has to keep to so that both kinds can call each other is asked of the
 compiler's generator, and not said twice: the signature, the order of the captured
 variables, which data stacks a call hands on, and what follows a call that a
-`return … from` can leave. What an operation does is in c.h, mostly by one of
-the functions of [the runtime](../src/runtime/runtime.h).
+`return … from` can leave. No function needs more data stacks from the IR than from the
+other one. What an operation does is in c.h, mostly by one of the functions of [the
+runtime](../src/runtime/runtime.h).
 
-Each value is computed into a C variable. Those that are not needed at the same time share
-one, since a C compiler that does not optimize, as TinyCC, gives each variable a place in
-the function's frame. Without that, a recursion with integers got only a third as deep as it
-does today. With arrays of a fixed size as parameters or results it still gets only about half as deep. If
-they have more than 256 bytes, it is a quarter, or, if they are only read and handed on, a
-hundredth: each is copied up to three times, where the other generator hands on a pointer.
+Each value is computed into a C variable. Those that are not needed at the same time
+share one, since a C compiler that does not optimize, as TinyCC, gives each variable a
+place in the function's frame. Without that, a recursion with integers got only a third as
+deep as it does today. With arrays of a fixed size as parameters or results it still gets
+only about half as deep. If they have more than 256 bytes, it is a quarter, or, if they
+are only read and handed on, a hundredth: each is copied up to three times, where the
+other generator hands on a pointer.
 
 A function is looked through before anything of it is written. If something in it cannot
 be printed, nothing of it has been.
@@ -738,7 +817,8 @@ Three variables of the environment are for finding a mistake:
 | `GOOSE_IR_LOG` | a file to which a line is added for each function: its name, where it is, and `ir` or why not |
 | `GOOSE_IR_MARK` | if set, each function from HIR says so when it first runs in a thread |
 
-If a program goes wrong with `all` and not with `none`, halving the range finds the function.
+If a program goes wrong with `all` and not with `none`, halving the range finds the
+function.
 
 ## Written out
 
@@ -767,7 +847,7 @@ where references may lead.
 | `while c { … }` | A `loop` that begins with the condition, and a `break`. |
 | `guard c else { … }`, where that leaves | An `if` with nothing in its first block. What follows stays in the block that the `guard` is in. |
 | `match n { 1 => …, 2..5 => …, _ => … }`, of an integer | As `if … else if …`, below. `n` is evaluated once. |
-| `a && b`, `a \|\| b` | An `if` with a value. |
+| `a && b`, `a \|\| b` | An `if` with a value. The temporaries of each side end with that side. |
 | `xs, ys = f()` | The call builds into new locals. Then each target is assigned, in order. |
 | `for i: u8 in 0..256` | A `count` in a wider type, and a `wrap` in the loop. |
 | `for i, k in lo..hi` | If `lo < hi`, a `count` from 0 to the distance, in `u64`, where no distance overflows. `%i` and `%k` are computed from it. |

@@ -12,8 +12,8 @@ and those that grow or shrink, references, slices, blocks, ifs, matches and loop
 that give values, functions in functions, recursion, blocks passed to functions,
 defers, and every way out of all of these. A few functions are plain: they have only
 integers and bool, or besides these references, slices, and arrays that they do not make
-longer or shorter themselves. So have those in them, and they call only each other and
-some of the library. To cover more of the language, add to the
+longer or shorter themselves, or arrays that they do. So have those in them, and they call
+only each other and some of the library. To cover more of the language, add to the
 types, to `value`, `place` or `view`, or a method to STATEMENTS. A fault only shows
 if what is evaluated in the wrong order also acts on the same variable: see `acting`.
 """
@@ -91,13 +91,14 @@ class Program:
     }
     PLAIN = ["declare", "assign", "conditional", "loop_range", "loop_while", "block", "function", "results", "calls", "leaves", "checks"]
     READING = PLAIN + ["loop_array", "refer", "rebind"]
+    OWNING = READING + ["grow", "shrink"]
 
     def __init__(self, seed):
         self.r = random.Random(seed)
         self.names = 0
         self.scopes = []            # What each block has: name -> (type, whether it can be assigned to).
         self.functions = OTHERS + PLAIN     # What can be called here.
-        self.plain = 0              # Of the function that is being made: 1 with integers and bool, 2 with arrays, too.
+        self.plain = 0              # Of the function that is being made: 1 with integers and bool, 2 with arrays, too, 3 with its own that grow.
         self.breaks = []            # What a break can leave: the type that it gives, and whether it is a loop.
         self.returns = []           # What a return can leave: " from f" or nothing, and the type that it gives.
         self.current = None         # The function that is being made.
@@ -119,7 +120,7 @@ class Program:
         if self.plain == 1:
             return self.r.choice(["i64"] * 5 + ["bool"] * 3 + list(INTEGERS))
         if self.plain:
-            return self.r.choice(self.r.choice([["i64"] * 3 + ["bool", "u8", "i32", "u64"], FIXED + ["i64[33]"], FIXED + ["i64[33]", TEXT]]))
+            return self.r.choice(self.r.choice([["i64"] * 3 + ["bool", "u8", "i32", "u64"], FIXED + ["i64[33]"], FIXED + ["i64[33]", TEXT]] + [GROWING] * 2 * (self.plain == 3)))
         return self.r.choice(self.r.choice([["i64"] * 3 + ["bool", "u8", "i32", "u64"], FIXED, GROWING, FIXED + GROWING + [TEXT] * 3]))
 
     def variables(self, fits, assigned=False):
@@ -184,7 +185,7 @@ class Program:
             action = self.r.choice([f"{n} ^= 3;", f"{n} = {self.constant(u)};"])
         elif u == "i64[:]":
             action = f"{n} = {self.r.choice(['g1[..1]', 'f1[1..]'])};"
-        elif "[>" in u and self.plain:
+        elif "[>" in u and self.plain and (self.plain < 3 or self.chance(0.3)):
             action = f"more({n}, {self.value('i64', 0)});" if u == "i64[>..]" else f"{n}[0] = {self.value(split(u)[0], 0)};"
         elif "[>" in u:
             action = self.r.choice([f"{n}.push({self.value(split(u)[0], 0)});", f"{n}[0] = {self.value(split(u)[0], 0)};"]
@@ -300,7 +301,7 @@ class Program:
 
     def view(self, d):
         known = [n for n, _ in self.variables(self.of("i64[3]", "i64[3]&", "i64[>..]", "i64[>..]&", "i64[:]"), True) if n[0] != "q"]
-        n = self.one(known)
+        n = self.one(known) if known else "g1"
         def bound():
             return self.using(n, dict(self.variables(lambda t: True)).get(n), lambda: self.value(self.integer(), d - 1))
         options = [lambda: n, lambda: f"{n}[..]", lambda: f"{n}[{self.r.choice(['0', '1', '^1'])}..]", lambda: f"{n}[..{self.r.choice(['1', '^1', '^0', n + '.len'])}]"]
@@ -424,9 +425,9 @@ class Program:
             return None
         name = name or self.name("h")
         result = None if name == "main" else self.r.choice([None, "i64", "i64", self.type(), "i64, u8", "i32, bool, u64"] if self.plain == 1 else [None, "i64", "i64", "i64&", "i64[:]", "i64[2]", "i64[33]", "bool", TEXT, "i64&, i64[:]", "i64, i64[2]"] if self.plain else [None, "i64", "i64", "i64[>..]", "i64[2]", "bool", "i64[>..], i64", "i64, i64[2]"])
-        takes = [] if name == "main" else [self.r.choice([self.type()] if self.plain == 1 else ["i64", "i64", "i64&", "i64[:]", "i64[>..]&", "i64[2]", "i64[33]", "i64[2][2]&", TEXT] if self.plain else ["i64", "i64", "i64&", "i64[:]", "i64[>..]&", "i64[>..<]&", "i64[>..]", "i64[2]", TEXT]) for _ in range(self.r.randint(0, 2))]
+        takes = [] if name == "main" else [self.r.choice([self.type()] if self.plain == 1 else ["i64", "i64", "i64&", "i64[:]", "i64[>..]&", "i64[2]", "i64[33]", "i64[2][2]&", TEXT] + ["i64[>..]", "i64[>..<]&"] * (self.plain == 3) if self.plain else ["i64", "i64", "i64&", "i64[:]", "i64[>..]&", "i64[>..<]&", "i64[>..]", "i64[2]", TEXT]) for _ in range(self.r.randint(0, 2))]
         parameters = {self.name("p"): (t, "&" in t or t == "i64[:]") for t in takes}
-        if top and self.plain == 2:
+        if top and self.plain > 1:
             parameters = {"g1": ("i64[>..]&", True), "u1": ("i64[2][>..]&", True), **parameters}
             takes = [t for t, _ in parameters.values()]
         self.lasting = (set() if top else self.lasting) | {n for n, (t, _) in parameters.items() if "&" in t or t == "i64[:]"}
@@ -435,11 +436,14 @@ class Program:
         left = self.name("p") if not top and "i64[>..]" not in takes and self.chance(0.4) else None
         outer = self.scopes, self.returns, self.far, self.functions
         last = "" if not top or self.plain else " print(n1, \" \", g1, f1, q1, m1, t1, u1, u2);"
-        own = "    var n1 = 5; var b1 = true; var c1: u8 = 250; var d1: i32 = -7;\n" if top and self.plain == 1 else "    var n1 = 5; var b1 = true; var f1 = [4, 5, 6]; var t1 = [[1, 2], [3, 4]];\n" if top and self.plain else "    var n1 = 5; var g1: i64[>..] = [1, 2, 3]; var f1 = [4, 5, 6]; var q1: i64[>..] = [7, 8]; var m1: i64[>..<] = [9]; var t1 = [[1, 2], [3, 4]]; var u1: i64[2][>..] = [[5, 6]]; var u2: i64[2][>..] = [[7, 8], [9, 0]];\n" if top else ""
+        arrays = "var q1: i64[>..] = [7, 8]; var m1: i64[>..<] = [9]; var u2: i64[2][>..] = [[7, 8], [9, 0]];"
+        own = "    var n1 = 5; var b1 = true; var c1: u8 = 250; var d1: i32 = -7;\n" if top and self.plain == 1 else "    var n1 = 5; var b1 = true; var f1 = [4, 5, 6]; var t1 = [[1, 2], [3, 4]];" + (" " + arrays) * (self.plain == 3) + "\n" if top and self.plain else "    var n1 = 5; var g1: i64[>..] = [1, 2, 3]; var f1 = [4, 5, 6]; var q1: i64[>..] = [7, 8]; var m1: i64[>..<] = [9]; var t1 = [[1, 2], [3, 4]]; var u1: i64[2][>..] = [[5, 6]]; var u2: i64[2][>..] = [[7, 8], [9, 0]];\n" if top else ""
         self.functions = list(self.functions)
         self.scopes = ([] if top else self.scopes) + [dict(parameters)]
-        if top and self.plain == 2:
+        if top and self.plain > 1:
             self.scopes[-1].update(n1=("i64", True), b1=("bool", True), f1=("i64[3]", True), t1=("i64[2][2]", True))
+            if self.plain == 3:
+                self.scopes[-1].update(q1=("i64[>..]", True), m1=("i64[>..<]", True), u2=("i64[2][>..]", True))
         elif top and self.plain:
             self.scopes[-1].update(n1=("i64", True), b1=("bool", True), c1=("u8", True), d1=("i32", True))
         elif top:
@@ -466,7 +470,7 @@ class Program:
 
     def statement(self, d):
         while True:
-            some = {s: n for s, n in self.STATEMENTS.items() if not self.plain or s in (self.PLAIN if self.plain == 1 else self.READING)}
+            some = {s: n for s, n in self.STATEMENTS.items() if not self.plain or s in [self.PLAIN, self.READING, self.OWNING][self.plain - 1]}
             text = getattr(self, self.r.choices(list(some), list(some.values()))[0])(d - 1)
             if text:
                 return text
@@ -550,9 +554,11 @@ class Program:
         if self.chance(0.3):
             return self.loop_rows(d)
         known = self.variables(lambda t: t.startswith("i64[") and "][" not in t)
+        if not known:
+            return None
         n, t = self.r.choice(known)
         ref = n[0] != "q" and self.chance(0.4) and (n, t) in self.variables(lambda t: True, True)
-        over = n if self.chance(0.6) else self.view(d) if ref or self.plain or self.chance(0.6) else self.value("i64[>..]", d)
+        over = n if self.chance(0.6) else self.view(d) if ref or self.plain in (1, 2) or self.chance(0.6) else self.value("i64[>..]", d)
         over = over if over[0] != "[" else n
         x, k = self.name("x"), self.name("k")
         names = {x: ("i64&" if ref else "i64", ref), **({k: ("i64", False)} if self.chance(0.4) else {})}
@@ -563,9 +569,11 @@ class Program:
     def loop_rows(self, d):
         """Over an element of an array, where that or the index can be another one on the way."""
         known = [(n, t) for n, t in self.variables(lambda t: t.startswith("i64[2]["), True) if n[0] != "q"]
+        if not known:
+            return None
         x, i, r, t = self.name("x"), self.name("v"), self.name("r"), self.r.choice(known)[1].rstrip("&")
         names = {x: ("i64", False), i: ("i64", True), r: (t + "&", True)}
-        changes = self.r.choice([f"{i} = 0;", f"{r}[0] = {self.array('i64[2]', 0)};", f"{r} .= {self.place(t, 0)};", f"{r} .= {self.place(t, 0)};"])
+        changes = self.r.choice([f"{i} = 0;", f"{r}[0] = {self.array('i64[2]', 0)};", *[f"{r} .= {self.place(t, 0)};"] * (2 if not self.plain or self.chance(0.2) else 0)])
         return self.within(lambda: f"{{ var {r} .= {self.place(t, 0)}; var {i} = {r}.len - 1; for {x} in {r}[{i}] {{ {changes} {self.body(d, None, None, **names)} }} }}")
 
     def loop_while(self, d):
@@ -602,7 +610,8 @@ class Program:
 
     def rebind(self, d):
         known = [(n, t) for n, t in self.variables(lambda t: t[-1] == "&" or t == "i64[:]") if n[0] in "rsv"]
-        if not known:
+        # It may not lead to what the caller has now, and to the function's own then. Which it is, is not known here.
+        if not known or self.plain and self.chance(0.7):
             return None
         n, t = self.r.choice(known)
         return f"{n} = {self.view(d)};" if t == "i64[:]" else f"{n} .= {self.place(t[:-1], d)};"
@@ -630,20 +639,20 @@ class Program:
 def program(seed):
     p = Program(seed)
     text, plain = LIBRARY, []
-    for p.plain, known in (1, PLAIN), (2, PLAIN + READING):
+    for p.plain, known in (1, PLAIN), (2, PLAIN + READING), (3, PLAIN + READING):
         p.functions = known + plain
-        text += "".join(p.function(3, p.name("sum"), True) for _ in range(p.r.randint(0 if p.plain == 1 else 1, 3)))
+        text += "".join(p.function(3, p.name("sum"), True) for _ in range(p.r.randint(p.plain > 1, [3, 2, 3][p.plain - 1])))
         plain = p.functions[len(known):]
     # What they do is in their results, and in what they are handed.
-    p.scopes = [dict(n1=("i64", True), g1=("i64[>..]", True), f1=("i64[3]", True), t1=("i64[2][2]", True), u1=("i64[2][>..]", True))]
-    calls = "    var n1 = 5; var g1: i64[>..] = [1, 2, 3]; var f1 = [4, 5, 6]; var t1 = [[1, 2], [3, 4]]; var u1: i64[2][>..] = [[5, 6]];\n"
+    p.scopes = [dict(n1=("i64", True), g1=("i64[>..]", True), m1=("i64[>..<]", True), f1=("i64[3]", True), t1=("i64[2][2]", True), u1=("i64[2][>..]", True))]
+    calls = "    var n1 = 5; var g1: i64[>..] = [1, 2, 3]; var m1: i64[>..<] = [9]; var f1 = [4, 5, 6]; var t1 = [[1, 2], [3, 4]]; var u1: i64[2][>..] = [[5, 6]];\n"
     for name, takes, result, _ in plain:
         for _ in range(2):
             call = f"{name}({', '.join(p.value(t, 0) for t in takes)})"
             names = [p.name("v") for _ in (result or "").split(", ")]
             shown = ', " ", '.join(names)
             calls += f"    let {', '.join(names)} = {call}; print({shown});\n" if result else f"    {call};\n"
-    text += f"fn plains() {{\n{calls}    print(n1, \" \", g1, f1, t1, u1);\n}}\n"
+    text += f"fn plains() {{\n{calls}    print(n1, \" \", g1, m1, f1, t1, u1);\n}}\n"
     p.scopes, p.plain, p.functions = [], 0, OTHERS + PLAIN + [f for f in plain if "i64[2][>..]&" not in f[1]]
     return text + "".join(p.function(3, p.name("job"), True) for _ in range(p.r.randint(0, 2))) + p.function(3, "main", True).replace("\n", "\n    plains();\n", 1)
 

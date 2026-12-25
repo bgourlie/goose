@@ -4,12 +4,14 @@ benchmarks, and in goose/ and single/ beside this, for as far as it is covered:
     python ir/test/functions.py --goose-ir build/ir/goose-ir
 
 The verifier may find nothing in it, and it has to be the same when it was printed and
-read. A program that is covered as a whole has the same HIR both ways, but for what follows
+read. Then the functions are made into MIR, as far as they can be, and the same is asked of
+that. A program that is covered as a whole has the same HIR both ways, but for what follows
 from functions that are only called where the program never gets: there are more of them,
 the module can lack some, and what those call is exported.
 
-functions.txt has the names of all functions that are covered, a line for each program.
-If one is missing, that is a failure, and new ones are named. --write makes it anew.
+functions.txt has the names of all functions that are covered, a line for each program, with
+a ~ after those that stay HIR. If one is missing, or is not made into MIR any more, that is a
+failure, and new ones are named. --write makes it anew.
 With files or folders, only those are looked at, and functions.txt is not."""
 import argparse
 import os
@@ -32,12 +34,13 @@ def goose_ir(args, *argv, text=None):
 
 def split(text):
     """The text of each function, by its name, and before them that of the module's head."""
-    head, *functions = re.split(rb"\n\n(?=(?:export )?(?:declare )?fn )", text.rstrip(b"\n"))
-    return [("", head)] + [(re.match(rb"(?:export )?(?:declare )?fn ([^(]*)", f)[1].decode(), f) for f in functions]
+    head, *functions = re.split(rb"\n\n(?=(?:export )?(?:declare )?(?:mir )?fn )", text.rstrip(b"\n"))
+    return [("", head)] + [(re.match(rb"(?:export )?(?:declare )?(?:mir )?fn ([^(]*)", f)[1].decode(), f) for f in functions]
 
 
 def look(args, file):
-    """What is wrong or None, the names of the functions that are covered, and why the others are not."""
+    """What is wrong or None, the names of the functions that are covered, and why the others are not,
+    or are no MIR."""
     how = ("--stdlib", str(args.stdlib), str(file))
     code, text, err = goose_ir(args, "print", "--functions", *how)
     if code:
@@ -65,7 +68,16 @@ def look(args, file):
         same = head.replace(b" lacks functions\n", b"\n", 1).startswith(wholehead) and len(functions) >= len(whole)
         if not same or any(body not in (b, b"export " + b) for (_, body), (_, b) in zip(functions[1:], whole[1:])):
             return "it is not what the program is as a whole", None, []
-    return None, names, reasons
+    code, mir, err = goose_ir(args, "mir", "--functions", *how)
+    whole = b"".join(line for line in mir.splitlines(True) if not line.startswith(b"// not lowered: "))
+    if code or goose_ir(args, "print", "-", text=mir) != (0, whole, ""):
+        return f"MIR: exit code {code}, or it is not the same once it was printed and read: {err}", None, []
+    if (got := goose_ir(args, "verify", "-", text=mir)) != (0, b"", ""):
+        return f"the verifier, of MIR: exit code {got[0]}: {got[1].decode()}{got[2]}", None, []
+    lowered = {name for name, body in split(whole)[1:] if re.match(rb"(?:export )?mir ", body)}
+    why = [s[len("// not lowered: "):] for s in mir.decode().splitlines() if s.startswith("// not lowered: ")]
+    reasons += ["~" + w for w in why if w != "it has no body here"]
+    return None, [n if n in lowered else n + "~" for n in names], reasons
 
 
 def main():
@@ -98,18 +110,21 @@ def main():
     elif not args.files:
         for line in LIST.read_text().splitlines():
             file, *names = line.split()
-            lost = set(names) - set(covered.get(file, ()))
+            now = covered.get(file, ())
+            lost = {n for n in names if n not in now and n.removesuffix("~") not in now}
             if lost:
                 failed += 1
-                print(f"FAIL {file}\n     not covered any more: {' '.join(sorted(lost))}" if file in covered else f"FAIL there is no HIR of {file}")
+                print(f"FAIL {file}\n     not covered any more, or not made into MIR: {' '.join(sorted(lost))}" if file in covered else f"FAIL there is no HIR of {file}")
             covered[file] = [n for n in covered.get(file, ()) if n not in names]
         new = {f: names for f, names in covered.items() if names}
         for f, names in new.items():
             print(f"not in functions.txt: {f}: {' '.join(names)}")
     for reason, n in reasons.most_common():
-        print(f"{n:6} not covered: {reason}")
+        print(f"{n:6} not {'covered: ' + reason if reason[0] != '~' else 'made into MIR: ' + reason[1:]}")
     made = [names for _, names, _ in results if names is not None]
-    print(f"{sum(map(len, made))} functions of {sum(map(len, made)) + sum(reasons.values())} are covered, in {sum(map(bool, made))} programs of {len(made)}")
+    others = sum(n for reason, n in reasons.items() if reason[0] != "~")
+    print(f"{sum(map(len, made))} functions of {sum(map(len, made)) + others} are covered, in {sum(map(bool, made))} programs of {len(made)}")
+    print(f"{sum(n[-1] != '~' for names in made for n in names)} of them are made into MIR")
     print("FAILED" if failed or not made else "passed")
     return 1 if failed or not made else 0
 

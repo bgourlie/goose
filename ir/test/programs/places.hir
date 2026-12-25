@@ -1,0 +1,119 @@
+// In MIR: arrays with their place on a data stack, and when they give it back.
+module debug
+file 0 "places.goose"
+
+fn show(%xs: i64[:]) !1 {
+    print as $l !1 {
+        render $l, %xs
+    }
+    return
+}
+
+// Each round has a place for itself, and so has what is in it.
+mir fn rounds(%n: i64) -> i64 !3 {
+    local @out: i64[>..] !4
+    take 0, @out !4
+    build init @out as $o !4 {
+    }
+    count %i = 0:i64, %n :l !5 {
+        local @row: i64[>..] !6
+        take 1, @row !6
+        build init @row as $r !6 {
+            write $r, %i
+            write $r, %i
+        }
+        %odd = and %i, 1:i64
+        %skip = eq %odd, 1:i64
+        if %skip !7 {
+            give @row !7
+            continue :l !7
+        }
+        push @row, 7:i64 !8
+        // The next one may lie on the stack of one that is there no more.
+        build append @out as $o2 !9 {
+            copy $o2, @row
+        }
+        give @row
+        local @big: i64[600] !10
+        take 1, @big !10
+        build init @big as $b !10 {
+            count %k = 0:i64, 600:i64 {
+                write $b, %i
+            }
+        }
+        %last = load @big[599:i64 < 600:i64]
+        push @out, %last !11
+        give @big
+    }
+    %len = len @out
+    %all = slice @out, 0:i64, %len, %len
+    call show(%all) free 1 !12
+    give @out !13
+    return %len !13
+}
+
+// What is behind an array is not in it before the region ends.
+mir fn within(%xs: i64[>..]&) !15 {
+    local @a: i64[3] !16
+    build init @a as $a !16 {
+        write $a, 1:i64
+        write $a, 2:i64
+        write $a, 3:i64
+    }
+    build append %xs.* as $x !17 {
+        write $x, 5:i64
+        %n = len %xs.*
+        write $x, %n
+        copy $x, @a
+        copy $x, %xs.*
+    }
+    return
+}
+
+// A function that calls itself, with nothing of its own in use then.
+mir fn sum(%n: i64) -> i64 cycle 1 !20 {
+    %end = eq %n, 0:i64
+    if %end !21 {
+        return 0:i64 !21
+    }
+    %less = sub %n, 1:i64 !22
+    %rest = call sum(%less) free 0 !22
+    local @xs: i64[>..] !23
+    take 0, @xs !23
+    build init @xs as $x !23 {
+        write $x, %rest
+        write $x, %n
+    }
+    %xs = ref @xs
+    call within(%xs) free 1 !24
+    %last = pop @xs !25
+    %m = len @xs
+    %all = slice @xs, 0:i64, %m, %m
+    call show(%all) free 1 !25
+    %first = load %all[2:i64 < %m]
+    %second = load %all[3:i64 < %m]
+    %sum = add %first, %second !26
+    %left = add %last, %sum !26
+    give @xs !26
+    return %left !26
+}
+
+fn main() !28 {
+    %a = call rounds(5:i64) !29
+    %b = call sum(3:i64) !30
+    print as $l !30 {
+        render $l, %a
+        render $l, " "
+        render $l, %b
+    }
+    local @xs: i64[>..] !31
+    build init @xs as $x !31 {
+        write $x, 9:i64
+    }
+    %xs = ref @xs
+    call within(%xs) !32
+    %n = len @xs
+    %all = slice @xs, 0:i64, %n, %n
+    call show(%all) !33
+    return
+}

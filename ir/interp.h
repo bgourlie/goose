@@ -45,6 +45,10 @@ struct Interpreter {
     };
     using Cells = vector<Cell>;
 
+    // A data stack: the cells of what has a place on it, one behind the other, and
+    // behind those what is being built. The top is where that ends, in bytes as in C.
+    struct Stack { Cells cells; int64_t top = 0; vector<Object *> on; };
+
     // Storage. An array lies in it with all its elements' cells in a row, those
     // of arrays in arrays too.
     struct Object {
@@ -53,7 +57,11 @@ struct Interpreter {
         bool there = false, filled = false;
         bool text = false;      // That is written in the program.
         uint64_t born = 0;
-        Cells cells;
+        Cells cells;            // Unless it is on a stack.
+        Stack *stack = nullptr;
+        size_t start = 0;       // Which cell there is its first,
+        int64_t base = 0;       // and which byte.
+        Stack alone;            // That of a T[>..] in HIR.
         vector<uint64_t> added; // Of a T[>..]: the time when each element came.
         int open = 0;           // How many regions that build in it are open,
         int assigning = 0;      // how many of those are a `build assign`,
@@ -88,6 +96,8 @@ struct Interpreter {
         int nth = 0;            // and which of those open there this one is.
         bool begun = false;     // An append: something was written.
         int assigned = 0;       // An assign: how often one had ended when this one began.
+        bool behind = false;    // In MIR: what it builds of a T[>..] is not in `cells`, but behind that on its stack,
+        bool raised = false;    // if it has begun.
     };
 
     // Where each value lies in a frame.
@@ -102,6 +112,7 @@ struct Interpreter {
         vector<Object *> storage;
         vector<Building *> sinks;
         vector<pair<int, Object *>> classes;    // What the parameters of each class lead into.
+        size_t stack;           // The first in `stacks` that it may use.
     };
 
     // An exit on its way: what it gives, and the block that it leaves last.
@@ -130,10 +141,12 @@ struct Interpreter {
     deque<Active> active;
     size_t nframes = 0, nactive = 0;
     Frame *fr = nullptr;        // The last.
+    deque<Stack> stacks;        // Those that MIR numbers.
     const Op *op = nullptr;     // The current.
     int64_t held = 0;           // The cells of all active calls: their values and arrays of a fixed size.
 
-    vector<int64_t> sizes;      // In cells, of each type.
+    vector<int64_t> sizes;      // In cells, of each type,
+    vector<int64_t> bytes;      // and in bytes, as Module::RoomOf has it.
     vector<Layout> layouts;     // Of each function that was called.
 
     // ---- Ends ----
@@ -192,16 +205,25 @@ struct Interpreter {
 
     // ---- Places ----
 
+    // Where the cells of storage begin, and those that count: not what is being built
+    // behind a T[>..].
+    static const Cell *Start(const Object &o) { return o.stack ? o.stack->cells.data() + o.start : o.cells.data(); }
+    static Cell *Start(Object &o) { return const_cast<Cell *>(Start(as_const(o))); }
+    size_t Count(const Object &o) const {
+        return Ty(o.type).kind == T_GROW ? o.added.size() * (size_t)sizes[Ty(o.type).sub] : o.stack ? (size_t)sizes[o.type] : o.cells.size();
+    }
+
     // The cells at a place, which has to be there and to have contents.
     Cell *At(const Spot &p) {
         auto &o = *p.o;
         if (!o.there || o.born > p.when) Mistake("the storage that it refers to has ended");
         if (o.assigning) Mistake(cat(o.name, " is being assigned to"));
         if (Ty(o.type).kind == T_GROW && Ty(p.type).kind != T_GROW) {
-            auto i = (size_t)(p.at / sizes[Ty(o.type).sub]);
+            auto size = (size_t)sizes[Ty(o.type).sub], i = (size_t)p.at / size;
             if (i >= o.added.size() || o.added[i] > p.when) Mistake("the element that it refers to has been removed");
+            if (o.base + (int64_t)(i + 1) * bytes[Ty(o.type).sub] > o.stack->top) Mistake(cat("the top of its stack is below this element of ", o.name));
         }
-        return o.cells.data() + p.at;
+        return Start(o) + p.at;
     }
 
     // Those, to be read.
@@ -322,7 +344,7 @@ struct Interpreter {
         auto &f = *fr->f;
         auto Each = [&](auto &&Do) {
             for (auto v : f.params) Do(f.values[v].roots, Slot(v), (size_t)sizes[f.values[v].type], "%", f.values[v].name);
-            for (auto l : f.with) Do(f.storage[l].given, fr->storage[l]->cells.data(), fr->storage[l]->cells.size(), "@", f.storage[l].name);
+            for (auto l : f.with) Do(f.storage[l].given, Start(*fr->storage[l]), Count(*fr->storage[l]), "@", f.storage[l].name);
         };
         auto &classes = fr->classes;
         classes.clear();
@@ -344,7 +366,7 @@ struct Interpreter {
         }
         auto Fits = [&](const Roots &roots, const Cell *cells, size_t n, const char *sigil, const string &name) { Check(roots, nframes - 1, cells, n, sigil, name); };
         Each(Fits);
-        for (auto l : f.with) Fits(f.storage[l].roots, fr->storage[l]->cells.data(), fr->storage[l]->cells.size(), "@", f.storage[l].name);
+        for (auto l : f.with) Fits(f.storage[l].roots, Start(*fr->storage[l]), Count(*fr->storage[l]), "@", f.storage[l].name);
         for (auto v : f.params) for (auto w : f.params) {
             auto &a = f.values[v], &b = f.values[w];
             if (a.known != Value::DISTINCT || b.known != Value::DISTINCT || a.roots[0].cls >= b.roots[0].cls) continue;
@@ -369,15 +391,73 @@ struct Interpreter {
         if (Ty(o->type).kind == T_FIXED) {
             o->cells.assign((size_t)sizes[o->type], { 0, 0, &never });
             held += sizes[o->type];
+        } else if (Ty(o->type).kind == T_GROW && !fr->f->mir) {
+            o->stack = &o->alone;
         }
         return o;
     }
     void End(Object *o) {
+        if (o->stack && o->stack != &o->alone) Mistake(cat(o->name, " still has its place on a stack"));
         if (Ty(o->type).kind == T_FIXED) held -= sizes[o->type];
         o->there = o->filled = false;
         o->cells.clear();
+        o->alone.cells.clear();
+        o->alone.top = 0;
         o->added.clear();
+        o->stack = nullptr;
+        o->start = 0;
+        o->base = 0;
         unused.push_back(o);
+    }
+
+    // ---- Data stacks ----
+
+    // Where the elements of a T[>..] that count end, or the room of a T[n].
+    int64_t EndOf(const Object &o) const { return o.base + (Ty(o.type).kind == T_GROW ? (int64_t)o.added.size() * bytes[Ty(o.type).sub] : bytes[o.type]); }
+
+    void Take(Object &o, size_t number) {
+        auto at = fr->stack + number;
+        while (stacks.size() <= at) stacks.emplace_back();
+        auto &s = stacks[at];
+        if (o.stack) Mistake(cat(o.name, " has its place already"));
+        if (!s.on.empty()) Mistake(cat(s.on.back()->name, " has its place on this stack"));
+        if (s.top % m.RoomOf(o.type).align) Mistake(cat(o.name, " would not be aligned"));
+        o.stack = &s;
+        o.start = s.cells.size();
+        o.base = s.top;
+        s.on.push_back(&o);
+        if (Ty(o.type).kind != T_FIXED) return;
+        o.cells.clear();
+        s.cells.resize(o.start + sizes[o.type], { 0, 0, &never, 0 });
+        s.top += bytes[o.type];
+    }
+    void Give(Object &o) {
+        if (!o.stack || o.stack == &o.alone) Mistake(cat(o.name, " has no place on a stack"));
+        if (o.open && Ty(o.type).kind != T_FIXED) Mistake(cat(o.name, " is still being built"));
+        auto &s = Behind(o, true);
+        s.cells.resize(o.start);
+        s.top = o.base;
+        s.on.pop_back();
+        o.stack = nullptr;
+        o.born = ++now;             // What refers to it was made for what has ended.
+        o.filled = false;
+        o.added.clear();
+    }
+
+    // The stack of an array of which the end is to change. `whole`: nothing is being built
+    // behind it.
+    Stack &Behind(Object &o, bool whole) {
+        if (!o.stack) Mistake(cat(o.name, " has no place on a stack"));
+        auto &s = *o.stack;
+        if (&s != &o.alone && s.on.back() != &o) Mistake(cat(s.on.back()->name, " lies behind ", o.name));
+        if (s.top < EndOf(o)) Mistake(cat("the top of its stack is within ", o.name));
+        if (whole && s.top > EndOf(o)) Mistake(cat("elements are being built behind ", o.name));
+        return s;
+    }
+
+    // One of a fixed size that had its place on a stack has no cells after that.
+    void Placed(const Object &o) {
+        if (Ty(o.type).kind == T_FIXED && !o.stack && (int64_t)o.cells.size() != sizes[o.type]) Mistake(cat(o.name, " has no place on a stack"));
     }
 
     void Extend(Cells &to, const Cell *from, size_t n) {
@@ -385,11 +465,33 @@ struct Interpreter {
         to.insert(to.end(), from, from + n);
     }
 
+    // Puts elements at the top.
+    void Raise(Stack &s, TypeId elem, const Cells &cells) {
+        Extend(s.cells, cells.data(), cells.size());
+        s.top += (int64_t)cells.size() / sizes[elem] * bytes[elem];
+    }
+    // Those from the end of a T[>..] up to the top count from now on.
+    void Publish(Object &o) {
+        auto &s = Behind(o, false);
+        auto elem = Ty(o.type).sub;
+        if ((s.top - o.base) % bytes[elem]) Mistake(cat("the top is not at the end of an element of ", o.name));
+        auto n = (size_t)((s.top - o.base) / bytes[elem]);
+        if (o.start + n * (size_t)sizes[elem] != s.cells.size()) Mistake(cat("what lies behind ", o.name, " are not all elements of it"));
+        Check(o, Cells { Start(o) + Count(o), s.cells.data() + s.cells.size() });
+        o.added.resize(n, ++now);
+    }
+
     // Adds elements to a T[>..].
     void Add(Object &o, const Cells &cells) {
-        Check(o, cells);
-        Extend(o.cells, cells.data(), cells.size());
-        o.added.resize(o.cells.size() / sizes[Ty(o.type).sub], ++now);
+        Raise(Behind(o, true), Ty(o.type).sub, cells);
+        Publish(o);
+    }
+    // Leaves only the first n.
+    void Cut(Object &o, size_t n) {
+        auto &s = Behind(o, true);
+        o.added.resize(n);
+        s.top = EndOf(o);
+        s.cells.resize(o.start + Count(o));
     }
 
     // What is written in the program is there as long as it runs, once.
@@ -561,7 +663,7 @@ struct Interpreter {
         a.building.cells.clear();
         a.building.text.clear();
         a.building.to = nullptr;
-        a.building.begun = false;
+        a.building.begun = a.building.behind = a.building.raised = false;
         a.results.clear();
         if (b.sink >= 0) fr->sinks[b.sink] = &a.building;
         return a;
@@ -586,6 +688,7 @@ struct Interpreter {
         fr->layout = &layout;
         fr->call = call;
         fr->body = nactive;
+        fr->stack = nframes > 1 ? frames[nframes - 2].stack + (size_t)max(call->num, 0) : 0;
         fr->values.assign((size_t)layout.cells, {});
         held += layout.cells;
         fr->storage.assign(f.storage.size(), nullptr);
@@ -621,6 +724,7 @@ struct Interpreter {
 
     // Whether a region can still give its target what it builds.
     void Replaced(const Building &b) {
+        if (b.to) Placed(*b.to);
         if (b.kind == OP_BUILD_INIT && b.to->filled) Mistake(cat(b.to->name, " has contents already"));
         if (b.kind == OP_BUILD_ASSIGN && b.to->assigned != b.assigned) Mistake(cat("a region further in has assigned to ", b.to->name));
     }
@@ -631,7 +735,22 @@ struct Interpreter {
         if (b.to && b.to->open != b.nth) Mistake(cat("a region further in builds in ", b.to->name));
         Replaced(b);
         if (b.kind == OP_BUILD_APPEND && !exchange(b.begun, true)) b.to->behind++;
+        if (b.behind && !exchange(b.raised, true)) Behind(*b.to, true);
         return b;
+    }
+    void Put(Building &b, const Cells &cells) {
+        if (b.behind) Raise(Behind(*b.to, false), Ty(b.to->type).sub, cells);
+        else Extend(b.cells, cells.data(), cells.size());
+    }
+
+    // What a region begins that takes the place of the ones around it, what these have built
+    // behind the array is not needed any more. That is so only as long as no exit can give up
+    // this region and go on in one of those.
+    void Instead(Object &o) {
+        if (!fr->f->mir || !o.open || Ty(o.type).kind != T_GROW) return;
+        auto &s = Behind(o, false);
+        s.top = EndOf(o);
+        s.cells.resize(o.start + Count(o));
     }
 
     void Region(const Op &o) {
@@ -639,6 +758,7 @@ struct Interpreter {
         if (o.kind == OP_BUILD_INIT) {
             to = fr->storage[get<StorageRef>(o.args[0]).id];
             if (to->filled) Mistake(cat(to->name, " has contents already"));
+            Instead(*to);
         } else if (o.kind == OP_BUILD_APPEND) {
             to = &Resized(o.args[0]);
         } else if (o.kind == OP_BUILD_ASSIGN) {
@@ -646,8 +766,8 @@ struct Interpreter {
             auto p = Find(o.args[0]);
             auto open = exchange(p.o->assigning, 0);
             to = &Resized(o.args[0]);
-            to->cells.clear();
-            to->added.clear();
+            Instead(*to);
+            Cut(*to, 0);
             to->assigning = open + 1;
         }
         auto &b = Enter(o.blocks[0], &o).building;
@@ -656,6 +776,8 @@ struct Interpreter {
         if (!to) return;
         b.nth = ++to->open;
         b.assigned = to->assigned;
+        b.behind = fr->f->mir && Ty(to->type).kind == T_GROW;
+        if (b.behind) Behind(*to, true);
     }
 
     // The block that an exit goes to: that of the operation with the label.
@@ -752,12 +874,14 @@ struct Interpreter {
                 if ((int64_t)b.cells.size() != sizes[to.type])
                     Mistake(cat("it builds ", (int64_t)b.cells.size() / sizes[t.sub], " elements, not ", t.count));
                 Check(to, b.cells);
-                to.cells = b.cells;
+                copy(b.cells.begin(), b.cells.end(), Start(to));
                 return;
             }
         }
         if (o.kind == OP_BUILD_ASSIGN) to.assigned++;
-        Add(to, b.cells);
+        if (!b.behind) Add(to, b.cells);
+        else if (b.raised) Publish(to);
+        else Behind(to, true);
     }
 
     // The last block has run, or is being left, and its defers have run. Its
@@ -809,7 +933,7 @@ struct Interpreter {
         auto into = f.params.size() + f.with.size();
         for (size_t i = 0; i < f.results.size(); i++) {
             if (Ty(f.results[i]).kind != T_GROW) continue;
-            Extend(Writes(get<SinkRef>(op->args[into++])).cells, exit.results[i].data(), exit.results[i].size());
+            Put(Writes(get<SinkRef>(op->args[into++])), exit.results[i]);
         }
     }
 
@@ -822,6 +946,12 @@ struct Interpreter {
                 a.locals.push_back(id);
                 break;
             }
+            case OP_TAKE:
+                Take(*fr->storage[get<StorageRef>(o.args[0]).id], (size_t)o.num);
+                break;
+            case OP_GIVE:
+                Give(*fr->storage[get<StorageRef>(o.args[0]).id]);
+                break;
             case OP_LOAD:
                 Set(o.results[0], Read(Find(o.args[0])));
                 break;
@@ -834,7 +964,7 @@ struct Interpreter {
                     Mistake(cat(p.o->name, " has a value already"));
                 if (!p.o->filled && place.steps.empty()) {
                     p.o->filled = true;
-                    p.o->cells.resize(value.size());
+                    if (!p.o->stack) p.o->cells.resize(value.size());
                 }
                 auto to = At(p);            // It may be there no more, and come before the roots.
                 Check(*p.o, value);
@@ -904,25 +1034,23 @@ struct Interpreter {
                 auto &to = Resized(o.args[0]);
                 Add(to, Read(o.args[1]));
                 auto size = sizes[Ty(to.type).sub];
-                if (!o.results.empty()) Set(o.results[0], Cell { to.cells.size() - (size_t)size, 0, &to, now });
+                if (!o.results.empty()) Set(o.results[0], Cell { Count(to) - (size_t)size, 0, &to, now });
                 break;
             }
             case OP_POP: {
                 auto &from = Resized(o.args[0]);
                 if (from.added.empty()) Mistake("the array is empty");
                 auto elem = Ty(from.type).sub;
-                auto rest = from.cells.size() - (size_t)sizes[elem];
-                if (!o.results.empty()) Set(o.results[0], Read(Spot { &from, (int64_t)rest, elem, now }));
-                from.cells.resize(rest);
-                from.added.pop_back();
+                auto rest = from.added.size() - 1;
+                if (!o.results.empty()) Set(o.results[0], Read(Spot { &from, (int64_t)rest * sizes[elem], elem, now }));
+                Cut(from, rest);
                 break;
             }
             case OP_TRUNCATE: {
                 auto &from = Resized(o.args[0]);
                 auto n = Num(o.args[1]);
                 if (n < 0 || n > (int64_t)from.added.size()) Mistake(cat("there is no length ", n, " in ", from.added.size(), " elements"));
-                from.cells.resize((size_t)(n * sizes[Ty(from.type).sub]));
-                from.added.resize((size_t)n);
+                Cut(from, (size_t)n);
                 break;
             }
             case OP_BUILD_INIT:
@@ -934,14 +1062,18 @@ struct Interpreter {
                 break;
             case OP_WRITE: {
                 auto value = Read(o.args[1]);
-                Extend(Writes(get<SinkRef>(o.args[0])).cells, value.data(), value.size());
+                Put(Writes(get<SinkRef>(o.args[0])), value);
                 break;
             }
             case OP_COPY:
             case OP_MOVE: {
-                auto &to = Writes(get<SinkRef>(o.args[0])).cells;
+                auto &to = Writes(get<SinkRef>(o.args[0]));
                 auto v = Elements(o.args[1]);
-                for (int64_t i = 0; i < v.len; i++) Extend(to, Read(Element(v, i)), (size_t)sizes[v.elem]);
+                // It can be of the same stack.
+                for (int64_t i = 0; i < v.len; i++) {
+                    auto c = Read(Element(v, i));
+                    Put(to, Cells { c, c + sizes[v.elem] });
+                }
                 break;
             }
             case OP_RENDER: {
@@ -1006,6 +1138,7 @@ struct Interpreter {
             auto size = t.kind == T_FIXED ? sizes[t.sub] * min(t.count, LARGE) : 1;
             sizes.push_back(min(size, LARGE));
         }
+        for (size_t i = 0; i < m.types.size(); i++) bytes.push_back(m.RoomOf((TypeId)i).size);
         layouts.resize(m.functions.size());
         if (m.lacksstart) return { Outcome::STOPPED, 0, "what the program does before main is not in the module" };
         auto main = m.FindFunction("main");

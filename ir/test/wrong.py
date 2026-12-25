@@ -347,7 +347,117 @@ FLOW = [
     ("return from both { produce 1:i64 }", "return from both", "result 0 of both is not built"),
 ]
 
+# Of MIR: where arrays have their place on a data stack, and until when.
+A = "local @a: i64[>..] take 0, @a "
+F, FILL = "local @a: i64[600] take 0, @a ", "count %i = 0:i64, 600:i64 { write $a, %i }"
+STACKS = [
+    ("fn f() { call never() free 0 !1 unreachable }", "call never() free 0 !1", "only in MIR it says which stacks are free"),
+    ("mir fn f() { call never() !1 unreachable }", "call never() !1", "it does not say which stacks are free"),
+    (f"fn f() {{ {A} return }}", "take 0, @a", "there is no take in HIR"),
+    ("fn f() { local @a: i64[>..] give @a return }", "give @a", "there is no give in HIR"),
+    ("mir fn f() { defer { } return }", "defer", "there is no defer in MIR"),
+    (f"mir fn f() -> i64[>..] {{ {A} build init @a as $a {{ }} return {{ build result 0 as $r {{ move $r, @a }} }} }}", "move $r, @a", "there is no move in MIR"),
+    (f"mir fn f() {{ {A} give @a take 1, @a give @a return }}", "take 1, @a", "what it names has another take"),
+    # What can have a place there.
+    ("mir fn f() with @a: i64[>..] { take 0, @a return }", "take 0, @a", "@a is not a local of f"),
+    ("mir fn f() with own @a: i64[>..] { give @a return }", "give @a", "@a is not a local of f"),
+    ("mir fn f() { local @a: i64 take 0, @a return }", "take 0, @a", "an i64 has no place on a data stack"),
+    ("mir fn f() { local @a: i64[:] give @a return }", "give @a", "an i64[:] has no place on a data stack"),
+    # It has one when it is used.
+    ("mir fn f() { local @a: i64[>..] build init @a as $a { } return }", "build init @a as $a", "@a has no place on a data stack"),
+    ("mir fn f() { local @a: i64[>..] give @a take 0, @a give @a return }", "give @a", "@a has no place on a data stack"),
+    ("mir fn f() { local @a: i64[2] give @a return }", "give @a", "@a never has a place on a data stack"),
+    ("mir fn f() { local @a: i64[>..] give @a return }", "give @a", "@a never has a place on a data stack"),
+    # And keeps it while it is being built.
+    (f"mir fn f() {{ {A} build init @a as $a {{ give @a }} return }}", "give @a", "@a is being built in $a"),
+    (f"mir fn f() {{ {A} build init @a as $a {{ }} build append @a as $b {{ give @a }} return }}", "give @a", "@a is being built in $b"),
+    ("mir fn f() { local @a: i64[2] take 0, @a build init @a as $a { write $a, 1:i64 write $a, 1:i64 } give @a %x = load @a return }", "%x = load @a",
+     "@a has no place on a data stack"),
+    ("mir fn f() { local @a: i64[>..] take 0, @a build init @a as $a { } give @a call look() with @a free 0 !1 return }", "call look() with @a free 0 !1",
+     "@a has no place on a data stack"),
+    ("mir fn f(%c: bool) { local @a: i64[>..] if %c { take 0, @a } build init @a as $a { } return }", "build init @a as $a",
+     "@a has no place on a data stack on some of the ways here"),
+    ("mir fn f() { local @a: i64[>..] loop :l { take 0, @a build init @a as $a { } } unreachable }", "take 0, @a", "@a has a place already"),
+    # In each round of a loop, also of one in a loop.
+    (f"mir fn f(%c: bool) {{ {A} loop :out {{ loop :in {{ give @a if %c {{ break :in }} if %c {{ break :out }} }} }} return }}", "give @a",
+     "@a has no place on a data stack on some of the ways here"),
+    (f"mir fn f(%c: bool) {{ {A} loop :l {{ give @a give @a if %c {{ break :l }} }} return }}", "give @a",
+     "@a has no place on a data stack on some of the ways here"),
+    (f"mir fn f() {{ {A} build init @a as $a {{ }} for %x in @a !1 {{ give @a }} exit 0:i64 }}", "for %x in @a !1",
+     "@a has no place on a data stack on some of the ways here"),
+    # One of a fixed size has it while it is written to, and at the end.
+    (f"mir fn f() {{ {F} build init @a as $a {{ give @a {FILL} }} return }}", "write $a, %i", "@a has no place on a data stack"),
+    (f"mir fn f() {{ {F} build init @a as $a {{ {FILL} give @a }} return }}", "build init @a as $a", "@a has no place on a data stack"),
+    # In what a return builds.
+    (f"mir fn f() -> i64[>..] {{ {A} build init @a as $a {{ }} return {{ build result 0 as $r {{ copy $r, @a }} }} }}", "return", "@a is not given back"),
+    (f"mir fn f() -> i64[>..] {{ {A} build init @a as $a {{ }} give @a return {{ build result 0 as $r {{ copy $r, @a }} }} }}", "copy $r, @a",
+     "@a has no place on a data stack"),
+    # One stack has one array at a time, also in another block, and if both are empty.
+    (f"mir fn f() {{ {A} local @b: i64[>..] take 0, @b give @b give @a return }}", "take 0, @b", "@a has its place on stack 0"),
+    (f"mir fn f() {{ {A} scope {{ local @b: i64[600] take 0, @b give @b }} give @a return }}", "take 0, @b", "@a has its place on stack 0"),
+    ("mir fn f(%c: bool) { local @a: i64[>..] local @b: i64[>..] if %c { take 0, @a } take 0, @b call never() free 1 !1 unreachable }", "take 0, @b",
+     "@a has its place on stack 0"),
+    # Whichever way it goes, it is given back.
+    (f"mir fn f() {{ {A} return }}", "return", "@a is not given back"),
+    (f"mir fn f() {{ {A} give @a give @a return }}", "give @a", "@a has no place on a data stack"),
+    ("mir fn f(%c: bool) { local @a: i64[>..] if %c { take 0, @a } return }", "return", "@a is not given back on some of the ways here"),
+    (f"mir fn f(%c: bool) {{ block :b {{ {A} if %c {{ break :b }} give @a }} return }}", "break :b", "@a is not given back"),
+    (f"mir fn f(%c: bool) {{ loop :l {{ {A} if %c {{ continue :l }} give @a }} unreachable }}", "continue :l", "@a is not given back"),
+    (f"mir fn f(%c: bool) {{ {A} scope {{ scope {{ if %c {{ return }} }} }} give @a return }}", "return", "@a is not given back"),
+    (f"mir fn f() {{ scope {{ {A} }} return }}", "take 0, @a", "@a is not given back"),
+    (f"mir fn f(%c: bool) {{ %v = if %c -> i64 {{ {A} produce 1:i64 }} else {{ produce 2:i64 }} return }}", "produce 1:i64", "@a is not given back"),
+    ("mir fn f(%a: i64[>..]&, %c: bool) { build append %a.* as $a { if %c { return } } return }", "return", "what is being built in $a is not given up"),
+    ("mir fn f(%a: i64[>..]&) { loop :l { build append %a.* as $a { break :l } } return }", "break :l", "what is being built in $a is not given up"),
+    ("mir fn f(%a: i64[>..]&) { loop :l { build append %a.* as $a { continue :l } } unreachable }", "continue :l", "what is being built in $a is not given up"),
+    ("declare mir fn f()", "", "it is only declared, which is neither HIR nor MIR"),
+    # What a call may use.
+    ("mir fn f() { local @a: i64[>..] take 1, @a call never() free 1 !1 unreachable }", "call never() free 1 !1", "@a has its place on stack 1, which it leaves to never"),
+    (f"mir fn f() {{ {A} local @b: i64[>..] take 3, @b give @b call never() free 0 !1 unreachable }}", "call never() free 0 !1",
+     "@a has its place on stack 0, which it leaves to never"),
+    # A function that calls itself, and what it calls on the way.
+    ("mir fn f() { call f() free 0 !1 return }", "", "it can call f and be called by it, but they have not the same cycle"),
+    ("mir fn f() cycle 1 { call g() free 0 !1 return } fn g() cycle 2 { call f() !1 return }", "", "it can call g and be called by it, but they have not the same cycle"),
+    ("mir fn f() cycle 1 { call g() free 0 !1 return } fn g() { call f() !1 return }", "", "it can call g and be called by it, but they have not the same cycle"),
+    ("fn f() { call g() !1 return } fn g() cycle 2 { call h() !1 return } fn h() cycle 1 { call g() !1 return }", "",
+     "it can call g and be called by it, but they have not the same cycle"),
+    ("mir fn f() cycle 1 { call f() free 1 !1 return }", "call f() free 1 !1", "f can call f, so it has to leave all stacks to it"),
+    (f"mir fn f() cycle 1 {{ {A} call g() free 1 !1 give @a return }} fn g() cycle 1 {{ call f() !1 return }}", "call g() free 1 !1",
+     "g can call f, so it has to leave all stacks to it"),
+    ("mir fn f(%c: bool) { if %c { call f(%c) free 0 !1 } return }", "", "it can call f and be called by it, but they have not the same cycle"),
+    ("mir fn f() cycle 1 { call g() free 0 !1 return } fn g() { call h() !1 return } fn h() { call f() !1 return }", "",
+     "it can call g and be called by it, but they have not the same cycle"),
+    # A call that does not come back here.
+    (f"mir fn f() {{ {A} call g() free 1 !3 give @a return }} fn g() {{ return from f }}", "call g() free 1 !3", "g can be left, and @a would not be given back"),
+    (f"mir fn f() {{ call h() free 0 !3 return }} mir fn h() {{ {A} call g() free 1 !4 give @a return }} fn g() {{ return from f }}", "call g() free 1 !4",
+     "g can be left, and @a would not be given back"),
+    ("mir fn f(%a: i64[>..]&) { build append %a.* as $a { call g() free 0 !3 } return } fn g() { return from f }", "call g() free 0 !3",
+     "g can be left, and what is being built in $a would not be given up"),
+]
+
 RIGHT = [
+    # Places on data stacks: one after the other, by turns, out of order, for a while, and for what is never filled.
+    f"mir fn f() {{ {A} build init @a as $a {{ }} give @a local @b: i64[>..] take 0, @b give @b return }}",
+    f"mir fn f() {{ {A} local @b: i64[>..] take 1, @b give @a give @b return }}",
+    f"mir fn f() -> i64[>..] {{ {A} build init @a as $a {{ return {{ build result 0 as $r {{ exit 0:i64 }} }} }} exit 1:i64 }}",      # It never leaves the region.
+    f"mir fn f() {{ scope {{ local @b: i64[>..] take 7, @b give @b }} {A} call never() free 1 !1 unreachable }}",
+    f"mir fn f() {{ loop :l {{ {A} build init @a as $a {{ }} give @a }} unreachable }}",
+    f"mir fn f(%c: bool) {{ block :b {{ {A} if %c {{ give @a break :b }} give @a }} return }}",
+    f"mir fn f() -> i64[>..] {{ {A} build init @a as $a {{ }} return {{ build result 0 as $r {{ copy $r, @a }} give @a }} }}",
+    # One of a fixed size, when the way leads out of the region that builds it.
+    f"mir fn f(%c: bool) {{ {F} build init @a as $a {{ if %c {{ give @a return }} {FILL} }} give @a return }}",
+    f"mir fn f(%c: bool) {{ loop :l {{ {F} build init @a as $a {{ if %c {{ give @a continue :l }} {FILL} }} give @a }} unreachable }}",
+    f"mir fn f(%c: bool) {{ {A} scope {{ if %c {{ give @a return }} }} give @a return }}",
+    "mir fn f(%c: bool) { local @a: i64[>..] if %c { take 0, @a build init @a as $a { } give @a } return }",
+    f"mir fn f() {{ {A} call never() free 1 !1 unreachable }}",
+    f"mir fn f() {{ {A} exit 1:i64 }}",
+    # An i64[2] can have one or not.
+    "mir fn f() { local @a: i64[2] build init @a as $a { write $a, 1:i64 write $a, 1:i64 } local @b: i64[2] take 0, @b give @b return }",
+    # A recursion, with nothing on a stack at the call.
+    f"mir fn f(%c: bool) cycle 1 {{ scope {{ {A} give @a }} call f(%c) free 0 !1 {A.replace('@a', '@b')} call never() free 1 !1 unreachable }}",
+    "mir fn f() cycle 4 { call g() free 0 !1 return } mir fn g() cycle 4 { call f() free 0 !1 return }",
+    # One within the function that gives up what was begun in it, or before anything was.
+    f"mir fn f() {{ call g() free 0 !3 {A} give @a return }} fn g() {{ return from f }}",
+    "mir fn f() { local @a: i64[2] build init @a as $a { write $a, 1:i64 write $a, 1:i64 call g() free 0 !3 } return } fn g() { return from f }",
     # Roots of every kind, and what they may lead into.
     "fn f(%a: i64& in #1 exact, %b: i64[>..]& in #2 distinct, %c: i64&[2] outlives #1) with @x: i64[2][>..], own @y: i64&[>..] outlives #2 | in @x given in #3 "
     "-> i64& in #1 | in @x, i64[:] in @x | static { local @r: i64[2]& in @x | in @z of g local @s: i64[2][:] in @x local @z: i64&[2][>..] nowhere loop { } unreachable } "

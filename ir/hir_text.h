@@ -56,6 +56,7 @@ struct Printer {
     bool shallow = false;       // Leaves out what is in blocks.
     bool types = false;         // Adds comments: what is defined, with its type, and the
                                 // numbers of operations and blocks.
+    const vector<string> *why = nullptr;    // A comment for each function that has one.
     string s;
 
     template<typename T> static bool Has(const vector<T> &v, int i) { return i >= 0 && (size_t)i < v.size(); }
@@ -192,6 +193,7 @@ struct Printer {
         Group.template operator()<StorageRef>(" with ");
         Group.template operator()<SinkRef>(" into ");
         Operands(op, i, " ? ");     // Out of order.
+        if (op.num >= 0) Append(s, " free ", op.num);
     }
 
     void Print(const Op &op, int ind) {
@@ -241,7 +243,7 @@ struct Printer {
             default:
                 if (op.type >= 0) { s += ' '; TypeText(s, m, op.type); }
                 if (op.num >= 0) Append(s, " ", op.num);
-                Operands(op, 0, op.type >= 0 ? ", " : " ");
+                Operands(op, 0, op.type >= 0 || op.num >= 0 ? ", " : " ");
                 Label(op);
         }
         // The value of an if, block or loop has the only type that is written.
@@ -276,7 +278,7 @@ struct Printer {
 
     void Print(const Function &fn) {
         f = &fn;
-        Append(s, fn.exported ? "export " : "", fn.declared ? "declare " : "", "fn ", fn.name, "(");
+        Append(s, fn.exported ? "export " : "", fn.declared ? "declare " : "", fn.mir ? "mir " : "", "fn ", fn.name, "(");
         for (size_t i = 0; i < fn.params.size(); i++) {
             auto v = fn.params[i];
             if (i) s += ", ";
@@ -307,6 +309,7 @@ struct Printer {
             for (auto &to : fn.leaves) Append(s, &to == &fn.leaves[0] ? " " : ", ", Has(m.functions, to) ? m.functions[to].name : "?");
             s += fn.leaves.empty() ? "}" : " }";
         }
+        if (fn.cycle) Append(s, " cycle ", fn.cycle);
         Position(fn.pos);
         if (!fn.declared) Body(fn.body, 0);
         s += '\n';
@@ -322,6 +325,7 @@ struct Printer {
         }
         for (auto &fn : m.functions) {
             s += '\n';
+            if (why) if (auto &w = (*why)[&fn - m.functions.data()]; !w.empty()) Append(s, "// not lowered: ", w, "\n");
             Print(fn);
         }
     }
@@ -790,6 +794,7 @@ struct Reader {
                 if (!Take(")")) { Vals(op); Expect(")"); }
                 if (Take("with")) do op.args.push_back(ReadOperand('@')); while (Take(","));
                 if (Take("into")) do op.args.push_back(ReadOperand('$')); while (Take(","));
+                if (Take("free")) op.num = (int)Number("a stack's number", INT_MAX);
                 done = false;
                 break;
             case OP_FOR:
@@ -859,7 +864,7 @@ struct Reader {
                 for (auto a = info.args; *a; a++) {
                     if (a != info.args) Expect(",");
                     if (*a == 'T') op.type = ReadType();
-                    else if (*a == 'N') op.num = (int)Number("a result's number", INT_MAX);
+                    else if (*a == 'N') op.num = (int)Number(op.kind == OP_TAKE ? "a stack's number" : "a result's number", INT_MAX);
                     else op.args.push_back(ReadOperand(*a));
                 }
                 if (info.Has('R')) {
@@ -979,6 +984,7 @@ struct Reader {
                 Expect("}");
             }
         }
+        if (Take("cycle") && !(fn.cycle = (int)Number("a cycle's number", INT_MAX))) Fail("cycles are numbered from 1", toks[at - 1].line);
         fn.pos = ReadPos();
     }
 
@@ -1018,6 +1024,7 @@ struct Reader {
             auto &fn = m.functions.emplace_back();
             fn.exported = Take("export");
             fn.declared = Take("declare");
+            fn.mir = Take("mir");
             Expect("fn");
             Signature(fn);
             bodies.push_back(at);
