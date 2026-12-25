@@ -5,7 +5,7 @@ the work goes, what each has to show, and when to stop. Each step still gets a s
 of its own before it is built. If one finds that this plan has to change, it is changed
 here in the same commit.
 
-**Where it is:** nothing is built yet.
+**Where it is:** step 1 is done.
 
 ## 1. What it is for
 
@@ -97,7 +97,7 @@ folding values into expressions only if step 10 shows a need.
 
 **8. A `defer` may not use long returns at all, in HIR too.** The spec forbids it, also
 in what the body calls ([§6.6](../goose_spec.md#66-defer)), and one variable in the
-runtime serves all of them. HIR allows it today without need.
+runtime serves all of them. HIR allowed it before step 1, without need.
 
 ## 4. What both generators have to keep to
 
@@ -213,18 +213,19 @@ and push.
 A function that is called but not covered becomes a declaration without a body: its
 types, the functions that a `return … from` in it can leave, and whether anything in it
 uses long returns at all, for decision 8. Exported functions are covered as well, with
-nothing known of their arguments. The table of decision 4 is made. A `return x` can be
-told from a `return copy(x)`, which HIR does not say today. The interpreter stops at a
-call to a function without a body, and the analyses say that they do not cover such a
-module.
+nothing known of where references lead in what C can get to. A `return x` can be told from
+a `return copy(x)`, which HIR did not say before. The interpreter stops at a call to a
+function without a body, and the analyses say that they do not cover such a module.
 *Done when* all 2,469 functions pass the verifier, and their HIR reads back as it was
-printed.
+printed. These are the functions of section 2, each counted once. Counted by specialization,
+as [functions.txt](../../ir/test/functions.txt) lists them, there are 4,101, 102 more in
+`bench/goose`, and those of `ir/test`.
 
 **2. The mixed program, with integers and control flow.**
-`goose-with-ir`, the printer for C, all of section 4 that these functions need, and
-functions with only integers, booleans, control flow, calls and captured variables. No MIR
-is needed yet. A switch says which functions come from the IR, by name or by chance, so
-that a wrong one can be found by halving.
+`goose-with-ir`, the table of decision 4, the printer for C, all of section 4 that these
+functions need, and functions with only integers, booleans, control flow, calls and
+captured variables. No MIR is needed yet. A switch says which functions come from the IR,
+by name or by chance, so that a wrong one can be found by halving.
 *Done when* these functions are printed by the IR, and the tests of section 7 pass.
 
 **3. References, slices and fixed-size arrays.**

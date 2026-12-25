@@ -200,6 +200,14 @@ fn main() {
     f(3);
     print(a); //! checker: use a
 }"""),
+    ("the same in a function that only C calls", """
+export fn entry() {
+    var a: i64;
+    recursive fn f(n: i64) { if n > 0 { f(n - 1); } else { a = 1; } }
+    f(3);
+    print(a); //! checker: use a
+}
+fn main() { }"""),
     ("a defer runs after what follows it, which the checker does not look at", """
 fn main() {
     let a: i64;
@@ -357,6 +365,13 @@ TEXTS = [
     ("""fn main() { local @a: i64 call f(true) with @a !1 %v = load @a return }
         fn f(%c: bool) with @x: i64 { if %c { call f(false) with @x !1 store @x, 1:i64 return } else { store @x, 1:i64 call g() with @x !1 return } unreachable }
         fn g() with @y: i64 { return from f }""", []),
+    # Where a program begins is also at each exported function, wherever main is.
+    ("""export fn f() { call g() !1 return } fn main() { return } fn g() { local @x: i64 %v = load @x return }""",
+     [("g", "%v = load @x", "x may be used before it is assigned")]),
+    ("""export fn f() { return } fn main() { local @x: i64 %v = load @x return }""", [("main", "%v = load @x", "x may be used before it is assigned")]),
+    # Of variables that it captures, the caller is not known. An array of its own has its elements.
+    ("""fn main() { return } export fn f() with @x: i64 { %v = load @x return }""", [], "not covered: f is exported\n"),
+    ("""fn main() { return } export fn f() with own @a: i64[>..] { return }""", []),
     # What a call goes on to do does not matter if it never returns.
     ("""fn main() { local @a: i64 call f() with @a !1 %v = load @a return } fn f() with @x: i64 { call f() with @x !1 return }""", []),
 ]

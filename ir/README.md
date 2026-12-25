@@ -26,7 +26,10 @@ build/ir/goose-ir run ir/test/programs/receiver_push.hir       # does what the p
 build/ir/goose-ir check ir/test/programs/receiver_push.hir     # which variables may have no value
 build/ir/goose-ir leads ir/test/programs/receiver_push.hir     # where references may lead
 build/ir/goose-ir print --debug ir/test/goose/forms.goose      # the same with a Goose program
+build/ir/goose-ir functions ir/test/single/parts.goose         # which of its functions are covered
+build/ir/goose-ir print --functions ir/test/single/parts.goose # each of these by itself
 python ir/test/run.py --goose-ir build/ir/goose-ir
+python ir/test/functions.py --goose-ir build/ir/goose-ir
 python ir/test/assigned.py --goose-ir build/ir/goose-ir-past
 python ir/test/leads.py --goose-ir build/ir/goose-ir
 python ir/test/compare.py --goose-ir build/ir/goose-ir --goose build/goose    # every test, both ways
@@ -44,6 +47,8 @@ A test goes where it fits first:
 | `goose/*.goose`, [failures.py](test/failures.py) | Goose programs that have to do the same both ways: the first by topic, the second small ones that fail |
 | `goose/*.hir` | the HIR that the translator has to make of the program beside it |
 | [covered.txt](test/covered.txt) | the programs in the compiler's own tests and samples that have to be covered |
+| `single/*` | programs with the HIR of [each function by itself](#each-function-by-itself): one that is not covered as a whole, one with functions that C can call, and one in which some are never reached |
+| [functions.txt](test/functions.txt) | the functions in all of the compiler's tests, samples and benchmarks, and in `goose/` and `single/`, that have to be covered. [functions.py](test/functions.py) tests them, and writes that file |
 | [randoms.py](test/randoms.py) | writes random programs |
 | `WRONG` in [run.py](test/run.py) | programs that the compiler itself gets wrong, with what is right |
 | [runs.py](test/runs.py) | small HIR programs, with what they do |
@@ -63,10 +68,11 @@ stacks.
 
 The translator covers all of that, with blocks that are passed to functions,
 `assert`, `abort` and `exit`. A program with anything else is given up as a
-whole, with what was in the way after `not covered: `. What a program neither
+whole, with what was in the way after `not covered: `, or it is made into HIR
+[function by function](#each-function-by-itself). What a program neither
 uses nor needs to run is left out, whatever it is: a function that is never
-called, or a `1.5` as a statement. An exported function counts as used, and is not
-covered.
+called, or a `1.5` as a statement. An exported function and a
+`thread_fn` count as used.
 
 ## A module
 
@@ -123,6 +129,47 @@ on two references being to the same array.
 exit code. A mistake it reports after `mistake: `, with exit code 2. It can also
 have to give up, on an array of more than 16 million numbers and the like. That
 is reported after `stopped: `, with exit code 3, and says nothing about the HIR.
+
+### Each function by itself
+
+A module does not need to have all of the program:
+
+```
+declare fn half(%n: i64) -> i64 !3
+declare fn guarded(%n: i64) -> i64 return from {} !7
+declare fn step(%k: i64) with @n: i64 return from { search, ? } !12
+export fn sum(%n: i64) -> i64 !19 { … }
+```
+
+A function that is **declared** has its body elsewhere. After `return from` is what the
+body would show about returns that [leave another function](#calls-and-returns). Without
+it, there is no `return from` in the function, nor in what it calls. In braces are the
+functions that those can leave, except for itself. `?` is for any that are not in the
+module, since HIR has no form for what they give, for example. With nothing in the braces,
+each ends within a call of the function. All of this may be more than what ever happens: it
+is what the type checker knows of the function.
+
+What of the program is not in the module is said by its first line. `module debug lacks start`:
+what the program does before `main`, to give its global variables their values. `module debug
+lacks functions`: some of the functions that it can get to. `lacks start functions`: both.
+
+A function that is **exported** can also be called by what is not in the module: by C, by
+a new thread, by a function that is not covered, or by what gives a global variable its value. If C or a new thread can get to a
+function, also by way of others, there are no roots in it: the checker has not seen what
+such a call gives it.
+
+`--functions` makes each function of a program into HIR that can be, with declarations of
+what those need of the others, and `goose-ir functions` lists them. A function whose own
+parameters, results or captured variables have no form in HIR cannot be declared, and so
+none that calls it, or returns to it, is covered. Where a program is covered as a whole, its
+functions are the same both ways, but for one thing: a function that is only called where the
+program never gets also counts here. If it is not covered, the module lacks it, and what it
+calls is exported.
+
+A run stops at a call of a declared function, and does not begin if the module lacks `main` or
+what comes before it. `check` and `leads` need all that a program does. Neither covers a module
+that lacks something or has a declared function. Nor does `leads` cover one with an exported function, or `check` one
+with an exported function that captures variables.
 
 ## Names
 
@@ -382,6 +429,7 @@ build init @a as $a {
 |---|---|
 | `write $d, %v` | Adds an element. |
 | `copy $d, A` | Adds the elements of an array or slice. |
+| `move $d, @x` | The same, and all that is in a `build result`, for a `T[>..]` that the program returns by its name: `return x`, and not `return copy(x)`. It may have been built there from the start ([spec §7.3](../docs/goose_spec.md#73-return-values-and-result-placement)). `@x` stays as it is. |
 | `call f() into $d` | Adds the elements of an array that a call returns. |
 
 **What a region has built is its own until its end is reached.** An exit that
@@ -464,7 +512,8 @@ return from f, %x                   // both forms, for another function
 ```
 
 `return from f` leaves the innermost active call of `f`, and gives that call its
-results.
+results. In `f` itself it is an ordinary `return`, also for the rules on
+[declared functions](#each-function-by-itself) and on `defer`.
 
 **A return owns its results.** Those built in its region are for that return
 alone. If another exit leaves the region, they are dropped, finished or not. In
@@ -482,7 +531,7 @@ its two results and then leaves the outer one, whose `[1]` goes with it.
 | `produce %v` | Ends the block it is in, as the value of the `if`, `block` or `return` around it. |
 | `break :l`, `break :l, %v` | Out of any loop or a `block`. |
 | `continue :l` | On to the next iteration. |
-| `defer { … }` | Runs the block when the block that the `defer` is in is left. No exit may leave it, `return … from` in a function it calls included. (One that goes no further than a function called there does not leave it. Goose has a rule against that too, but HIR has no need of one.) It may end the program. |
+| `defer { … }` | Runs the block when the block that the `defer` is in is left. No exit may leave it. Nor may it call a function with a `return from` in it or in what that calls, even one that goes no further: another may be under way ([spec §6.6](../docs/goose_spec.md#66-defer)). It may end the program. |
 | `abort "text"`, `abort %s` | The text of an abort may be a slice of `u8`. |
 | `exit %c` | Ends the program with that code. |
 | `unreachable` | Ends a block whose end is not reached. That is so after a `loop` that no `break` leaves, and after an `if` with both branches, a `scope`, a `block` or another operation that always runs its block, if nothing in it gets to the end or to a `break` out of it. (Not after a `defer`, whose block only runs later.) Nor is it reached if there is a call before it that never returns. The text does not show that, so it is believed right after any call. Anywhere else an `unreachable` is refused. |
@@ -541,7 +590,7 @@ apart from the elements of arrays of a fixed size, and what the checker misses.
 `goose-ir check` looks for that by itself, by Goose's rules
 ([spec §4.4](../docs/goose_spec.md#44-assignability), [§6.6](../docs/goose_spec.md#66-defer),
 [§7.5](../docs/goose_spec.md#75-nested-functions-and-free-variables)),
-through all the functions that `main` leads to. It gives a line for each place where a
+through all the functions that `main` and the exported ones lead to. It gives a line for each place where a
 rule may be broken:
 
 | `x may be used …` | |
@@ -641,6 +690,7 @@ where references may lead.
 |---|---|
 | a local variable | Storage, also for a `let`, which is `once` if it is declared without a value. A parameter or the binder of a loop is a value, unless it is a `var`, has elements itself, is captured or is referred to: then its value is stored in a local first. |
 | where a variable, parameter or result may lead | Its roots as the checker has them (`VarDef::ref` or `contents`, `FnSpec::roots`, `record.retroots`). There are none if one of them has no name here: a temporary, or what a slice shows that a parameter refers to. Nor are there if the checker does not know them all, or only that they last as long as the program does. A place that is too small for what the type refers to is left out. It is there when the checker took all that it could be. `distinct` is only for references to a `T[>..]`, since the checker works it out for no others. |
+| `return x`, of a local that is a `T[>..]` | `build result` with a `move`. |
 | a captured variable | Storage that the function has after `with`: what it names, and what the functions that it calls need, apart from its own variables. |
 | `r`, a reference, where its value is wanted | The reference, if it is in storage, is loaded, and then what it leads to. |
 | `r = v`, `r .= x`, `r .== s` | A `store` through the reference that was in `r` before `v` was evaluated, one of a reference in `r`, and an `eq` of two references. |

@@ -18,6 +18,25 @@ fn keep() with own @xs: i64[>..] { return }
 """
 
 TYPES = [
+    # Functions without a body, which say what it would show.
+    ("declare fn f() return from { f }", "", "it may return from what is no other function"),
+    ("declare fn f() return from { one, one }", "", "it says twice where it may return from"),
+    ("declare fn f() return from { ?, ? }", "", "it says twice where it may return from"),
+    ("declare fn main() return from { ? }", "", "it may return from a function that is not here, which is not running"),
+    ("declare fn main() return from { one }", "", "it may return from one, which is not running"),
+    # `move` is for storage as a whole, where it is all of a result.
+    ("fn f() -> i64[>..] { local @a: i64[>..] build init @a as $a { } return { build result 0 as $r { write $r, 1:i64 move $r, @a } } }", "move $r, @a",
+     "$r is no result of a return that has only this"),
+    ("local @a: i64[>..] build init @a as $a { } local @b: i64[>..] build init @b as $b { move $b, @a } return", "move $b, @a",
+     "$b is no result of a return that has only this"),
+    ("fn f() -> i64[>..] { local @a: i64[>..] build init @a as $a { } return { build result 0 as $r { scope { move $r, @a } } } }", "move $r, @a",
+     "$r is no result of a return that has only this"),
+    ("fn f() -> i64[>..] { local @a: i64[>..] build init @a as $a { } return { build result 0 as $r { return from g { build result 0 as $s { move $r, @a } } } } } "
+     "fn g() -> i64[>..] { return { build result 0 as $r { } } }", "move $r, @a", "$r is no result of a return that has only this"),
+    ("fn f(%a: i64[>..]&) -> i64[>..] { return { build result 0 as $r { move $r, %a.* } } }", "move $r, %a.*", "it moves what is not storage by itself"),
+    ("fn f(%a: i64[2]) -> i64[>..] { local @a: i64[2] store @a, %a return { build result 0 as $r { move $r, @a } } }", "move $r, @a",
+     "an i64[2] is a value, which is not moved"),
+    ("fn f() with own @a: u8[>..] -> i64[>..] { return { build result 0 as $r { move $r, @a } } }", "move $r, @a", "its elements are u8, not i64"),
     # The program begins at a main that is only that.
     ("fn main(%a: i64) { return }", "", "main takes nothing and gives nothing"),
     ("fn main() -> i64 { return 1:i64 }", "", "main takes nothing and gives nothing"),
@@ -209,9 +228,17 @@ FLOW = [
     # A call that may leave runs the defers here.
     ("fn f() { local @x: i64 defer { %v = load @x } call g() !1 store @x, 1:i64 return } fn g() { call h() !1 return } "
      "fn h() { if true { return from f } return }", "%v = load @x", "@x has no contents yet"),
-    ("fn f() { defer { call g() !1 } return } fn g() { return from f }", "call g() !1", "a return from in g would leave a defer"),
+    ("fn f() { defer { call g() !1 } return } fn g() { return from f }", "call g() !1", "a defer calls g, in which there is a return from"),
     ("fn f() { defer { call g() !1 } return } fn g() { call h() !1 return } fn h() { return from f }", "call g() !1",
-     "a return from in g would leave a defer"),
+     "a defer calls g, in which there is a return from"),
+    # Also if it ends within the call: another may be under way.
+    ("fn f() { defer { call g() !1 } return } fn g() { call h() !1 return } fn h() { call back() !1 return } fn back() { return from h }",
+     "call g() !1", "a defer calls g, in which there is a return from"),
+    ("fn f() { defer { call g() !1 } return } fn g() { call h() !1 return } fn h() { return from g }",
+     "call g() !1", "a defer calls g, in which there is a return from"),
+    ("fn f() { defer { call g() !1 } return } declare fn g() return from { }", "call g() !1", "a defer calls g, in which there is a return from"),
+    ("fn f() { defer { call g() !1 } return } fn g() { call h() !1 return } declare fn h() return from { }", "call g() !1", "a defer calls g, in which there is a return from"),
+    ("fn f() { defer { return from one, 1:i64 } return }", "return from one, 1:i64", "it would leave a defer"),
     ("local @a: i64[>..] build init @a as $a { } if true { %n = len @a } %v = load @a[0:i64 < %n] return", "%v = load @a[0:i64 < %n]",
      "there is no %n here"),
     # A defer that runs at two exits says it once.
@@ -288,6 +315,11 @@ FLOW = [
     ("fn main() { return from f } fn f() { return }", "return from f", "it may return from f, which is not running"),
     ("fn main() { call g() !1 return } fn g() { call h() !1 return } fn h() { return from f } fn f() { return }", "call g() !1",
      "it may return from f, which is not running"),
+    ("fn main() { call g() !1 return } declare fn g() return from { ? }", "call g() !1", "it may return from a function that is not here, which is not running"),
+    ("fn main() { call g() !1 return } fn g() { call h() !1 return } declare fn h() return from { g, one }", "call g() !1",
+     "it may return from one, which is not running"),
+    ("fn f() { local @x: i64 defer { %v = load @x } call g() !1 store @x, 1:i64 return } fn g() { call h() !1 return } declare fn h() return from { ? }",
+     "%v = load @x", "@x has no contents yet"),
     # Contents that nothing gives: a function builds only its own locals.
     ("local @a: i64[>..] call look() with @a !1 return", "call look() with @a !1", "@a has no contents yet"),
     ("local @a: i64[>..] build init @a as $a { call look() with @a !1 } return", "call look() with @a !1", "@a has no contents yet"),
@@ -330,9 +362,18 @@ RIGHT = [
     # One array is handed over while another is built.
     "local @a: i64[>..] build init @a as $a { } local @b: i64[>..] build init @b as $b { call keep() with @a !1 } "
     "build append @b as $c { local @d: i64[>..] build init @d as $d { } call keep() with @d !1 } return",
-    # A `return from` that ends within the call.
-    "fn f() { defer { call g() !1 } return } fn g() { call h() !1 return } fn h() { call back() !1 return } fn back() { return from h }",
+    # A `return from` the function that it is in is an ordinary one.
     "fn f() { defer { call g() !1 } return } fn g() { call back() !1 return } fn back() { return from back }",
+    # Functions without a body: one that returns where it may, one from which nothing does, and two that are not looked into.
+    "fn main() { call g() !1 return } fn g() { call h() !1 return } declare fn h() return from { g, main }",
+    "fn f() { local @x: i64 defer { call h(1:i64) !1 } call i() with @x !1 %v = load @x return } export declare fn h(%n: i64) declare fn i() with @x: i64 return from { }",
+    "fn f() { call g() !1 return } declare fn g() return from { ? }",
+    # Nothing leaves the caller, so the defer does not run here.
+    "fn f() { local @x: i64 defer { %v = load @x } call g() !1 store @x, 1:i64 return } declare fn g() return from { }",
+    "declare fn main() return from { }",
+    # A result that is a local, an array of the caller's, and one that the function was handed.
+    "fn f(%c: bool) with own @a: i64[>..], @b: i64[>..] -> i64[>..] { local @c: i64[>..] build init @c as $c { } if %c { return { build result 0 as $r { "
+    "move $r, @a } } } if %c { return { build result 0 as $s { move $s, @b } } } return { build result 0 as $t { move $t, @c } } }",
     # What is never reached, in a loop.
     "loop { } loop { local @a: i64[>..] build init @a as $a { } defer { push @a, 1:i64 } } unreachable",
     # A second region for the same target, on the way out of the first.
@@ -370,8 +411,7 @@ RIGHT = [
     "fn f(%v: i64[2]) with @a: i64[2] { store @a, %v %w = load @a return }",
     # An array of a fixed size can be filled in parts.
     "local @a: i64[2] store @a[0:i64 < 2:i64], 1:i64 %r = ref @a[1:i64 < 2:i64] %s = slice @a, 0:i64, 1:i64, 2:i64 %v = load @a[0:i64 < 2:i64] return",
-    # A return from in a called function that it ends in, and one after which the defer is right.
-    "fn f() { defer { call g() !1 } return } fn g() { call h() !1 return } fn h() { return from g }",
+    # A return from in a called function after which the defer is right.
     "fn f() { local @x: i64 defer { %v = load @x } store @x, 1:i64 call g() !1 return } fn g() { return from f }",
     # A defer that runs where @a has contents, and where it has none, and has no need of it.
     "local @a: i64 block :b { defer { count %i = 0:i64, 1:i64 { } } if true { return } store @a, 1:i64 } %v = load @a return",

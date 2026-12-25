@@ -403,7 +403,7 @@ fn gather(%from: i64[>..]& in #1 distinct, %big: i64) -> i64&[>..] in #1, i64 !1
     }
     return !19 {
         build result 0 as $r !19 {
-            copy $r, @found !19
+            move $r, @found !19
         }
         %v#3 = len %from.* !19
         produce %v#3 !19

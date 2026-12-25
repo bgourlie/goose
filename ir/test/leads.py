@@ -10,7 +10,8 @@ of that line, without its result. All that may be the same storage is given, whe
 Then everything that can be run is run with --leads, which compares each reference and
 each access with the answers. It has to end as it does without that: the programs of
 runs.py, failures.py, and WRONG in run.py, those in goose/, programs/ and covered.txt, and
-random ones, of randoms.py and leading.py (N each, 300 if nothing is said). Only what the
+random ones, of randoms.py and leading.py (N each, 300 if nothing is said). A module that
+C can call, or that lacks a body, is not covered. Only what the
 checker's roots have wrong ends otherwise. `mistake: … which was not found` is a target that the
 analysis has missed.
 """
@@ -653,6 +654,9 @@ def main():
         if not ran and not (plain[0] == 2 and fine and fine.search(plain[2]) and ir("verify", *how, text=text)[0] == 0):
             return f"it cannot be compared: {plain[0]} {plain[2][-500:]}"
         got = ir("run", "--leads", *how, text=text)
+        if re.fullmatch(rb"stopped: .+ (is exported|has no body here)\n", got[2]) and got[:2] == (3, b"") and ir("leads", *how, text=text)[0] == 4:
+            counts[f"{what} that are not covered"] += 1
+            return None
         counts[f"{what} compared" + ", up to a mistake" * (not ran)] += 1
         return None if got == plain else f"expected: {plain[0]} {plain[2][-500:]}\n     got: {got[0]} {got[2][-500:]}"
 
@@ -670,7 +674,7 @@ def main():
         return f"expected: {code} {out}{message}\n     got: {got}"
 
     def whole(text):
-        return runs.HEAD + (text if text.startswith("fn ") else f"fn main() {{ {text} }}") + runs.OTHERS
+        return runs.HEAD + (text if text.startswith(("fn ", "declare ")) else f"fn main() {{ {text} }}") + runs.OTHERS
 
     def false(text):
         """What has false roots. There is nothing wrong with where it leads."""

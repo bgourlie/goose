@@ -58,7 +58,7 @@ fn build(%n: i64) -> i64[>..] !7 {
         // Spec 7.3 has `out` built in the caller's destination from the start.
         // That is for the lowering to decide: HIR says what is returned.
         build result 0 as $r !10 {
-            copy $r, @out !10
+            move $r, @out !10
         }
     }
 }

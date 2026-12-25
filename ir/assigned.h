@@ -179,8 +179,12 @@ struct Assignments : FlowWalk<uint8_t> {
     // What is wrong in the functions that the program can get to. If this cannot
     // tell, it says why in `unclear`.
     map<Spot, const Op *> Wrong(const Facts &facts, string &unclear) const {
-        auto reached = After(m.FindFunction("main"), facts.calls);
-        reached.insert(m.FindFunction("main"));
+        set<int> reached;
+        for (size_t i = 0; i < m.functions.size(); i++) {
+            if (!m.functions[i].exported && m.functions[i].name != "main") continue;
+            reached.merge(After((int)i, facts.calls));
+            reached.insert((int)i);
+        }
         for (auto &[way, why] : facts.calls) if (reached.count(way.first) && !why.empty()) unclear = why;
         map<pair<Var, Var>, uint8_t> steps;
         for (auto &way : facts.handed) if (reached.count(way.first.first.first)) steps.insert(way);

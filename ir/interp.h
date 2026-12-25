@@ -594,6 +594,7 @@ struct Interpreter {
 
     void Call(const Op &o) {
         auto &f = m.functions[o.callee];
+        if (f.declared) Limit(cat("it calls ", f.name, ", which has no body here"));
         vector<Cells> values;
         vector<Object *> storage;
         for (auto &a : o.args) {
@@ -936,7 +937,8 @@ struct Interpreter {
                 Extend(Writes(get<SinkRef>(o.args[0])).cells, value.data(), value.size());
                 break;
             }
-            case OP_COPY: {
+            case OP_COPY:
+            case OP_MOVE: {
                 auto &to = Writes(get<SinkRef>(o.args[0])).cells;
                 auto v = Elements(o.args[1]);
                 for (int64_t i = 0; i < v.len; i++) Extend(to, Read(Element(v, i)), (size_t)sizes[v.elem]);
@@ -1005,9 +1007,12 @@ struct Interpreter {
             sizes.push_back(min(size, LARGE));
         }
         layouts.resize(m.functions.size());
+        if (m.lacksstart) return { Outcome::STOPPED, 0, "what the program does before main is not in the module" };
         auto main = m.FindFunction("main");
+        if (main < 0 && m.lacksfunctions) return { Outcome::STOPPED, 0, "main is not in the module" };
         if (main < 0) return { Outcome::MISTAKE, 0, "there is no main" };
         auto &f = m.functions[main];
+        if (f.declared) return { Outcome::STOPPED, 0, "main has no body here" };
         try {
             Push(f, nullptr);
             Enter(f.body, nullptr);

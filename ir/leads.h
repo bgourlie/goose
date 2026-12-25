@@ -253,6 +253,7 @@ struct LeadsTo : FlowWalk<Places> {
                 at.has[sinks[get<SinkRef>(o.args[0]).id]] |= Of(o.args[1]);
                 break;
             case OP_COPY:
+            case OP_MOVE:
                 at.has[sinks[get<SinkRef>(o.args[0]).id]] |= In(Elements(o.args[1]));
                 break;
             case OP_BUILD_INIT:

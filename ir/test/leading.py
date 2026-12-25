@@ -8,7 +8,8 @@ ways out, and the same storage goes by several names. A reference never outlives
 leads to, all indices are in range, and each program ends by itself. But what it leads to
 may have been removed from an array, which is a mistake that a few of them end with. What does not occur:
 text, printing, `scope`, a region in another of the same array or in the one of a return,
-and `return from` a function that is further out than the next.
+and `return from` a function that is further out than the next. A `defer` calls only
+functions in which there is none, nor in what they call.
 """
 import random
 import re
@@ -50,6 +51,9 @@ class Program:
                 [self.type(1) if r.random() < 0.7 else self.type(1) + "[>..]" for _ in range(r.choice([0, 1, 1, 2]))], outer))
             for j, (n, t, own) in enumerate(self.functions[-1].handed):
                 self.functions[-1].handed[j] = (n, t, own and t.endswith("[>..]"))
+        # Those that a `defer` may call, and that call no others themselves.
+        outers = [f.outer for f in self.functions]
+        self.plain = [f for f in self.functions if not f.outer and f not in outers and r.random() < 0.6]
         bodies = [self.body(f) for f in self.functions]
         self.text = HEAD + self.body(Function("main", [], [], [])) + "".join(bodies)
 
@@ -428,7 +432,7 @@ class Program:
 
     def call(self):
         r = self.r
-        fine = [f for f in self.functions if not self.deferred or not f.outer]
+        fine = self.plain if self.deferred or self.f in self.plain else self.functions
         # Those that go back further can only be called where that is running.
         fine = [f for f in fine if not f.outer or self.f in (f, f.outer) or self.f.outer is f.outer]
         if not fine:

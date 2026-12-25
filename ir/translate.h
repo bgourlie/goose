@@ -7,8 +7,9 @@
 // be wider than what the node computes. So every value is asked for with the type
 // that it is wanted as, and an operation takes its own type from its operands'.
 //
-// A program that uses anything not covered yet is given up as a whole, with the
-// first thing that was in the way.
+// Either a program is made into HIR as a whole, or given up if it uses anything not
+// covered yet, with the first thing that was in the way. Or each of its functions is
+// tried by itself, and what the others are is only declared.
 #pragma once
 
 namespace goose::hir {
@@ -33,25 +34,73 @@ struct Translator {
     Ast &ast;
     Module m;
 
-    Translator(Ast &_ast, bool debug) : ast(_ast) { m.debug = debug; }
+    Translator(Ast &_ast, bool debug) : ast(_ast) {
+        m.debug = debug;
+        Unique(functionnames, "main");      // For the one that the program begins with.
+    }
 
-    // The functions that main leads to, with main as the first.
+    // The functions that main leads to, with main as the first, and those that the
+    // exported ones do.
     void Program() {
         for (auto g : ast.globals) Global(g);
-        auto sf = ast.MainFunction();
-        // The checker lets a `return … from main` in a function of its own give one.
-        if (!sf->specs[0]->rets.empty()) throw NotCovered { "a result of main", sf->line };
-        Capture(sf->specs[0]);
-        Declare(sf->specs[0], sf->line);
-        for (size_t i = 0; i < made.size(); i++) Define(made[i], (int)i);
-        // C can call it as well, with anything.
-        for (auto f : ast.functions) if (f->isexport) throw NotCovered { "an exported function", f->line };
-        vector<int> depth;
-        for (auto &t : m.types) depth.push_back(t.sub < 0 ? 0 : depth[t.sub] + 1);
-        for (auto d : depth) if (d > MAXDEPTH) throw NotCovered { "types nested this deeply", sf->line };
+        Reach();
+        size_t i = 0;
+        for (auto sp : entries) for (Declare(sp, sp->sf->line); i < made.size(); i++) Define(made[i], (int)i, true);
+        Export();
+    }
+
+    // A function that the program can get to, and if it is not covered, what was in the way.
+    struct Tried { FnSpec *spec; NotCovered why; };
+    vector<Tried> tried;
+
+    // Each function by itself. What a covered one calls or returns to, but is not
+    // covered itself, is only declared. A program that is covered as a whole gets what
+    // Program() makes of it, but for what follows from functions that are only called
+    // where that is never reached.
+    void Functions() {
+        tried = Translator { ast, m.debug }.Try();
+        Constants();
+        Reach();
+        unordered_set<const FnSpec *> covered;
+        for (auto &t : tried) {
+            if (t.why.what.empty()) covered.insert(t.spec);
+            else m.lacksfunctions = true;
+        }
+        auto next = tried.begin();
+        for (size_t i = 0;; i++) {
+            for (; i == made.size() && next != tried.end(); next++) if (covered.count(next->spec)) Declare(next->spec, next->spec->sf->line);
+            if (i == made.size()) break;
+            Define(made[i], (int)i, covered.count(made[i]));
+        }
+        for (auto sp : reached) if (!covered.count(sp)) beyond.insert(beyond.end(), calls[sp].begin(), calls[sp].end());
+        Export();
+        for (size_t i = 0; i < made.size(); i++) {
+            auto &f = m.functions[i];
+            if (!f.declared) continue;
+            f.returnsfrom = returning.count(made[i]);
+            set<int> to;
+            for (auto t : made[i]->needs) to.insert(indices.count(t) ? indices[t] : -1);
+            f.leaves = { to.begin(), to.end() };
+        }
     }
 
 private:
+    vector<Tried> Try() {
+        Constants();
+        Reach();
+        for (auto sp : reached) {
+            // Of those in C, only main is missed: what calls another is not covered.
+            if (!sp->body && sp->sf != ast.MainFunction()) continue;
+            tried.push_back({ sp, { "", sp->sf->line } });
+            try {
+                Define(sp, Declare(sp, sp->sf->line), true);
+            } catch (NotCovered &e) {
+                tried.back().why = e;
+            }
+        }
+        return std::move(tried);
+    }
+
     // ---- What is there while a function is made -----------------------------
 
     // Where a variable is: in storage, or, if nothing can change it or refer to
@@ -89,6 +138,12 @@ private:
     Walk *walk = nullptr;
     map<string, int> names[4];      // How often each was given, for values, storage, sinks and labels.
 
+    vector<FnSpec *> entries;       // Where the program begins, with main as the first.
+    vector<FnSpec *> reached;       // All that it can get to from there.
+    unordered_map<const FnSpec *, vector<FnSpec *>> calls;
+    vector<FnSpec *> beyond;        // Those that something calls which is not in the module.
+    unordered_set<const FnSpec *> foreign;      // Those that C, or a new thread, can get to.
+    unordered_set<const FnSpec *> returning;    // In which, or in what it calls, there is a `return from`.
     vector<FnSpec *> made;          // By index in Module::functions.
     unordered_map<const FnSpec *, int> indices;
     map<string, int> functionnames;
@@ -96,6 +151,7 @@ private:
     unordered_set<const VarDef *> located;      // That a function captures, or that there is a reference made to.
     unordered_set<const VarDef *> late;         // Each `let` that is declared without a value.
     unordered_map<int, int> files;  // Index in Ast::sources to that in Module::files.
+    vector<int> depths;             // How deeply each type is nested.
     unordered_map<const VarDef *, Val> constants;
     unordered_map<const VarDef *, Root> owners;     // The storage of each variable that has any, and each class of parameters.
 
@@ -123,6 +179,19 @@ private:
 
     // ---- Types ----------------------------------------------------------------
 
+    int Depth(TypeId t) {
+        while (depths.size() < m.types.size()) {
+            auto sub = m.types[depths.size()].sub;
+            depths.push_back(sub < 0 ? 0 : depths[sub] + 1);
+        }
+        return depths[t];
+    }
+    // The same type, where another is made of it.
+    TypeId Within(TypeId t, Line l) {
+        if (Depth(t) >= MAXDEPTH) throw NotCovered { "types nested this deeply", l };
+        return t;
+    }
+
     TypeId TypeOf(TypeExpr *t, Line l) {
         switch (t->kind) {
             case TY_BOOL:
@@ -139,15 +208,15 @@ private:
                 // T[>..] and T[>..<] are one: what may shrink, the checker has seen to.
                 auto a = t->arr;
                 if (a->akind == A_VAR || a->akind == A_LIMITED) throw NotCovered { "an array of another kind", l };
-                auto sub = TypeOf(a->sub, l);
+                auto sub = Within(TypeOf(a->sub, l), l);
                 return a->akind == A_FIXED ? m.Fixed(sub, a->size) : m.Grow(sub);
             }
             case TY_SLICE:
-                return m.Slice(TypeOf(t->sub, l));
+                return m.Slice(Within(TypeOf(t->sub, l), l));
             case TY_REF:
                 if (t->ref->lenstorage >= 0) throw NotCovered { "a relative reference", l };
                 if (t->ref->optional) throw NotCovered { "an optional", l };
-                return m.Ref(TypeOf(t->ref->sub, l));
+                return m.Ref(Within(TypeOf(t->ref->sub, l), l));
             case TY_FN: case TY_GENERIC: case TY_CONSTARG: case TY_UNRESOLVED: case TY_VOID:
                 break;
         }
@@ -170,14 +239,14 @@ private:
         if (auto x = Is<SliceExpr>(n)) return m.Slice(ElemOf(Behind(Gives(x->obj))));
         if (auto u = Is<Unary>(n); u && u->op == T_BITAND) {
             auto t = Gives(u->child);
-            return IsKind(t, T_REF) ? t : m.Ref(t);
+            return IsKind(t, T_REF) ? t : m.Ref(Within(t, n->line));
         }
         if (auto u = Is<Unary>(n); u && Builds(n)) return Behind(Gives(u->child));
         if (auto b = Is<Binary>(n); b && Builds(n)) return Behind(Gives(IsArray(b->left) ? b->left : b->right));
         auto a = Is<ArrayLit>(n);
         if (!a || !IsSlice(n)) return Slot(n);
         auto count = a->fillval ? (size_t)Is<IntLit>(a->fillcount)->val : a->elems.size();
-        return m.Fixed(TypeOf(n->exprtype->sub, n->line), (int64_t)count);
+        return m.Fixed(Within(TypeOf(n->exprtype->sub, n->line), n->line), (int64_t)count);
     }
 
     TypeId TypeOf(const Operand &o) { return Typing { m, fn, {} }.Of(o); }
@@ -293,24 +362,31 @@ private:
     // The function's index, which it has from its first mention on. Its body
     // is made later, so that a function's own can be made in one go.
     int Declare(FnSpec *sp, Line l) {
-        auto [it, fresh] = indices.try_emplace(sp, (int)made.size());
-        if (!fresh) return it->second;
+        if (auto it = indices.find(sp); it != indices.end()) return it->second;
         auto sf = sp->sf;
+        auto main = sf == ast.MainFunction();
         if (sf->isextern) throw NotCovered { "an extern fn", l };
         if (sp->coro || sf->iscoro) throw NotCovered { "a coroutine", l };
+        // The checker lets a `return … from main` in a function of its own give one.
+        if (main && !sp->rets.empty()) throw NotCovered { "a result of main", sf->line };
         if (!sp->body) Wrong(cat(sf->name, " has no body"), l);
-        made.push_back(sp);
         Function f;
-        f.name = Unique(functionnames, NameOf(sf));
-        f.pos = PosOf(sf->line);
         for (auto t : sp->rets) f.results.push_back(TypeOf(t, sf->line));
+        for (auto p : sp->params) TypeOf(p->type, p->line);
+        for (auto vd : captured[sp]) TypeOf(vd->type, vd->line);
+        f.name = main ? "main" : Unique(functionnames, NameOf(sf));
+        f.pos = PosOf(sf->line);
+        made.push_back(sp);
         m.functions.push_back(std::move(f));
-        return it->second;
+        return indices[sp] = (int)made.size() - 1;
     }
 
-    void Define(FnSpec *sp, int index) {
+    // `body`: with its body, and not only declared.
+    void Define(FnSpec *sp, int index, bool body) {
         spec = sp;
         fn = m.functions[index];
+        targets.clear();        // Another may have been given up half way.
+        temps.clear();
         homes.clear();
         for (auto &n : names) n.clear();
         vector<pair<VarDef *, Val>> values;
@@ -334,7 +410,8 @@ private:
             fn.storage.back().once = late.count(vd);
             homes[vd] = { fn.with.back(), {} };
         }
-        fn.body = In([&] {
+        fn.declared = !body;
+        if (body) fn.body = In([&] {
             for (auto &[p, v] : values) Bind(p, v, p->line);
             for (auto s : sp->body->stmts) Statement(s);
             // Only one result can come from a tail.
@@ -356,7 +433,7 @@ private:
     // into the same storage. For what holds references, the class can be a bound.
     pair<Roots, hir::Value::Known> Given(size_t i, TypeId t) {
         auto &ra = spec->roots[i];
-        if (ra.unknown || !Leads(t) || (!ra.cls && !ra.exact)) return {};
+        if (foreign.count(spec) || ra.unknown || !Leads(t) || (!ra.cls && !ra.exact)) return {};
         if (!ra.cls) return { { Root {} }, hir::Value::NOTHING };
         owners[spec->classroots[ra.cls]] = { Root::IN, -1, ra.cls, indices[spec] };
         if (IsArray(t)) return { { { ra.heldexact ? Root::IN : Root::OUTLIVES, -1, ra.cls } }, hir::Value::NOTHING };
@@ -376,7 +453,8 @@ private:
     // anything better may be too small to lead to: an i64, for an i64[:].
     Roots RootsOf(const goose::Roots &from, TypeId t) {
         Roots roots;
-        if (from.unknown || !Leads(t)) return {};
+        // C can give a function anything, which the checker has not seen.
+        if (from.unknown || !Leads(t) || foreign.count(spec)) return {};
         // For a reference or slice, these are the places so far, and not all.
         if (from.alts.empty()) return IsArray(t) ? Roots { Root { Root::NOWHERE } } : Roots {};
         auto to = t;
@@ -413,34 +491,56 @@ private:
         for (size_t i = 0; i < fn.results.size(); i++) fn.resultroots.push_back(i < given.size() && given[i].set ? RootsOf(given[i].alts, fn.results[i]) : Roots {});
     }
 
-    // Finds what each function captures: the variables of the functions around it
-    // that it names, and those that a function which it calls does, but for its own.
-    // (FnSpec::outerreads can have more: it is one set for all of a cycle.)
-    void Capture(FnSpec *root) {
-        vector<FnSpec *> all { root };
-        unordered_map<FnSpec *, vector<FnSpec *>> calls { { root, {} } };
+    // Finds the functions that the program can get to, and what each captures: the
+    // variables of the functions around it that it names, and those that a function
+    // which it calls does, but for its own. (FnSpec::outerreads can have more: it is
+    // one set for all of a cycle.)
+    void Reach() {
         unordered_map<FnSpec *, unordered_set<VarDef *>> found;
+        auto To = [&](FnSpec *sp) { if (calls.try_emplace(sp).second) reached.push_back(sp); };
+        auto Enter = [&](SFunction *sf) {
+            if (sf->specs.empty()) return;
+            entries.push_back(sf->specs[0]);
+            To(sf->specs[0]);
+        };
+        if (auto main = ast.MainFunction()) Enter(main);
+        for (auto sf : ast.functions) if (sf->isexport || sf->isthread) Enter(sf);
+        // Of a builtin that takes a function, that is one of these.
+        auto Called = [&](const Node *n, vector<FnSpec *> &to) {
+            auto c = Is<Call>(n);
+            if (!c) return;
+            auto before = to.size();
+            if (c->spec && c->builtin < 0) to.push_back(c->spec);
+            to.insert(to.end(), c->dispatch.begin(), c->dispatch.end());
+            for (auto &[_, d] : c->fmtspecs) to.push_back(d);
+            for (auto i = before; i < to.size(); i++) To(to[i]);
+        };
+        auto Late = [&](const Node *n) {
+            auto d = Is<VarDecl>(n);
+            if (d && d->inits.empty()) for (auto vd : d->defs) if (!vd->isvar) late.insert(vd);
+        };
+        // What makes the value of a global is in no function.
+        ast.ForEachRootTree([&](Node *n) { Has(n, [&](const Node *c) { Called(c, beyond); Late(c); return false; }); });
         auto Add = [&](FnSpec *sp, VarDef *vd) {
             if (vd->isglobal || vd->ownerspec == sp || !found[sp].insert(vd).second) return false;
             captured[sp].push_back(vd);
             located.insert(vd);
             return true;
         };
-        for (size_t i = 0; i < all.size(); i++) {
-            auto sp = all[i];
+        for (size_t i = 0; i < reached.size(); i++) {
+            auto sp = reached[i];
             if (!sp->body) continue;
+            // The checker can know of one that it has found not to be reached since.
+            if (!sp->needs.empty()) returning.insert(sp);
             Has(sp->body, [&](const Node *n) {
                 if (auto id = Is<Ident>(n); id && id->vdef) Add(sp, id->vdef);
                 auto u = Is<Unary>(n);
                 auto id = u && u->op == T_BITAND ? Is<Ident>(u->child) : nullptr;
                 if (id && id->vdef->type->kind != TY_REF) located.insert(id->vdef);
-                auto d = Is<VarDecl>(n);
-                if (d && d->inits.empty()) for (auto vd : d->defs) if (!vd->isvar) late.insert(vd);
-                auto c = Is<Call>(n);
-                if (c && c->spec) {
-                    calls[sp].push_back(c->spec);
-                    if (calls.try_emplace(c->spec).second) all.push_back(c->spec);
-                }
+                Late(n);
+                auto r = Is<goose::Return>(n);
+                if (r && r->targetspec && r->targetspec != sp) returning.insert(sp);
+                Called(n, calls[sp]);
                 return false;
             });
         }
@@ -448,9 +548,23 @@ private:
         // this takes a round or two, unless there is a cycle.
         for (auto more = true; more;) {
             more = false;
-            for (auto i = all.size(); i--;) for (auto callee : calls[all[i]])
-                for (auto vd : captured[callee]) more = Add(all[i], vd) || more;
+            for (auto i = reached.size(); i--;) for (auto callee : calls[reached[i]]) {
+                for (auto vd : captured[callee]) more = Add(reached[i], vd) || more;
+                if (returning.count(callee)) more = returning.insert(reached[i]).second || more;
+            }
         }
+        vector<FnSpec *> next;
+        for (auto sp : entries) if (sp->sf->isexport || sp->sf->isthread) next.push_back(sp);
+        beyond.insert(beyond.end(), next.begin(), next.end());
+        while (!next.empty()) {
+            auto sp = next.back();
+            next.pop_back();
+            if (foreign.insert(sp).second) next.insert(next.end(), calls[sp].begin(), calls[sp].end());
+        }
+    }
+
+    void Export() {
+        for (auto sp : beyond) if (indices.count(sp)) m.functions[indices[sp]].exported = true;
     }
 
     static int DepthOf(const Block &b) {
@@ -505,6 +619,11 @@ private:
         if (it != homes.end()) return it->second;
         if (vd->isglobal) throw NotCovered { "a global variable", l };
         Wrong(cat(vd->name, " is not at hand"), l);
+    }
+
+    // Those that there are, whatever else the program has.
+    void Constants() {
+        for (auto g : ast.globals) try { Global(g); } catch (NotCovered &) { m.lacksstart = true; }
     }
 
     // A global that is a constant is read as that. Any other is not covered, and
@@ -756,6 +875,7 @@ private:
         if (c->builtin >= 0) return Builtin(c, unused);
         if (!c->spec) Wrong("a call of nothing", c->line);
         auto callee = Declare(c->spec, c->line);
+        for (auto t : c->spec->needs) Leaves(t, c->line);
         // What never returns can stand for a value of any type, and builds its own.
         if (!c->spec->record.mayreturn) { sinks.clear(); wants.clear(); }
         auto n = sinks.size() + wants.size();
@@ -1522,12 +1642,19 @@ private:
         Do(OP_STORE, { p, Compute(op, old, by, l) }, l);
     }
 
+    // The checker has to know that this function can be left for that one, since today's
+    // generator goes by it.
+    void Leaves(FnSpec *to, Line l) {
+        if (to != spec && !spec->needs.count(to)) Wrong(cat(spec->sf->name, " may return from ", to->sf->name, ", which the checker does not say"), l);
+    }
+
     // Returns from a function that is running, this one or another, with what the
     // expressions give, or one call that gives all of it.
     [[noreturn]] void Results(const vector<Node *> &from, FnSpec *target, Line l) {
         vector<Want> wants;
         auto grow = false;
         auto callee = Declare(target, l);
+        Leaves(target, l);
         for (auto t : m.functions[callee].results) {
             wants.push_back({ IsKind(t, T_GROW) ? Want::RESULT : Want::VALUE, t, {}, (int)wants.size() });
             grow = grow || IsKind(t, T_GROW);
@@ -1539,7 +1666,11 @@ private:
                 return;
             }
             for (size_t i = 0; i < from.size(); i++) {
-                if (i < wants.size() && wants[i].kind == Want::RESULT) Into(from[i], wants[i]);
+                auto named = Is<Ident>(from[i]);
+                if (i < wants.size() && wants[i].kind == Want::RESULT && named && IsKind(this->Gives(named), T_GROW))
+                    // Not a copy that the program asks for: it may be built there from the start.
+                    Region(wants[i], [&](int sink) { Do(OP_MOVE, { SinkRef { sink }, Itself(named) }, l); }, l);
+                else if (i < wants.size() && wants[i].kind == Want::RESULT) Into(from[i], wants[i]);
                 else args.push_back(Value(from[i], i < wants.size() ? wants[i].type : NOTYPE));
             }
         };

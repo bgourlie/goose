@@ -102,6 +102,9 @@ static const Damage damages[] = {
     { "it is handed @w, which is a local", [](auto &m, auto &) { m.functions[0].storage[0].kind = (StorageKind)3; } },
     { "@w has no type", [](auto &m, auto &) { m.functions[0].storage[0].type = 99; } },
     { "a result without a type", [](auto &m, auto &) { m.functions[0].results[1] = NOTYPE; } },
+    { "it may return from another function, but has no return from", [](auto &, auto &f) { f.declared = true; f.body = {}; f.leaves = { 0 }; } },
+    { "it may return from what is no other function", [](auto &, auto &f) { f.declared = f.returnsfrom = true; f.body = {}; f.leaves = { 99 }; } },
+    { "it has a body, and says what that shows", [](auto &, auto &f) { f.returnsfrom = true; } },
     { "the function's body has binders or a sink", [](auto &, auto &f) { f.body.sink = 0; } },
     { "blocks nested too deeply", [](auto &, auto &f) {
         for (auto n = 0; n < MAXDEPTH - 2; n++) {
@@ -414,13 +417,13 @@ struct Random {
         vector<Op *> ops;
         Collect(f.body, blocks, ops);
         auto &b = *blocks[Below(blocks.size())];
-        if (ops.empty()) return;
-        auto &o = *ops[Below(ops.size())];
+        Op none;
+        auto &o = ops.empty() ? none : *ops[Below(ops.size())];
         auto Arg = [&]() -> Operand & {
             if (o.args.empty()) o.args.push_back(Any(m, f));
             return o.args[Below(o.args.size())];
         };
-        switch (Below(32)) {
+        switch (Below(34)) {
             case 0:  o.kind = (OpKind)Below(OP_COUNT_ + 1); break;
             case 1:  Arg() = Any(m, f); break;
             case 2:  o.args.push_back(Any(m, f)); break;
@@ -464,6 +467,8 @@ struct Random {
                 break;
             case 29: if (!f.storage.empty()) (Below(2) ? f.storage[Below(f.storage.size())].roots : f.storage[Below(f.storage.size())].given).push_back(AnyRoot(m, f)); break;
             case 30: if (!f.resultroots.empty()) f.resultroots[Below(f.resultroots.size())].push_back(AnyRoot(m, f)); break;
+            case 31: { auto &said = Below(3) ? Below(2) ? f.declared : f.returnsfrom : f.exported; said = !said; break; }
+            case 32: f.leaves.push_back(Index(m.functions.size())); break;
             default: o.id = Index((size_t)f.nextop); break;
         }
     }

@@ -1,0 +1,78 @@
+module debug
+file 0 "exported.goose"
+
+fn main() !29 {
+    print as $l !30 {
+        %v = text "text" !30
+        %v#2 = call same(%v) !30
+        render $l, %v#2 !30
+        %v#3 = text "more" !30
+        %v#4 = call again(%v#3) !30
+        render $l, %v#4 !30
+    }
+    local @a: i64[2] !31
+    build init @a as $a !31 {
+        write $a, 1:i64 !31
+        write $a, 2:i64 !31
+    }
+    local @b: i64[3] !32
+    build init @b as $b !32 {
+        write $b, 3:i64 !32
+        write $b, 4:i64 !32
+        write $b, 5:i64 !32
+    }
+    print as $l#2 !33 {
+        %v#5 = slice @a, 0:i64, 2:i64, 2:i64 !33
+        %v#6 = slice @b, 0:i64, 3:i64, 3:i64 !33
+        %v#7 = call second(%v#5, %v#6) !33
+        render $l#2, %v#7 !33
+        %v#8 = slice @a, 0:i64, 2:i64, 2:i64 !33
+        %v#9 = call first(%v#8) !33
+        %v#10 = load %v#9.* !33
+        render $l#2, %v#10 !33
+    }
+    return !29
+}
+
+export fn same(%s: u8[:]) -> u8[:] !3 {
+    return %s !4
+}
+
+export fn again(%s: u8[:]) -> u8[:] !20 {
+    %v = call forward(%s) !21
+    return %v !21
+}
+
+export fn second(%xs: i64[:], %ys: i64[:]) -> i64 !7 {
+    %v = call longer(%xs, %ys) !8
+    local @zs: i64[:] !8
+    store @zs, %v !8
+    %v#2 = load @zs !9
+    %v#3 = len %v#2 !9
+    check.bounds 1:i64, %v#3 !9
+    %v#4 = load %v#2[1:i64 < %v#3] !9
+    return %v#4 !9
+}
+
+fn first(%xs: i64[:] in #1 exact) -> i64& in #1 !25 {
+    %v = len %xs !26
+    check.bounds 0:i64, %v !26
+    %v#2 = ref %xs[0:i64 < %v] !26
+    return %v#2 !26
+}
+
+fn forward(%s: u8[:]) -> u8[:] !16 {
+    return %s !17
+}
+
+fn longer(%xs: i64[:], %ys: i64[:]) -> i64[:] !12 {
+    %v = len %xs !13
+    %v#2 = len %ys !13
+    %v#3 = gt %v, %v#2 !13
+    %v#4 = if %v#3 -> i64[:] !13 {
+        produce %xs !13
+    } else {
+        produce %ys !13
+    }
+    return %v#4 !13
+}

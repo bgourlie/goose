@@ -1,0 +1,105 @@
+module debug lacks functions
+file 0 "parts.goose"
+
+export fn sum(%n: i64) -> i64 !19 {
+    %v = call half(%n) !20
+    %v#2 = call guarded(%n) !20
+    %v#3 = add %v, %v#2 !20
+    return %v#3 !20
+}
+
+declare fn half(%n: i64) -> i64 !6
+
+declare fn guarded(%n: i64) -> i64 return from {} !12
+
+export fn search(%n: i64) -> i64 !51 {
+    local @n: i64 !51
+    store @n, %n !51
+    count %i = 0:i64, 10:i64 !56 {
+        call search.step(%i) with @n !56
+    }
+    return -1:i64 !57
+}
+
+declare fn search.step(%k: i64) with @n: i64 return from { search } !52
+
+export fn named(%n: i64) -> i64[>..] !61 {
+    local @xs: i64[>..] !62
+    build init @xs as $xs !62 {
+        write $xs, %n !62
+    }
+    %v = gt %n, 2:i64 !63
+    if %v !63 {
+        return !63 {
+            build result 0 as $r !63 {
+            }
+        }
+    }
+    return !64 {
+        build result 0 as $r#2 !64 {
+            move $r#2, @xs !64
+        }
+    }
+}
+
+export fn copied(%n: i64) -> i64[>..] !67 {
+    local @xs: i64[>..] !68
+    build init @xs as $xs !68 {
+        write $xs, %n !68
+    }
+    %v = gt %n, 1:i64 !69
+    if %v !69 {
+        return !69 {
+            %v#2 = gt %n, 5:i64 !69
+            if %v#2 !69 {
+                build result 0 as $r !69 {
+                    copy $r, @xs !69
+                }
+            } else {
+                build result 0 as $r#2 !69 {
+                }
+            }
+        }
+    }
+    return !70 {
+        build result 0 as $r#3 !70 {
+            copy $r#3, @xs !70
+        }
+    }
+}
+
+export fn outer.find(%n: i64) with @seen: i64 -> i64 !31 {
+    call outer.between(%n) with @seen !32
+    return 0:i64 !33
+}
+
+fn outer.between(%n: i64) with @seen: i64 !30 {
+    call outer.look(%n) with @seen !30
+    return !30
+}
+
+fn outer.look(%n: i64) with @seen: i64 !26 {
+    %v = load @seen !27
+    %v#2 = add %v, %n !27
+    store @seen, %v#2 !27
+    %v#3 = gt %n, 1:i64 !28
+    if %v#3 !28 {
+        %v#4 = load @seen !28
+        return from outer.find, %v#4 !28
+    }
+    return !26
+}
+
+export fn point.through() with @n: i64 !42 {
+    print as $l !43 {
+        render $l, "on the way" !43
+    }
+    call point.give() with @n !44
+    unreachable !44
+}
+
+declare fn point.give() with @n: i64 return from { ? } !41
+
+export fn guarded.leave() !14 {
+    return from guarded, 7:i64 !14
+}

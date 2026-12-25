@@ -144,6 +144,7 @@ using Operand = variant<Val, Place, StorageRef, SinkRef, Text>;
     X(BUILD_RESULT,  "build result",   "N",     '0', "R") \
     X(WRITE,         "write",          "$v",    '0', "") \
     X(COPY,          "copy",           "$a",    '0', "") \
+    X(MOVE,          "move",           "$p",    '0', "") \
     X(PRINT,         "print",          "",      '0', "R") \
     X(RENDER,        "render",         "$x",    '0', "") \
     /* Control. */ \
@@ -266,6 +267,12 @@ struct Storage {
 // What a region writes to: the elements of an array of the type given, or text.
 struct Sink { string name; TypeId type = NOTYPE; };
 
+// `declared`: only what is said here is in the module, and its body is not. Then
+// `returnsfrom` is whether there is a `return from` in it or in what it calls, and
+// `leaves` has the functions that those may leave, but for itself. -1 is for any that
+// are not in the module.
+//
+// `exported`: what is not in the module may call it, too.
 struct Function {
     string name;                // Unique in the module: one per specialization.
     int pos = -1;
@@ -279,6 +286,8 @@ struct Function {
     vector<string> labels;
     Block body;
     int nextop = 0, nextblock = 0;
+    bool exported = false, declared = false, returnsfrom = false;
+    vector<int> leaves;         // Module::functions, or -1.
 };
 
 // A failure in a library file is reported where the program called it (spec
@@ -291,6 +300,9 @@ struct Pos {
 
 struct Module {
     bool debug = false;         // Overflow, and conversions that lose bits, abort.
+    // What of the program is not in here: what it does before main, or some of the
+    // functions that it can get to.
+    bool lacksstart = false, lacksfunctions = false;
     vector<File> files;
     vector<Pos> positions;
     deque<Type> types;          // Adding one leaves references to the others valid.

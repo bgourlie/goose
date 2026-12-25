@@ -131,7 +131,7 @@ fn again() -> i64[>..] !17 {
     }
     return !20 {
         build result 0 as $r !20 {
-            copy $r, @v !20
+            move $r, @v !20
         }
     }
 }

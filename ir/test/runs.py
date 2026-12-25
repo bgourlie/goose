@@ -184,7 +184,10 @@ RESULTS = [
      "fn f(%n: i64) -> i64[>..], i64 { return { build result 0 as $r { write $r, 5:i64 %z = eq %n, 0:i64 if %z { call g() !3 } "
      "%m = sub %n, 1:i64 !3 %y = call f(%m) into $r !3 write $r, %y } produce %n } } "
      "fn g() { return from f { build result 0 as $r { write $r, 0:i64 } produce 7:i64 } }", "[5, 5, 5, 0, 7, 1, 2, 3]\n", None),
-    ("fn main() { defer { call f() !3 } return } fn f() { call g() !3 return } fn g() { return from f }", "", None),
+    # What is moved into a result is still there.
+    ("fn main() { local @a: i64[>..] build init @a as $a { %n = call f() into $a !3 write $a, %n } " + show("@a") + "return } fn f() -> i64[>..], i64 { "
+     "local @x: i64[>..] build init @x as $x { write $x, 4:i64 } return { build result 0 as $r { move $r, @x } push @x, 5:i64 %n = len @x produce %n } }",
+     "[4, 2]\n", None),
     # Loops.
     ("count %i = 254:u8, 255:u8 { call big(%i) !3 } count %j = 255:u8, 3:u8 { abort \"\" !7 } count %k = -2:i8, 0:i8 { %x = conv i64, %k !3 "
      "call say(%x) !3 } return } fn big(%x: u8) { %y = conv i64, %x !3 call say(%y) !3 return", "254\n-2\n-1\n", None),
@@ -437,6 +440,8 @@ MISTAKES = [
 
 # Ends that are none of the program's: exit code and what is said.
 ENDS = [
+    ("fn main() { if true { call f() !3 } return } declare fn f()", 3, "stopped: it calls f, which has no body here"),
+    ("declare fn main()", 3, "stopped: main has no body here"),
     ("fn f() { return }", 2, "mistake: there is no main"),
     ("fn main() { %a = add 1:i8, 1:i8 return }", 2, "mistake: in main: %a = add 1:i8, 1:i8: it needs a position"),
     ("local @a: i64[16777216] return", 3, "stopped: @a is too large"),

@@ -27,6 +27,7 @@ test/optimizer/bce_digit_loops.goose
 test/optimizer/bce_effectful_operands.goose
 test/optimizer/bce_effectful_range.goose
 test/optimizer/bce_effectful_shortcircuit.goose
+test/optimizer/bce_export_entry.goose
 test/optimizer/bce_for_input_jumps.goose
 test/optimizer/bce_halving_index.goose
 test/optimizer/bce_inlined_class_arg.goose
@@ -101,6 +102,7 @@ test/storage/resizable_assign_return_from_empties.goose
 test/storage/resizable_assign_return_from_result.goose
 test/syntax/defer_forms.goose
 test/syntax/discarded_tail_dump.goose
+test/syntax/fn_modifier_orders.goose
 test/syntax/raw_strings_crlf.goose
 test/syntax/utf8_bom.goose
 test/typing/bitnot_constant_patterns.goose

@@ -20,9 +20,9 @@ what the verifier lets through, and expects the same from it when it has been
 printed and read.
 
 Translation: forms.hir and roots.hir in goose/ are the HIR of the programs beside
-them, and what is refused or not covered is said to be. What the translation does is compare.py's to test,
-but for WRONG: programs that goose itself gets wrong, as far as we know, with
-what they should print."""
+them, and those in single/ what each function gives by itself. What is refused or not
+covered is said to be. What the translation does is compare.py's to test, but for WRONG:
+programs that goose itself gets wrong, as far as we know, with what they should print."""
 import argparse
 import re
 import subprocess
@@ -52,6 +52,10 @@ LAYOUTS = [
      '    %c = add %a, -1:i64 !3\n    return %c, %b\n}\n'),
     ("a let without a value", HEAD + "fn f() with own @a: i64[>..], once @b: i64& in @c, @c: i64 { local once@d:i64 return }\n",
      HEAD + "\nfn f() with own @a: i64[>..], once @b: i64& in @c, @c: i64 {\n    local once @d: i64\n    return\n}\n"),
+    ("functions without a body, and what they may leave",
+     HEAD.replace("debug", "debug lacks start functions") + "export declare fn a(%x:i64)->i64 return from{?,b,a.c}!2 declare fn b()return from{} declare fn a.c()with own@y:i64[>..]!3 export fn d(){return}\n",
+     HEAD.replace("debug", "debug lacks start functions") + "\nexport declare fn a(%x: i64) -> i64 return from { ?, b, a.c } !2\n\ndeclare fn b() return from {}\n\n"
+     "declare fn a.c() with own @y: i64[>..] !3\n\nexport fn d() {\n    return\n}\n"),
     ("types",
      HEAD + "fn f(%a: i8, %b: u64[:][3], %c: i64[2]&[>..]&, %d: bool[:]) with @e: i16[4][>..]&[:] { return }\n",
      HEAD + "\nfn f(%a: i8, %b: u64[:][3], %c: i64[2]&[>..]&, %d: bool[:]) with @e: i16[4][>..]&[:] {\n    return\n}\n"),
@@ -142,7 +146,17 @@ ERRORS = [
     ('fn f() { abort "\\x4" }', 3, "\\x needs two hexadecimal digits"),
     ('fn f() { abort "\\x-1" }', 3, "\\x needs two hexadecimal digits"),
     ('fn f() { abort "\\xf', 3, "\\x needs two hexadecimal digits"),
-    ("fn f() { ? }", 3, 'unexpected character "?"'),
+    ("fn f() { ~ }", 3, 'unexpected character "~"'),
+    ("fn f() { ? }", 3, "expected an operation, found ?"),
+    ("declare fn f() { return }", 3, "expected 'fn', found {"),
+    ("fn f() return from { } { return }", 3, "expected '{', found return"),
+    ("declare fn f() return { g }", 3, "expected 'from', found {"),
+    ("declare fn f() return from { g ? }", 3, "expected '}', found ?"),
+    ("declare fn f() return from { g, }", 3, "expected a function, found }"),
+    ("declare fn f()\n return from { ?,\n g }", 5, "there is no function g"),
+    ("declare fn f() return from { g }\ndeclare fn h()", 3, "there is no function g"),
+    ("declare export fn f()", 3, "expected 'fn', found export"),
+    ("fn f() -> i64[>..] { local @a: i64[>..] return { build result 0 as $r { move $r, 1:i64 } } }", 3, "expected a place, found a value"),
     ("fn f() { é }", 3, 'unexpected character "\\xc3"'),
     ("fn f() { %+ = 1 }", 3, "a name must follow %"),
     ("fn f() { %1 = 1 }", 3, "a name must follow %"),
@@ -159,13 +173,16 @@ ERRORS = [
     ("local", 3, "expected 'fn', found local"),
     (("fn f() { return }\n",), 1, "expected 'module', found fn"),
     (("module fast\n",), 1, "expected debug or release, found fast"),
+    (("module debug lacks\n",), 1, "expected start or functions, found end of file"),
     (('module debug\nfile 1 "a"\n',), 2, "expected file 0"),
 ]
 
 
 # Programs that there is no HIR for: exit code, and what is said.
 WITHOUT = [
-    ("export \"c_f\" fn f() { }\nfn main() { }", 4, "not covered: a.goose:1: an exported function\n"),
+    ("export \"c_f\" fn f() { }\nfn main() { }", 0, ""),
+    ("export fn f(x: f64) { }\nfn main() { }", 4, "not covered: a.goose:1: a float\n"),
+    ("fn f(n: i64) { if n > 0 { let x = 1.5; } }\nfn main() { f(1); }", 4, "not covered: a.goose:1: a float\n"),
     ("fn main() {\n    print(x);\n}", 1, "a.goose:2: error: unknown identifier: x\n"),
     ("fn f() {}", 1, "program needs exactly one global fn main()\n"),
     ("fn main() {\n    let x = 1.5;\n}", 4, "not covered: a.goose:2: a float\n"),
@@ -181,6 +198,102 @@ WITHOUT = [
     ("fn f() { }\nfn main() {\n    f;\n}", 4, "not covered: a.goose:3: a function value\n"),
     ("var n = 1;\nfn main() {\n    print(n);\n}", 4, "not covered: a.goose:3: a global variable\n"),
     ("fn main() {\n    fn leave() { return 1 from main; }\n    leave();\n}", 4, "not covered: a.goose:1: a result of main\n"),
+]
+
+# What each function gives by itself: a command, its exit code, and what it says.
+SINGLE = [
+    ("fn f() -> i64 { let x = 1.5; return 2; }\nfn main() { print(f()); }", {
+        "functions": (0, "main, a.goose:2\nf, a.goose:1: not covered: a.goose:1: a float\n"),
+        "verify": (0, ""),
+        "run": (3, "stopped: it calls f, which has no body here\n"),
+        "check": (4, "not covered: f has no body here\n"),
+        "leads": (4, "not covered: f has no body here\n"),
+    }),
+    ("var n = 1;\nfn main() { print(1); n = 2; }\nfn f() { }", {
+        "functions": (0, "main, a.goose:2: not covered: a.goose:2: a global variable\n"),
+        "print": (0, "module release lacks functions\n"),
+        "run": (3, "stopped: main is not in the module\n"),
+    }),
+    # What the program does before main could be all of it.
+    ("var z = 0;\nlet g = 1 / z;\nfn main() { }", {
+        "print": (0, 'module release lacks start\nfile 0 "a.goose"\n\nfn main() !3 {\n    return !3\n}\n'),
+        "run": (3, "stopped: what the program does before main is not in the module\n"),
+        "check": (4, "not covered: what the program does before main is not in the module\n"),
+        "leads": (4, "not covered: what the program does before main is not in the module\n"),
+    }),
+    # One by itself is as if a program had only that.
+    ("fn main() { let x = 1.5; go(1); }\nfn go(n: i64) { if n > 0 { print(n); } }", {
+        "functions": (0, "main, a.goose:1: not covered: a.goose:1: a float\ngo, a.goose:2\n"),
+        "run": (3, "stopped: main is not in the module\n"),
+        "check": (4, "not covered: some of the program's functions are not in the module\n"),
+        "leads": (4, "not covered: some of the program's functions are not in the module\n"),
+    }),
+    # C can call it with anything.
+    ("export fn f(s: const u8[:]) -> const u8[:] { return s; }\nfn main() { print(f(\"a\")); }", {
+        "run": (0, "a\n"),
+        "check": (0, ""),
+        "leads": (4, "not covered: f is exported\n"),
+        "run --leads": (3, "stopped: f is exported\n"),
+    }),
+    # What makes a global calls one, and one is called by a function that is not covered and has a variable for it.
+    ("fn one() -> i64 { return 1; }\nvar g = one();\nfn main() { var n = g; fn inner() { n = 2; } inner(); }", {
+        "functions": (0, "main, a.goose:3: not covered: a.goose:3: a global variable\none, a.goose:1\ninner, a.goose:3\n"),
+        "check": (4, "not covered: what the program does before main is not in the module\n"),
+    }),
+    ("fn main() { let x = 1.5; var n = 1; fn inner() { n = 2; } inner(); }", { "check": (4, "not covered: some of the program's functions are not in the module\n") }),
+    # An initializer has functions too, one of them called main, and variables that they capture.
+    ("let g = block { let n: i64; fn main(d: bool) { if d { n = 1; return; } n = 2; } main(false); n };\nfn main() { let x = 1.5; }", {
+        "functions": (0, "main, a.goose:2: not covered: a.goose:2: a float\nmain, a.goose:1\n"),
+        "print": (0, 'module release lacks start functions\nfile 0 "a.goose"\n\nexport fn main#2(%d: bool) with once @n: i64 !1 {\n    if %d !1 {\n'
+                  '        store @n, 1:i64 !1\n        return !1\n    }\n    store @n, 2:i64 !1\n    return !1\n}\n'),
+    }),
+    ('export "c_main" fn main() { }', { "print": (0, 'module release\nfile 0 "a.goose"\n\nexport fn main() !1 {\n    return !1\n}\n') }),
+    # The checker finds out in its second round that the return is never reached.
+    ("fn outer() -> i64 {\n    recursive fn go(n: i64) -> i64 {\n        let x = 1.5;\n        go(n - 1);\n        return 1 from outer;\n    }\n    return go(3);\n}\n"
+     "fn main() { print(outer()); }", {
+        "verify": (0, ""),
+        "functions": (0, "main, a.goose:9\nouter, a.goose:1\ngo, a.goose:2: not covered: a.goose:3: a float\n"),
+    }),
+    ("fn deep() -> i64" + "[1]" * 1001 + " { abort(\"no\"); }\nfn main() { deep(); }", {
+        "functions": (0, "main, a.goose:2: not covered: a.goose:1: types nested this deeply\ndeep, a.goose:1: not covered: a.goose:1: types nested this deeply\n"),
+        "verify": (0, ""),
+    }),
+    # No value has the type that is too deep.
+    ("fn deep(n: i64) -> i64 { if n > 5 { let xs: i64" + "[1]" * 1001 + " = abort(\"no\"); }\n    return n; }\nfn half(n: i64) -> i64 { return n / 2; }\nfn main() { print(half(6)); print(deep(2)); }", {
+        "functions": (0, "main, a.goose:4\nhalf, a.goose:3\ndeep, a.goose:1: not covered: a.goose:1: types nested this deeply\n"),
+        "verify": (0, ""),
+        "run": (3, "3\nstopped: it calls deep, which has no body here\n"),
+    }),
+    # One in C has no HIR either. Only if it is main does the program miss it.
+    ("extern fn abs(x: i32) -> i32;\nfn main() { abs(-1); }", { "functions": (0, "main, a.goose:2: not covered: a.goose:2: an extern fn\n") }),
+    ("extern fn main();", {
+        "functions": (0, "main, a.goose:1: not covered: a.goose:1: an extern fn\n"),
+        "run": (3, "stopped: main is not in the module\n"),
+        "check": (4, "not covered: some of the program's functions are not in the module\n"),
+        "leads": (4, "not covered: some of the program's functions are not in the module\n"),
+    }),
+    # What is returned to has to be declared, with all of its parameters and what it captures.
+    ("struct P { x: i64 }\nfn f(p: P) -> i64 {\n    fn g() { return 1 from f; }\n    g();\n    return p.x;\n}\nfn main() { print(f(P { 3 })); }", {
+        "functions": (0, "main, a.goose:7: not covered: a.goose:2: a struct\nf, a.goose:2: not covered: a.goose:2: a struct\ng, a.goose:3: not covered: a.goose:2: a struct\n"),
+        "verify": (0, ""),
+    }),
+    ("struct P { x: i64 }\nfn o(n: i64) -> i64 {\n    let q = P { n };\n    fn f() -> i64 {\n        fn g() { return 1 from f; }\n        if q.x > 0 { g(); }\n"
+     "        return 0;\n    }\n    return f();\n}\nfn main() { print(o(1)); }", {
+        "functions": (0, "main, a.goose:11\no, a.goose:2: not covered: a.goose:3: a struct\nf, a.goose:4: not covered: a.goose:3: a struct\ng, a.goose:5: not covered: a.goose:3: a struct\n"),
+        "verify": (0, ""),
+    }),
+    # Neither has HIR, and it is still said which function the return is from.
+    ("fn a(n: i64) -> i64 {\n    let f = 1.5;\n    fn leave() { let g = 1.5; return 7 from a; }\n    fn mid() { leave(); }\n    if n > 0 { mid(); }\n    return 1;\n}\nfn main() { a(1); }", {
+        "print": (0, 'module release lacks functions\nfile 0 "a.goose"\n\nfn main() !8 {\n    %v = call a(1:i64) !8\n    return !8\n}\n\ndeclare fn a(%n: i64) -> i64 return from {} !1\n\n'
+                  'export fn a.mid() !4 {\n    call a.leave() !4\n    unreachable !4\n}\n\ndeclare fn a.leave() return from { a } !3\n'),
+    }),
+    # What a new thread does, its starter does not.
+    ("thread_fn worker(n: i64) { fn leave() { return from worker; } if n > 0 { leave(); } }\nfn start() { thread_spawn(worker, 1); }\nfn main() { defer { start(); } }", { "verify": (0, "") }),
+    # What would give the result of `outer` never does, so nothing leaves `inner` for it.
+    ("fn stopped() -> i64 { abort(\"no\"); }\nfn outer() -> i64 {\n    fn inner() { return stopped() from outer; }\n    inner();\n}\nfn main() { print(outer()); }", {
+        "verify": (0, ""),
+        "run": (1, "goose runtime error: no (a.goose:1)\n"),
+    }),
 ]
 
 # Program, output, and what it ends with if it fails.
@@ -307,7 +420,7 @@ def main():
         return None if got == want else f"expected: {want}\n     got: {got}"
 
     def verify(text, where=None, message=None):
-        text = HEAD + (text if text.startswith("fn ") else f"fn f() {{ {text} }}") + OTHERS
+        text = HEAD + (text if text.startswith(("fn ", "declare ")) else f"fn f() {{ {text} }}") + OTHERS
         code, out, err = ir("verify", "-", text=text)
         # The operation's position is the one that it names.
         line = re.search(r" !(\d+)$", where or "")
@@ -332,7 +445,7 @@ def main():
         return differ(path.with_suffix(".out").read_text(encoding="utf-8").splitlines(), got.splitlines())
 
     def run(text):
-        return ir("run", "-", text=runs.HEAD + (text if text.startswith("fn ") else f"fn main() {{ {text} }}") + runs.OTHERS)
+        return ir("run", "-", text=runs.HEAD + (text if text.startswith(("fn ", "declare ")) else f"fn main() {{ {text} }}") + runs.OTHERS)
 
     def ends(text, out, end):
         want = (1, out, end + "\n") if isinstance(end, str) else (end or 0, out, "")
@@ -350,8 +463,8 @@ def main():
         want = (f", a.goose:{line[1]}" if line else "") + f": {where}: {message}\n"
         return None if (code, out, got) == (2, "", want) else f"expected: {want}     got: {code} {out} {err}"
 
-    def translated(path):
-        code, out, err = ir("print", "--debug", *STDLIB, path.name, cwd=path.parent)
+    def translated(path, *how):
+        code, out, err = ir("print", "--debug", *how, *STDLIB, path.name, cwd=path.parent)
         return differ(path.with_suffix(".hir").read_text(encoding="utf-8").splitlines(), out.splitlines()) or (
             f"exit code {code}: {err}" if code or err else None)
 
@@ -360,6 +473,20 @@ def main():
             (Path(folder) / "a.goose").write_text(text)
             got = ir("run", *STDLIB, "a.goose", cwd=folder)
         return None if got[:2] == (code, "") and got[2].startswith(message) else f"expected: {code} {message}\n     got: {got}"
+
+    def single(text, says):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "a.goose").write_text(text)
+            for command, want in says.items():
+                code, out, err = ir(*command.split(), *(["--functions"] if command != "functions" else []), *STDLIB, "a.goose", cwd=folder)
+                if (code, out + err) != want:
+                    return f"{command}: expected: {want}\n     got: {(code, out + err)}"
+        return None
+
+    def refused(*args):
+        """Options that are for something else."""
+        code, out, err = ir(*args)
+        return None if code == 2 and not out and err.startswith("usage: ") else f"{' '.join(args)}: {code}, {out}{err}"
 
     def right(text, out, code=0, message=""):
         with tempfile.TemporaryDirectory() as folder:
@@ -373,12 +500,12 @@ def main():
         return None if r.returncode == 0 else f"exit code {r.returncode}: {r.stdout}{r.stderr}"
 
     # Written by hand, and what the translator makes.
-    programs, translations = (sorted((HERE / folder).glob("*.hir")) for folder in ("programs", "goose"))
-    jobs = [(p.name, program, (p,)) for p in programs + translations]
+    programs, translations, singles = (sorted((HERE / folder).glob("*.hir")) for folder in ("programs", "goose", "single"))
+    jobs = [(p.name, program, (p,)) for p in programs + translations + singles]
     jobs.append(("types.hir", types, (HERE / "types.hir",)))
     jobs += [(name, layout, (text, want)) for name, text, want in LAYOUTS]
     jobs += [(message or "an empty module", error, (text, line, message)) for text, line, message in ERRORS]
-    jobs += [("verify " + p.name, verified, (p,)) for p in programs + translations]
+    jobs += [("verify " + p.name, verified, (p,)) for p in programs + translations + singles]
     jobs += [(text, verify, (text, where, message)) for text, where, message in TYPES + FLOW]
     jobs += [(text, verify, (text,)) for text in RIGHT]
     jobs += [("run " + p.name, outputs, (p,)) for p in programs]
@@ -388,9 +515,12 @@ def main():
     jobs += [(text, mistaken, (text, where, message)) for text, where, message in runs.MISTAKES + runs.FALSE]
     jobs += [(text, ends, (text, "", None)) for text in runs.CLAIMS]
     jobs += [("translate for " + p.name, translated, (p.with_suffix(".goose"),)) for p in translations]
+    jobs += [("translate the functions of " + p.name, translated, (p.with_suffix(".goose"), "--functions")) for p in singles]
     jobs += [(text, without, (text, code, message)) for text, code, message in WITHOUT]
+    jobs += [(text, single, (text, says)) for text, says in SINGLE]
+    jobs += [("usage", refused, args) for args in (("functions", "x.hir"), ("print", "--functions", "x.hir"), ("run", "--types", "x.hir"), ("print", "--leads", "x.hir"))]
     jobs += [(wrong[0], right, wrong) for wrong in WRONG]
-    jobs += [("modules damaged in known ways", shape, ()), ("modules damaged at random", shape, ("300", *programs, *translations))]
+    jobs += [("modules damaged in known ways", shape, ()), ("modules damaged at random", shape, ("300", *programs, *translations, *singles))]
     with ThreadPoolExecutor() as pool:
         results = list(pool.map(lambda j: j[1](*j[2]), jobs))
     failed = 0

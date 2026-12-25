@@ -22,14 +22,19 @@
 //       --unchecked, a use of a variable without a value is only a mistake if it
 //       happens. With --leads, where references lead is compared with what `leads`
 //       says, and not with the roots.
+//   goose-ir functions FILE
+//       The functions of a .goose program, a line each, and after `not covered: ` why
+//       one is not made into HIR.
 //   goose-ir ops
 //       The name of every operation, one a line.
 //
 // A FILE that ends in .goose is a program, which is made into HIR first, with
 // --debug as in a debug build. --stdlib DIR says where the standard library is,
 // as for `goose`. If the program has something that HIR, or the translation, has
-// no form for yet, it says what after `not covered: `, with exit code 4. Any
-// other FILE is HIR in its text form, and one of - is that on standard input.
+// no form for yet, it says what after `not covered: `, with exit code 4. With
+// --functions, each function that has no such thing is made into HIR, and what they
+// need of the others is only declared. Any other FILE is HIR in its text form, and one
+// of - is that on standard input.
 #include "../src/includes.h"
 #include "../src/utils.h"
 #include "hir.h"
@@ -52,8 +57,8 @@
 using namespace goose;
 
 static int Usage() {
-    fputs("usage: goose-ir print [--types] FILE\n       goose-ir verify FILE\n       goose-ir check FILE\n       goose-ir leads FILE\n       goose-ir run [--unchecked] [--leads] FILE\n       goose-ir ops\n"
-          "FILE is HIR, or a .goose program, which takes [--debug] [--stdlib DIR]\n", stderr);
+    fputs("usage: goose-ir print [--types] FILE\n       goose-ir verify FILE\n       goose-ir check FILE\n       goose-ir leads FILE\n       goose-ir run [--unchecked] [--leads] FILE\n       goose-ir functions FILE\n       goose-ir ops\n"
+          "FILE is HIR, or a .goose program, which takes [--debug] [--functions] [--stdlib DIR]\n", stderr);
     return 2;
 }
 
@@ -80,8 +85,25 @@ static bool Wrong(hir::Module &m, bool contents) {
     return !wrong.empty();
 }
 
+// Why nothing can be said of all that a program does, or "". `exported`: whether a
+// call by what is not in the module is in the way as well.
+static string Beyond(const hir::Module &m, bool exported) {
+    if (m.lacksstart) return "what the program does before main is not in the module";
+    for (auto &f : m.functions) if (f.declared) return cat(f.name, " has no body here");
+    if (m.lacksfunctions) return "some of the program's functions are not in the module";
+    for (auto &f : m.functions) {
+        auto captures = any_of(f.with.begin(), f.with.end(), [&](int l) { return f.storage[l].kind == hir::L_CAPTURED; });
+        if (f.exported && (exported || captures)) return cat(f.name, " is exported");
+    }
+    return "";
+}
+
 static int Run(hir::Module &m, bool contents, bool leads) {
     if (Wrong(m, contents)) return 2;
+    if (auto unclear = leads ? Beyond(m, true) : ""; !unclear.empty()) {
+        fprintf(stderr, "stopped: %s\n", unclear.c_str());
+        return 3;
+    }
     auto written = true;
     auto Print = [&](const string &s) { written = written && WriteOut(s); };
     hir::Outcome end;
@@ -116,7 +138,7 @@ int main(int argc, char **argv) {
         for (auto f : { stdin, stdout, stderr }) _setmode(_fileno(f), _O_BINARY);
     #endif
     string command, path, stdlib;
-    auto types = false, debug = false, unchecked = false, leads = false;
+    auto types = false, debug = false, unchecked = false, leads = false, functions = false;
     [[maybe_unused]] auto checkers = false;
     for (int i = 1; i < argc; i++) {
         string arg = argv[i];
@@ -127,26 +149,32 @@ int main(int argc, char **argv) {
         else if (arg == "--debug") debug = true;
         else if (arg == "--unchecked") unchecked = true;
         else if (arg == "--leads") leads = true;
+        else if (arg == "--functions") functions = true;
         else if (arg == "--stdlib" && i + 1 < argc) stdlib = argv[++i];
         else if (command.empty()) command = arg;
         else if (path.empty()) path = arg;
         else return Usage();
     }
     auto goose = path.ends_with(".goose");
-    if ((types && command != "print") || ((unchecked || leads) && command != "run") || (!goose && (debug || !stdlib.empty()))) return Usage();
+    if ((types && command != "print") || ((unchecked || leads) && command != "run") || (!goose && (debug || functions || !stdlib.empty() || command == "functions"))) return Usage();
     if (command == "ops" && path.empty()) {
         string names;
         for (int i = 0; i < hir::OP_COUNT_; i++) Append(names, hir::Info((hir::OpKind)i).name, "\n");
         return WriteOut(names) ? 0 : 1;
     }
-    if (path.empty() || (command != "print" && command != "verify" && command != "check" && command != "leads" && command != "run")) return Usage();
+    if (path.empty() || (command != "print" && command != "verify" && command != "check" && command != "leads" && command != "run" && command != "functions")) return Usage();
     hir::Module m;
     if (goose) {
-        auto made = hir::TranslateFile(path, stdlib, argv[0], debug);
+        auto made = hir::TranslateFile(path, stdlib, argv[0], debug, functions || command == "functions");
         if (!made.accepted) return 1;
         if (!made.notcovered.empty()) {
             fprintf(stderr, "not covered: %s\n", made.notcovered.c_str());
             return 4;
+        }
+        if (command == "functions") {
+            string list;
+            for (auto &p : made.parts) Append(list, p.name, ", ", p.place, p.notcovered.empty() ? "" : ": not covered: ", p.notcovered, "\n");
+            return WriteOut(list) ? 0 : 1;
         }
         m = std::move(made.module);
     } else {
@@ -166,7 +194,11 @@ int main(int argc, char **argv) {
     if (command == "print") return WriteOut(hir::PrintModule(m, types)) ? 0 : 1;
     if (command == "verify") return Tell(m, hir::Verify(m));
     if (Wrong(m, false)) return 2;
-    string unclear;
+    auto unclear = Beyond(m, command == "leads");
+    if (!unclear.empty()) {
+        fprintf(stderr, "not covered: %s\n", unclear.c_str());
+        return 4;
+    }
     vector<hir::Problem> found;
     if (command == "leads") {
         hir::LeadsTo to { m, found };

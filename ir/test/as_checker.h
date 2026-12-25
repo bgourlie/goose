@@ -62,6 +62,7 @@ struct AsChecker : Assignments {
     }
     vector<Problem> Check(string &unclear) {
         Enter(m.FindFunction("main"));
+        for (size_t i = 0; i < m.functions.size(); i++) if (m.functions[i].exported) Enter((int)i);
         auto found = Assignments::Check(unclear);
         string more, less;
         for (auto h : heads) {

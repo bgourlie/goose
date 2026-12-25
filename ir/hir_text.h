@@ -276,7 +276,7 @@ struct Printer {
 
     void Print(const Function &fn) {
         f = &fn;
-        Append(s, "fn ", fn.name, "(");
+        Append(s, fn.exported ? "export " : "", fn.declared ? "declare " : "", "fn ", fn.name, "(");
         for (size_t i = 0; i < fn.params.size(); i++) {
             auto v = fn.params[i];
             if (i) s += ", ";
@@ -302,13 +302,19 @@ struct Printer {
             TypeText(s, m, fn.results[i]);
             if (i < fn.resultroots.size()) Print(fn.resultroots[i]);
         }
+        if (fn.returnsfrom || !fn.leaves.empty()) {
+            s += " return from {";
+            for (auto &to : fn.leaves) Append(s, &to == &fn.leaves[0] ? " " : ", ", Has(m.functions, to) ? m.functions[to].name : "?");
+            s += fn.leaves.empty() ? "}" : " }";
+        }
         Position(fn.pos);
-        Body(fn.body, 0);
+        if (!fn.declared) Body(fn.body, 0);
         s += '\n';
     }
 
     void Print() {
-        Append(s, "module ", m.debug ? "debug" : "release", "\n");
+        Append(s, "module ", m.debug ? "debug" : "release", m.lacksstart || m.lacksfunctions ? " lacks" : "",
+               m.lacksstart ? " start" : "", m.lacksfunctions ? " functions" : "", "\n");
         for (size_t i = 0; i < m.files.size(); i++) {
             Append(s, "file ", i, " ");
             QuotedText(s, m.files[i].name);
@@ -361,6 +367,9 @@ struct Reader {
     // value, storage or result with the index, in the function with the index.
     struct Named { int function; enum Where { VALUE, STORAGE, GIVEN, RESULT } where; int index; size_t nth; string name, of; int line; };
     vector<Named> named;
+    // The same for a function that a `return from` in one without a body may leave.
+    struct Left { int function; size_t nth; string name; int line; };
+    vector<Left> left;
 
     [[noreturn]] void Fail(const string &message, int line = 0) {
         throw ReadError { line ? line : Cur().line, message };
@@ -397,7 +406,7 @@ struct Reader {
             } else if (c == '"') {
                 toks.push_back({ K_TEXT, QuotedAt(i, Bad), line });
             } else {
-                static const char *puncts[] = { "->", ".*", ">..", "{", "}", "(", ")", "[", "]", ",", "=", ":", "!", "&", "<", "|", "#" };
+                static const char *puncts[] = { "->", ".*", ">..", "{", "}", "(", ")", "[", "]", ",", "=", ":", "!", "&", "<", "|", "#", "?" };
                 auto found = false;
                 for (auto p : puncts)
                     if (src.substr(i).starts_with(p)) {
@@ -957,6 +966,19 @@ struct Reader {
                 fn.resultroots.push_back(ReadRoots(Named::RESULT, fn.resultroots.size()));
             } while (Take(","));
         }
+        if (fn.declared && Take("return")) {
+            Expect("from");
+            Expect("{");
+            fn.returnsfrom = true;
+            if (!Take("}")) {
+                do {
+                    if (!Is("?")) left.push_back({ (int)m.functions.size() - 1, fn.leaves.size(), Name(K_NAME, "a function"), toks[at - 1].line });
+                    else at++;
+                    fn.leaves.push_back(-1);
+                } while (Take(","));
+                Expect("}");
+            }
+        }
         fn.pos = ReadPos();
     }
 
@@ -977,6 +999,11 @@ struct Reader {
         Expect("module");
         if (Take("debug")) m.debug = true;
         else if (!Take("release")) Expected("debug or release");
+        if (Take("lacks")) {
+            m.lacksstart = Take("start");
+            m.lacksfunctions = Take("functions");
+            if (!m.lacksstart && !m.lacksfunctions) Expected("start or functions");
+        }
         while (Take("file")) {
             if (Number("a file's number") != (int64_t)m.files.size())
                 Fail(cat("expected file ", m.files.size()), toks[at - 1].line);
@@ -988,14 +1015,18 @@ struct Reader {
         vector<size_t> bodies;
         while (Cur().kind != K_END) {
             begun = at;
+            auto &fn = m.functions.emplace_back();
+            fn.exported = Take("export");
+            fn.declared = Take("declare");
             Expect("fn");
-            Signature(m.functions.emplace_back());
+            Signature(fn);
             bodies.push_back(at);
-            SkipBody();
+            if (!fn.declared) SkipBody();
         }
         for (size_t i = 0; i < bodies.size(); i++) {
             at = bodies[i];
             f = &m.functions[i];
+            if (f->declared) continue;
             values.clear();
             storage.clear();
             sinks.clear();
@@ -1005,6 +1036,8 @@ struct Reader {
             f->body = ReadBlock();
         }
         for (auto &n : named) Resolve(n);
+        for (auto &l : left)
+            if ((m.functions[l.function].leaves[l.nth] = m.FindFunction(l.name)) < 0) Fail(cat("there is no function ", l.name), l.line);
         return std::move(m);
     }
 };

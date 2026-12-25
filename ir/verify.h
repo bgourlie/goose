@@ -16,26 +16,34 @@
 namespace goose::hir {
 
 // Of each function, those that a call of it may go back to by a `return from`,
-// itself not counted. If there are any, the caller's blocks are left as well.
-inline vector<set<int>> ReturnsFrom(const Module &m) {
-    vector<set<int>> from(m.functions.size()), callees(m.functions.size());
+// itself not counted. If there are any, the caller's blocks are left as well. -1 is
+// for those that are not in the module. `any`: whether there is a `return from` in the
+// function or in one that it calls at all.
+struct Returning { set<int> to; bool any = false; };
+inline vector<Returning> ReturnsFrom(const Module &m) {
+    vector<Returning> from(m.functions.size());
+    vector<set<int>> callees(m.functions.size());
     for (size_t i = 0; i < m.functions.size(); i++) {
         auto Walk = [&](auto &self, const Block &b) -> void {
             for (auto &o : b.ops) {
-                if (o.kind == OP_RETURN_FROM) from[i].insert(o.callee);
+                if (o.kind == OP_RETURN_FROM && o.callee != (int)i) { from[i].to.insert(o.callee); from[i].any = true; }
                 if (o.kind == OP_CALL) callees[i].insert(o.callee);
                 for (auto &sub : o.blocks) self(self, sub);
             }
         };
-        Walk(Walk, m.functions[i].body);
+        auto &f = m.functions[i];
+        Walk(Walk, f.body);
+        if (f.declared) from[i] = { { f.leaves.begin(), f.leaves.end() }, f.returnsfrom };
     }
     for (auto again = true; again;) {
         again = false;
         for (size_t i = 0; i < from.size(); i++)
-            for (auto callee : callees[i])
-                for (auto to : set<int>(from[callee])) if (to != callee) again |= from[i].insert(to).second;
+            for (auto callee : callees[i]) {
+                for (auto to : set<int>(from[callee].to)) if (to != callee) again |= from[i].to.insert(to).second;
+                again |= from[callee].any && !exchange(from[i].any, true);
+            }
     }
-    for (size_t i = 0; i < from.size(); i++) from[i].erase((int)i);
+    for (size_t i = 0; i < from.size(); i++) from[i].to.erase((int)i);
     return from;
 }
 
@@ -101,6 +109,13 @@ struct Shape : Checks {
                 Bad(cat("it is handed ", StorageName(l), " as its own, which is ", An(f->storage[l].type), " and no T[>..]"));
         }
         for (auto t : f->results) if (!ValidType(t)) Bad("a result without a type");
+        set<int> leaves;
+        for (auto to : f->leaves) {
+            if (to != -1 && (!InRange(m.functions, to) || &m.functions[to] == f)) Bad("it may return from what is no other function");
+            else if (!leaves.insert(to).second) Bad("it says twice where it may return from");
+        }
+        if (!leaves.empty() && !f->returnsfrom) Bad("it may return from another function, but has no return from");
+        if (!f->declared && f->returnsfrom) Bad("it has a body, and says what that shows");
         if (f->resultroots.size() != f->results.size()) Bad("not as many roots of results as results");
     }
 
@@ -204,7 +219,8 @@ struct Shape : Checks {
         for (auto v : fn.params) DefineValue(v);
         for (auto l : fn.with) storage[l].defs++;
         if (!fn.body.binders.empty() || fn.body.sink >= 0) Bad("the function's body has binders or a sink");
-        Walk(fn.body);
+        if (!fn.declared) Walk(fn.body);
+        else if (!fn.body.ops.empty()) Bad("it is only declared, but has a body");
         op = nullptr;
         Names(values, fn.values, '%');
         Names(storage, fn.storage, '@');
@@ -379,7 +395,7 @@ struct Shape : Checks {
 // ---- Types ------------------------------------------------------------------
 
 struct Types : Checks {
-    const vector<set<int>> &from;       // ReturnsFrom.
+    const vector<Returning> &from;      // ReturnsFrom.
     // The operations around this one, from the outside in.
     vector<const Op *> around;
 
@@ -507,7 +523,7 @@ struct Types : Checks {
 
     // The program starts at main, so what it may go back to from there is to be main.
     void Running(int to) {
-        if (f->name == "main" && f != &m.functions[to]) Bad(cat("it may return from ", m.functions[to].name, ", which is not running"));
+        if (f->name == "main" && (to < 0 || f != &m.functions[to])) Bad(cat("it may return from ", to < 0 ? "a function that is not here" : m.functions[to].name, ", which is not running"));
     }
 
     void Run(const Function &fn) {
@@ -516,7 +532,8 @@ struct Types : Checks {
         around.clear();
         Walk(fn.body);
         op = nullptr;
-        if (!Ends(fn.body)) Bad("its body has to end in a return, or in what else ends a block");
+        for (auto to : fn.leaves) Running(to);
+        if (!fn.declared && !Ends(fn.body)) Bad("its body has to end in a return, or in what else ends a block");
     }
 
     static bool Ends(const Block &b) { return !b.ops.empty() && Info(b.ops.back().kind).Has('E'); }
@@ -695,6 +712,17 @@ struct Types : Checks {
                 if (elem >= 0 && has >= 0 && elem != has) Bad(cat("its elements are ", TypeText(m, has), ", not ", TypeText(m, elem)));
                 break;
             }
+            case OP_MOVE: {
+                auto elem = SinkOf(o, 0, false), t = Of(o.args[1]);
+                if (auto &p = get<Place>(o.args[1]); p.onvalue || !p.steps.empty()) Bad("it moves what is not storage by itself");
+                else if (!Is(t, T_GROW)) Bad(cat(An(t), " is a value, which is not moved"));
+                else if (elem >= 0 && elem != Ty(t).sub) Bad(cat("its elements are ", TypeText(m, Ty(t).sub), ", not ", TypeText(m, elem)));
+                auto to = get<SinkRef>(o.args[0]).id;
+                auto region = around.empty() ? nullptr : around.back();
+                if (!region || region->kind != OP_BUILD_RESULT || region->blocks[0].sink != to || region->blocks[0].ops.size() != 1)
+                    Bad(cat(SinkName(to), " is no result of a return that has only this"));
+                break;
+            }
             case OP_RENDER:
                 SinkOf(o, 0, true);
                 break;
@@ -748,8 +776,8 @@ struct Types : Checks {
 
     void Call(const Op &o) {
         auto &callee = m.functions[o.callee];
-        if (!from[o.callee].empty() && InDefer()) Bad(cat("a return from in ", callee.name, " would leave a defer"));
-        for (auto to : from[o.callee]) Running(to);
+        if (from[o.callee].any && InDefer()) Bad(cat("a defer calls ", callee.name, ", in which there is a return from"));
+        for (auto to : from[o.callee].to) Running(to);
         size_t i = 0;
         size_t vals = 0, stores = 0, into = 0;
         for (auto &a : o.args) (holds_alternative<Val>(a) ? vals : holds_alternative<StorageRef>(a) ? stores : into)++;
@@ -866,12 +894,12 @@ enum Has : uint8_t {
 // region: of an append, whether it has begun, and of an assignment, whether one
 // further in has taken its place.
 struct Flow : FlowWalk<uint8_t> {
-    const vector<set<int>> &from;       // ReturnsFrom.
+    const vector<Returning> &from;      // ReturnsFrom.
     // Whether storage has to have contents, but for a T[>..], which always has to.
     bool contents;
     vector<vector<int>> returns;        // For each return around this, where its results are known.
 
-    Flow(Module &_m, vector<Problem> &_problems, const vector<set<int>> &_from, bool _contents)
+    Flow(Module &_m, vector<Problem> &_problems, const vector<Returning> &_from, bool _contents)
         : FlowWalk(_m, _problems), from(_from), contents(_contents) {}
 
     void Run(const Function &fn) {
@@ -979,6 +1007,7 @@ struct Flow : FlowWalk<uint8_t> {
                 break;
             case OP_WRITE:
             case OP_COPY:
+            case OP_MOVE:
                 Written(get<SinkRef>(o.args[0]).id);
                 break;
             case OP_CALL:
@@ -1043,7 +1072,7 @@ struct Flow : FlowWalk<uint8_t> {
             at.has[id] = H_GONE;
         }
         // It may leave the blocks here too, which runs their defers.
-        if (!from[o.callee].empty()) {
+        if (!from[o.callee].to.empty()) {
             auto before = at;
             Leave(0);
             at = before;

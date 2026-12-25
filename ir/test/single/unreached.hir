@@ -1,0 +1,23 @@
+module debug lacks functions
+file 0 "unreached.goose"
+
+fn main() !6 {
+    print as $l !7 {
+        %v = call twice(4:i64) !7
+        render $l, %v !7
+    }
+    print as $l#2 !8 {
+        %v#2 = call stop() !8
+        unreachable !8
+    }
+    unreachable !8
+}
+
+export fn twice(%n: i64) -> i64 !4 {
+    %v = mul %n, 2:i64 !4
+    return %v !4
+}
+
+fn stop() -> i64 !3 {
+    abort "stop" !3
+}

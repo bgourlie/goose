@@ -1075,26 +1075,18 @@ has 29 that the compiler itself gets wrong, most of which were found that way.
 Stage 2 has these to add or to settle first. [Its plan](ir_stage2.md) says how, and each
 step takes out of this list what it has settled:
 
-* **Functions without a body.** A program is translated as a whole or not at all.
-  To print one function at a time, HIR has to call functions that only today's
-  generator knows, and such a declaration has to say where a `return … from` in
-  the function can go: the verifier finds that out from the bodies. Both kinds of
-  function have to call each other, and return through each other.
 * **What belongs to what in the tree.** A function in HIR has values first, and
   then the storage that it is handed, with what it captures. It does not say in
   which order these were declared, nor which specialization the function is, or
   which variable its storage. The calling convention needs all of that.
-* **Exported functions.** C can call them too. The generator needs to know which
-  they are, and what a parameter leads to is then not known for every call. A
-  program that has one is not covered.
 * **Large arrays of a fixed size.** In HIR they are values like any other: `b = a`
   loads all of `a` as one value and stores it. Today's generator keeps one of more
   than 4,096 bytes on a data stack, unless it is in a recursion, and passes one of
   more than 256 by pointer, or lends it if nobody changes it (`IsLargeFixed`,
   `LargeFixedOnStack`, `PtrAbi`, `ParamUnwritten`). The lowering has to say where
   such a value is, and until when. Both sides of a call have to agree on it.
-* **Copies that the source did not ask for.** HIR copies a returned local into the
-  result, whether the source says `copy` or not
+* **Copies that the source did not ask for.** A `move` of a returned local is a copy,
+  until something shows that the local can be built in the result
   ([question 8](#15-open-questions)). And what an `if`, a `match` or a block gives
   is built in a temporary first if it is appended to an array, or if it is a
   result and a `break` in it can leave another `return`. The spec allows some of
@@ -1132,11 +1124,6 @@ step takes out of this list what it has settled:
   hold yet.
 * **Values that go on after a block.** Storage ends with its `scope`, `print` or
   `build`, but a value computed there can be used later. A block in C ends both.
-* **Returns from other functions during a `defer`.** HIR allows one that is caught
-  within a call that the `defer` makes. Goose does not
-  ([spec §6.6](../goose_spec.md#66-defer)), since another may be under way and
-  there is one variable for both. Either HIR forbids it too, or the lowering
-  provides for it.
 * **Effects** ([4.7](#47-effects)). The verifier and the interpreter each have
   their own knowledge of what an operation does. That has to be in one place,
   with a summary for each call, before several passes need it.
@@ -1293,14 +1280,14 @@ generation.
    today which views to hoist and which loops to restate. Those facts have to
    survive the lowering steps, or be worked out again after them.
 8. **How does the lowering find named results?** The spec guarantees that some
-   returned locals are built in the caller's destination. HIR only copies such
-   a local into the result, since saying more would often be wrong: in
-   `return a, a.len`, the copy is not the last use of `a`. The lowering has to
-   work out when the guarantee applies, as codegen does today on the optimized
-   body. A copy also loses the local's identity, which matters once a result can
-   refer to itself: by relative references inside it, or in `return a[..], a`,
-   which [§9.2](../goose_spec.md#92-roots-and-the-depth-check) allows and the
-   compiler refuses today. HIR will then need to say "this local becomes the
+   returned locals are built in the caller's destination. HIR has a `move` for
+   `return a`, which says no more than that the program returns `a` by its name.
+   More would often be wrong: in `return a, a.len`, this is not the last use of
+   `a`. The lowering has to work out when the guarantee applies, as codegen does
+   today on the optimized body. A `move` leaves `a` where it is, which
+   matters once a result can refer to itself: by relative references inside it, or in
+   `return a[..], a`, which [§9.2](../goose_spec.md#92-roots-and-the-depth-check)
+   allows and the compiler refuses today. HIR will then need to say "this local becomes the
    result", for those locals where that is known to hold.
 9. **Who keeps the translation up to date** as the language changes, and should
    the interpreter comparison block a merge? Skipping programs with unknown
