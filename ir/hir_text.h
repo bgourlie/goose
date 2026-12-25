@@ -194,6 +194,7 @@ struct Printer {
         Group.template operator()<SinkRef>(" into ");
         Operands(op, i, " ? ");     // Out of order.
         if (op.num >= 0) Append(s, " free ", op.num);
+        if (!op.blocks.empty()) s += " left";
     }
 
     void Print(const Op &op, int ind) {
@@ -795,7 +796,10 @@ struct Reader {
                 if (Take("with")) do op.args.push_back(ReadOperand('@')); while (Take(","));
                 if (Take("into")) do op.args.push_back(ReadOperand('$')); while (Take(","));
                 if (Take("free")) op.num = (int)Number("a stack's number", INT_MAX);
-                done = false;
+                done = Take("left");
+                if (!done) break;
+                op.pos = ReadPos();
+                op.blocks.push_back(ReadBlock());
                 break;
             case OP_FOR:
             case OP_FOR_REF: {

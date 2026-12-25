@@ -1,0 +1,142 @@
+// In MIR an exit does nothing but go: what is being built is given up before, defers are
+// done and arrays are given back. The same for a call that a return from leaves.
+module debug
+file 0 "drops.goose"
+
+// The first return is given up when it has written two elements, the second after one.
+mir fn begun(%n: i64) -> i64[>..] !2 {
+    count %i = 0:i64, %n :first !3 {
+        return !3 {
+            build result 0 as $r !3 {
+                write $r, %i
+                write $r, 1:i64
+                %more = gt %n, 2:i64
+                %x = if %more -> i64 !3 {
+                    drop $r !3
+                    break :first
+                } else {
+                    produce %n
+                }
+                write $r, %x
+            }
+        }
+    }
+    count %j = 0:i64, %n :second !4 {
+        return !4 {
+            build result 0 as $s !4 {
+                write $s, %j
+                %less = lt %j, 2:i64
+                %y = if %less -> i64 !4 {
+                    drop $s !4
+                    continue :second
+                } else {
+                    produce %n
+                }
+                write $s, %y
+            }
+        }
+    }
+    return !5 {
+        build result 0 as $t !5 {
+            write $t, %n
+        }
+    }
+}
+
+fn find(%xs: i64[:], %x: i64) -> i64 !7 {
+    for %y, %i in %xs !8 {
+        %same = eq %y, %x
+        if %same !8 {
+            return from among, %i !8
+        }
+    }
+    return -1:i64 !9
+}
+
+// Each call can be left. What is written before it depends on what it gives, so the first
+// finds nothing written.
+mir fn among(%xs: i64[>..]&, %x: i64) -> i64 !11 {
+    local @own: i64[>..] !12
+    take 0, @own !12
+    build init @own as $own !12 {
+        write $own, %x
+    }
+    build append %xs.* as $a !14 {
+        write $a, %x
+        write $a, 8:i64
+    }
+    build append %xs.* as $b !15 {
+        %n = len %xs.*
+        %all = slice %xs.*, 0:i64, %n, %n
+        %next = add %x, 1:i64 !15
+        %i = call find(%all, %next) free 1 left !15 {
+            drop $b !15
+            %l = len @own
+            push %xs.*, %l !13
+            give @own !15
+            leave !15
+        }
+        write $b, %i
+        write $b, 9:i64
+    }
+    print 1 as $l !16 {
+        render $l, "not among "
+        %m = len @own
+        %mine = slice @own, 0:i64, %m, %m
+        %far = add %x, 2:i64 !16
+        %j = call find(%mine, %far) free 2 left !16 {
+            drop $l !16
+            %k = len @own
+            push %xs.*, %k !13
+            give @own !16
+            leave !16
+        }
+        render $l, %j
+    }
+    %len = len @own
+    %res = add %len, 6:i64 !17
+    push %xs.*, %len !13
+    give @own !17
+    return %res !17
+}
+
+fn main() !19 {
+    print as $l !20 {
+        local @a: i64[>..] !20
+        build init @a as $a !20 {
+            call begun(0:i64) into $a !20
+        }
+        render $l, @a
+        render $l, " "
+        local @b: i64[>..] !20
+        build init @b as $b !20 {
+            call begun(1:i64) into $b !20
+        }
+        render $l, @b
+        render $l, " "
+        local @c: i64[>..] !20
+        build init @c as $c !20 {
+            call begun(3:i64) into $c !20
+        }
+        render $l, @c
+    }
+    local @xs: i64[>..] !21
+    build init @xs as $xs !21 {
+        write $xs, 1:i64
+        write $xs, 2:i64
+    }
+    %r = ref @xs
+    print as $m !22 {
+        %v = call among(%r, 1:i64) !22
+        render $m, %v
+        render $m, " "
+        render $m, @xs
+    }
+    print as $n !23 {
+        %w = call among(%r, 5:i64) !23
+        render $n, %w
+        render $n, " "
+        render $n, @xs
+    }
+    return
+}

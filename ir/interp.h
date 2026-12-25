@@ -101,12 +101,13 @@ struct Interpreter {
         // In MIR: what it builds of a T[>..] is not in `cells`, but at the top of this stack.
         Stack *stack = nullptr;
         bool raised = false;    // It has begun.
-        size_t start = 0;       // A result: which cell of the stack is its first,
+        size_t start = 0;       // Of a result and of what is appended: which cell of the stack is its first,
         int64_t base = 0;       // and which byte.
+        bool dropped = false;   // It has been given up.
     };
 
     // What a return has built of one of its results.
-    struct Result { Cells cells; Stack *stack = nullptr; size_t start = 0; int64_t base = 0, end = 0; };
+    struct Result { Cells cells; Stack *stack = nullptr; size_t start = 0; int64_t base = 0, end = 0; bool there = false; };
 
     // Where each value lies in a frame.
     struct Layout { vector<int64_t> at; int64_t cells = -1; };
@@ -142,6 +143,7 @@ struct Interpreter {
         int64_t round;          // Of a loop.
         Building building;      // Of a region.
         vector<Result> results; // Of a return.
+        unique_ptr<Exit> pending;   // Of what is done when a call is left: the exit, which goes on after it.
     };
 
     // Used up to the numbers given: what is behind them is kept, since each has
@@ -686,8 +688,9 @@ struct Interpreter {
         a.building.stack = nullptr;
         a.building.start = 0;
         a.building.base = 0;
-        a.building.begun = a.building.raised = false;
+        a.building.begun = a.building.raised = a.building.dropped = false;
         a.results.clear();
+        a.pending.reset();
         if (b.sink >= 0) fr->sinks[b.sink] = &a.building;
         return a;
     }
@@ -758,10 +761,15 @@ struct Interpreter {
     // The region that a sink belongs to, to be written to.
     Building &Writes(const SinkRef &sink) {
         auto &b = *fr->sinks[sink.id];
+        if (b.dropped) Mistake("what it builds has been given up");
         if (b.to && b.to->open != b.nth) Mistake(cat("a region further in builds in ", b.to->name));
         Replaced(b);
         if (b.kind == OP_BUILD_APPEND && !exchange(b.begun, true)) b.to->behind++;
-        if (b.stack && b.to && !exchange(b.raised, true)) Behind(*b.to, true);
+        if (b.stack && b.to && !exchange(b.raised, true)) {
+            auto &s = Behind(*b.to, true);
+            b.start = s.cells.size();
+            b.base = s.top;
+        }
         return b;
     }
     void Put(Building &b, TypeId elem, const Cells &cells) {
@@ -786,6 +794,67 @@ struct Interpreter {
         auto s = frames[nframes - 2].sinks[get<SinkRef>(fr->call->args[nth]).id]->stack;
         if (s && !s->on.empty() && s->on.back()->placed == nframes - 1) Mistake(cat(s->on.back()->name, " has its place on this stack"));
         return s;
+    }
+
+    // The return that a sink's region builds a result of, and which one.
+    struct Builds { const Op *ret; int num; };
+    map<const Function *, vector<Builds>> builders;
+    Builds Builder(int sink) {
+        auto &all = builders[fr->f];
+        if (all.empty()) {
+            all.assign(fr->f->sinks.size(), { nullptr, -1 });
+            auto Walk = [&](auto &self, const Block &b, const Op *ret) -> void {
+                for (auto &o : b.ops) {
+                    if (o.kind == OP_BUILD_RESULT && ret) all[o.blocks[0].sink] = { ret, o.num };
+                    for (auto &inner : o.blocks) self(self, inner, o.kind == OP_RETURN || o.kind == OP_RETURN_FROM ? &o : ret);
+                }
+            };
+            Walk(Walk, fr->f->body, nullptr);
+        }
+        return all[sink];
+    }
+
+    static void Lower(Stack &s, size_t start, int64_t base) {
+        s.cells.resize(start);
+        s.top = base;
+    }
+
+    static bool Returns(const Op *o) { return o && (o->kind == OP_RETURN || o->kind == OP_RETURN_FROM); }
+
+    // Whether both build the same. Of a result, that is so if they are of the same return.
+    static bool SameTarget(const Active &a, const Active &b) {
+        return a.op && b.op && a.op->kind == b.op->kind && Info(a.op->kind).Has('R') && a.op->kind != OP_PRINT && a.op->num == b.op->num && a.building.to == b.building.to;
+    }
+
+    // Gives up what a region has built so far, or the result that it has built.
+    void Drop(int sink) {
+        for (auto i = nactive; i-- > fr->body;) {
+            auto &a = active[i];
+            if (a.block->sink != sink) continue;
+            auto &b = a.building;
+            if (b.dropped) Mistake("it has been given up already");
+            for (auto j = i + 1; j < nactive && !(b.kind == OP_BUILD_RESULT && Returns(active[j].op)); j++)
+                if (SameTarget(active[j], a) && !active[j].building.dropped) Mistake("a region in it has taken its place");
+            if (b.to && Ty(b.to->type).kind == T_FIXED) Mistake("an array of a fixed size is not given up");
+            if (b.kind == OP_PRINT) b.stack->text = false;
+            else if (b.kind == OP_BUILD_APPEND) { if (b.raised) Lower(*b.stack, b.start, b.base); }
+            else if (b.to) Lower(Behind(*b.to, false), b.to->start + Count(*b.to), EndOf(*b.to));
+            else if (b.stack) Lower(*b.stack, b.start, b.base);
+            Close(*a.op, b);
+            b.dropped = true;
+            return;
+        }
+        auto [ret, num] = Builder(sink);
+        for (auto i = nactive; i-- > fr->body;) {
+            if (!ret || active[i].op != ret) continue;
+            auto r = exchange(active[i].results[num], {});
+            if (!r.there) break;
+            if (!r.stack) return;
+            if (r.end != r.stack->top) Mistake(cat("something lies behind result ", num));
+            Lower(*r.stack, r.start, r.base);
+            return;
+        }
+        Mistake("there is nothing to give up");
     }
 
     // What a region begins that takes the place of the ones around it, what these have built
@@ -823,6 +892,19 @@ struct Interpreter {
         if (o.kind == OP_BUILD_RESULT && fr->f->mir && Returning().op->kind == OP_RETURN && (b.stack = Wanted(o.num))) {
             b.start = b.stack->cells.size();
             b.base = b.stack->top;
+            // It takes the place of one around it here, too. But a return further out builds its
+            // own in the same place.
+            auto found = false, further = false;
+            for (auto i = nactive - 1; i-- > fr->body;) {
+                auto &a = active[i];
+                if (Returns(a.op)) {
+                    if (further && a.op->kind == OP_RETURN && a.results[o.num].there) Mistake(cat("the return around it has not given up its result ", o.num));
+                    further = true;
+                } else if (a.op && a.op->kind == o.kind && a.op->num == o.num && a.building.stack == b.stack && !a.building.dropped) {
+                    if (further) Mistake(cat("the return around it has not given up its result ", o.num));
+                    if (!exchange(found, true)) Lower(*b.stack, b.start = a.building.start, b.base = a.building.base);
+                }
+            }
         }
         if (!to) return;
         b.nth = ++to->open;
@@ -851,6 +933,7 @@ struct Interpreter {
         for (size_t j = 0; j < f.results.size(); j++) {
             if (Ty(f.results[j]).kind == T_GROW) {
                 auto &r = results[j];
+                if (!r.there) Mistake(cat("result ", j, " is not there"));
                 auto &cells = r.stack ? r.stack->cells : r.cells;
                 Check(f.resultroots[j], i, cells.data() + r.start, cells.size() - r.start, "result ", to_string(j));
             } else {
@@ -901,6 +984,7 @@ struct Interpreter {
 
     // A region ends, or is left.
     static void Close(const Op &o, const Building &b) {
+        if (b.dropped) return;
         if (b.to) b.to->open--;
         if (o.kind == OP_BUILD_ASSIGN) b.to->assigning--;
         if (o.kind == OP_BUILD_APPEND && b.begun) b.to->behind--;
@@ -908,6 +992,7 @@ struct Interpreter {
 
     // A region has reached its end.
     virtual void Built(const Op &o, Building &b) {
+        if (b.dropped) Mistake("its end is reached, though it has been given up");
         Close(o, b);
         if (o.kind == OP_PRINT) {
             print(b.text += '\n');
@@ -915,7 +1000,10 @@ struct Interpreter {
             return;
         }
         if (o.kind == OP_BUILD_RESULT) {
-            Returning().results[o.num] = { std::move(b.cells), b.stack, b.start, b.base, b.stack ? b.stack->top : 0 };
+            Returning().results[o.num] = { std::move(b.cells), b.stack, b.start, b.base, b.stack ? b.stack->top : 0, true };
+            // There is nothing any more of what those around it have built of this result.
+            for (auto i = nactive; fr->f->mir && !Returns(active[--i].op);)
+                if (auto r = active[i].op; r && r->kind == o.kind && r->num == o.num) active[i].building.dropped = true;
             return;
         }
         auto &to = *b.to;
@@ -945,7 +1033,10 @@ struct Interpreter {
         auto exit = std::move(a.leaving);
         auto through = exit && exit->to < here;
         op = a.op;
-        if (through && op) Close(*op, a.building);
+        if (through && op) {
+            if (fr->f->mir) Left(*op, a);
+            Close(*op, a.building);
+        }
         for (auto id : a.locals) { End(fr->storage[id]); fr->storage[id] = nullptr; }
         a.locals.clear();
         if (!through && op && Loops(*op) && (!exit || exit->kind == OP_CONTINUE)) { Round(a); return; }
@@ -957,6 +1048,7 @@ struct Interpreter {
             if (!--nframes) return;
             fr = &frames[nframes - 1];
             if (!through) Returned(*exit);
+            else if (!op->blocks.empty()) { Enter(op->blocks[0], op).pending = std::move(exit); return; }
         }
         if (through) active[nactive - 1].leaving = std::move(exit);
         if (through || !a.op) return;
@@ -972,12 +1064,21 @@ struct Interpreter {
             case OP_PRINT:
                 Built(*op, a.building);
                 break;
+            case OP_CALL:
+                Mistake("it goes on after a call that was left");
             default:
                 if (exit) Give(op->results, exit->values);
         }
     }
 
-    static bool Loops(const Op &o) { return o.kind == OP_LOOP || o.kind == OP_COUNT || o.kind == OP_FOR || o.kind == OP_FOR_REF; }
+    // In MIR an exit gives up nothing by itself.
+    void Left(const Op &o, const Active &a) {
+        for (size_t i = 0; i < a.results.size(); i++) if (a.results[i].there && a.results[i].stack) Mistake(cat("result ", i, " is not given up"));
+        auto &b = a.building;
+        if (!Info(o.kind).Has('R') || b.dropped || !b.stack) return;
+        Mistake("what it has built is not given up");
+    }
+
 
     // The current operation is a call that has its results.
     virtual void Returned(const Exit &exit) {
@@ -1024,13 +1125,20 @@ struct Interpreter {
                 auto &from = *fr->storage[get<StorageRef>(o.args[0]).id];
                 if (!from.stack || !from.filled) Mistake(cat(from.name, " has no contents"));
                 auto &to = Returning().results[o.num];
-                to = { {}, from.stack, from.start, from.base, from.stack->top };
+                to = { {}, from.stack, from.start, from.base, from.stack->top, true };
                 Give(from, true);
-                if (to.stack == &from.alone) to = { std::move(from.alone.cells) };
+                if (to.stack == &from.alone) to = { std::move(from.alone.cells), nullptr, 0, 0, 0, true };
                 break;
             }
             case OP_GIVE:
                 Give(*fr->storage[get<StorageRef>(o.args[0]).id]);
+                break;
+            case OP_DROP:
+                Drop(get<SinkRef>(o.args[0]).id);
+                break;
+            case OP_LEAVE:
+                if (!a.pending) Mistake("nothing is being left");
+                a.leaving = std::move(a.pending);
                 break;
             case OP_LOAD:
                 Set(o.results[0], Read(Find(o.args[0])));

@@ -92,9 +92,9 @@ template<typename T> struct FlowWalk : Checks {
     State at;
 
     // The regions around this that build an array, for who keeps track of them:
-    // where in the state it is what is known of it, and how many returns are
-    // around it, if it builds a result.
-    struct Region { const Op *op; size_t known, ret; };
+    // where in the state it is what is known of it, how many returns are around it,
+    // if it builds a result, and where it is whether it has been given up.
+    struct Region { const Op *op; size_t known, ret, dropped; };
     vector<Region> regions;
 
     // The blocks around this, and the defers they have come past.
@@ -195,8 +195,23 @@ template<typename T> struct FlowWalk : Checks {
         return left;
     }
 
+    // The same where a call can be left, which can say itself what is done then.
+    State leaving;
+    State Leave(const Op &call) {
+        if (call.blocks.empty()) return Leave(0);
+        // It need not come to its end.
+        auto outer = exchange(leaving, State { false, at.has });
+        auto cur = op;
+        Walk(call.blocks[0]);
+        op = cur;
+        return exchange(leaving, outer);
+    }
+
     void Control(const Op &o) {
         switch (o.kind) {
+            case OP_LEAVE:
+                leaving = Leave(0);
+                break;
             case OP_PRINT:
             case OP_SCOPE:
                 Walk(o.blocks[0]);

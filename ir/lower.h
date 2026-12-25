@@ -3,6 +3,7 @@
 // them a call may use. What it does not cover yet stays HIR, and a module can have both.
 #pragma once
 
+#include "exits.h"
 #include "named.h"
 
 namespace goose::hir {
@@ -13,35 +14,38 @@ constexpr int64_t NATIVE_LIMIT = 4096;
 struct Lowering {
     Module &m;
     const vector<Returning> &from;      // ReturnsFrom.
-    const Function *f = nullptr;
+    const Function *f = nullptr;        // With its exits written out.
     Function out;
     vector<int> number;                 // The stack of each local that has its place on one.
-    int regions = 0;                    // How many of those around build a T[>..], or are a return with one.
     vector<int> as;                     // The result that each local is built as, or -1.
-    set<int> kept, given;               // Those that are one now, or are not needed for the return that is being made.
+    set<int> gone;                      // What an exit has given back already, up to its own operation. ~n: the text of sink n.
+    optional<Exits> exits;
+    set<int> elided;                    // The sinks of results that are there without being built.
 
-    struct NotLowered { string why; };
+    // Those that are a result now, or are not needed for the return that is being made. A
+    // return in it goes on with that.
+    struct Made { set<int> kept, given; };
+    Made made;
 
-    // A block around this, with the operation it is of, what has its place in it, and what of
-    // it still needs one. HIR declares a statement's temporaries before all that the statement
-    // does. A call before the first use can have the stack for itself.
-    // `text`: the stack that the text of a `print` is on, which the block is of. `last`: nothing
-    // comes after the operation in its block.
-    struct Scope { const Op *op; int text; bool last; vector<int> on, later; };
+    // A block around this, with the operation it is of, its number, what has its place in it,
+    // and what of it still needs one. HIR declares a statement's temporaries before all that the
+    // statement does. A call before the first use can have the stack for itself.
+    // `text`: the stack that the text of a `print` is on, which the block is of. `last`: only
+    // the way out of its block comes after the operation.
+    struct Scope { const Op *op; int block, sink, text; bool last; vector<int> on, later; };
     vector<Scope> scopes;
 
     // Gives it, or says in `why` what is in the way.
     optional<Function> Lower(int index, string &why) {
-        f = &m.functions[index];
-        out = *f;
-        number.assign(f->storage.size(), -1);
-        regions = 0;
-        scopes.clear();
-        kept.clear();
-        given.clear();
-        as = Named(m, *f).as;
+        auto &fn = m.functions[index];
         try {
-            if (f->declared) throw NotLowered { "it has no body here" };
+            if (fn.declared) throw NotLowered { "it has no body here" };
+            exits.emplace(m, from, fn);
+            auto &written = exits->out;
+            f = &written;
+            out = written;
+            number.assign(f->storage.size(), -1);
+            as = Named(m, *f).as;
             out.body = Lower(f->body, nullptr);
             out.mir = true;
         } catch (NotLowered &e) {
@@ -68,14 +72,15 @@ private:
         b.ops.push_back(std::move(o));
     }
 
-    // Before an exit out of the blocks from `scope` on.
-    void Give(Block &b, size_t scope, int pos) {
-        for (auto i = scopes.size(); i-- > scope;)
-            for (auto j = scopes[i].on.size(); j--;) {
-                auto id = scopes[i].on[j];
-                if (kept.count(id)) Do(b, OP_KEEP_RESULT, id, pos, as[id]);
-                else if (!given.count(id)) Do(b, OP_GIVE, id, pos);
-            }
+    // Where the storage of a block ends. `complete`: with the function, that has its results.
+    void Give(Block &b, int block, int pos, bool complete) {
+        auto &s = *find_if(scopes.begin(), scopes.end(), [&](auto &s) { return s.block == block; });
+        for (auto j = s.on.size(); j--;) {
+            auto id = s.on[j];
+            if (!gone.insert(id).second || made.given.count(id)) continue;
+            if (complete && made.kept.count(id)) Do(b, OP_KEEP_RESULT, id, pos, as[id]);
+            else Do(b, OP_GIVE, id, pos);
+        }
     }
 
     // In the block of a return, before the operation that builds results: an array that has
@@ -84,12 +89,14 @@ private:
         auto done = false;
         for (auto &s : scopes)
             for (auto id : s.on) {
-                if (as[id] < 0 || Named::At(ret, as[id]) != &o - ret.blocks[0].ops.data()) continue;
+                if (as[id] < 0 || Named::At(ret, as[id]) != &o - ret.blocks[0].ops.data() || made.given.count(id)) continue;
                 if (Named::Gives(o) == id) {
-                    kept.insert(id);
+                    made.kept.insert(id);
+                    elided.insert(o.blocks[0].sink);
                     done = true;
                 } else {
-                    given.insert(id);
+                    made.kept.erase(id);
+                    made.given.insert(id);
                     Do(to, OP_GIVE, id, o.pos);
                 }
             }
@@ -110,48 +117,32 @@ private:
         return false;
     }
 
-    // Its block is gone through once, so what is only used in there can wait until then.
+    // Its block is gone through once, so what is only used in there can wait until then. No
+    // exit goes from there to where the array still is: a `block` or a loop is none of these.
     static bool Once(const Op &o) { return Info(o.kind).Has('R') || o.kind == OP_RETURN; }
+
+    // Whether it uses no stack: a mark, a `drop`, or an exit.
+    static bool Done(const Op &o) { return ((o.kind == OP_GIVE || o.kind == OP_KEEP_RESULT) && o.args.empty()) || o.kind == OP_DROP || (Info(o.kind).Has('E') && o.blocks.empty()); }
 
     // The first stack that nothing is on.
     int First() const {
         auto n = 0;
         for (auto &s : scopes) {
-            n = max(n, s.text + 1);
-            for (auto id : s.on) n = max(n, number[id] + 1);
+            if (!gone.count(~s.sink)) n = max(n, s.text + 1);
+            for (auto id : s.on) if (!gone.count(id)) n = max(n, number[id] + 1);
         }
         return n;
     }
 
-    static bool Builds(const Op &o) { return o.kind == OP_BUILD_INIT || o.kind == OP_BUILD_ASSIGN || o.kind == OP_BUILD_APPEND; }
-
-    // Whether what it builds lies on a stack until its end, or is text. A return has blocks
-    // only for that, and has what they built until it is done.
-    bool Open(const Op *o) {
-        if (!o) return false;
-        if (o->kind == OP_PRINT || o->kind == OP_BUILD_RESULT || o->kind == OP_RETURN) return true;
-        return Builds(*o) && Grows(Typing { m, *f }.Of(o->args[0]));
-    }
-
-    // The first of the blocks that an exit leaves.
-    size_t Target(const Op &o) const {
-        if (o.kind == OP_RETURN || o.kind == OP_RETURN_FROM) return 0;
-        if (o.kind == OP_PRODUCE) return Closing();
-        auto i = scopes.size();
-        while (!scopes[--i].op || scopes[i].op->label != o.label) {}
-        return i;
-    }
-
-    // The same for the end of the innermost. The block of a return is the last one, which
-    // leaves all others: what is built in it can be made of the function's arrays.
-    size_t Closing() const { return scopes.back().op && scopes.back().op->kind == OP_RETURN ? 0 : scopes.size() - 1; }
-
     Block Lower(const Block &b, const Op *of, int text = -1, bool last = true) {
-        Block to { b.id, b.binders, b.sink };
-        scopes.push_back({ of, text, last, {}, {} });
+        Block to { b.id, b.binders, b.sink, {} };
+        scopes.push_back({ of, b.id, b.sink, text, last, {}, {} });
+        auto before = gone;
         for (auto &o : b.ops) {
+            if ((o.kind == OP_GIVE || o.kind == OP_KEEP_RESULT) && o.args.empty()) { Give(to, o.num, o.pos, o.kind == OP_KEEP_RESULT); continue; }
             if (of && of->kind == OP_RETURN && Results(to, *of, o)) continue;
-            last = &o == &b.ops.back();
+            if (o.kind == OP_DROP && elided.count(get<SinkRef>(o.args[0]).id)) continue;
+            last = all_of(&o + 1, b.ops.data() + b.ops.size(), [](auto &next) { return Done(next); });
             for (auto &s : scopes) {
                 // The text of a line gives its stack back. An array that stayed on the next one
                 // would leave a gap there, which no call can use.
@@ -165,50 +156,45 @@ private:
                     return true;
                 });
             }
-            switch (o.kind) {
-                case OP_DEFER: throw NotLowered { "a defer" };
-                case OP_RETURN_FROM: throw NotLowered { "a return from" };
-                case OP_RETURN: case OP_PRODUCE: case OP_BREAK: case OP_CONTINUE: {
-                    auto scope = Target(o);
-                    if (o.kind != OP_PRODUCE)
-                        for (auto i = scope; i < scopes.size(); i++) if (Open(scopes[i].op)) throw NotLowered { "an array or text that is given up" };
-                    if (o.blocks.empty()) Give(to, scope, o.pos);
-                    break;
-                }
-                default: break;
-            }
+            if (o.kind == OP_DROP) gone.insert(~get<SinkRef>(o.args[0]).id);
             to.ops.push_back(o);
             auto &made = to.ops.back();
             if (o.kind == OP_CALL) made.num = Free(o);
             if (o.kind == OP_MOVE) made.kind = OP_COPY;
             auto text = o.kind == OP_PRINT ? made.num = First() : -1;
-            auto open = Open(&o);
-            regions += open;
+            auto outer = this->made;
             for (size_t i = 0; i < o.blocks.size(); i++) {
                 auto inner = Lower(o.blocks[i], &o, text, last);
                 to.ops.back().blocks[i] = std::move(inner);
             }
-            regions -= open;
-            if (o.kind == OP_RETURN) { kept.clear(); given.clear(); }
+            if (o.kind == OP_RETURN) this->made = std::move(outer);
             if (o.kind == OP_LOCAL)
                 if (auto id = get<StorageRef>(o.args[0]).id; OnStack(f->storage[id].type)) scopes.back().later.push_back(id);
         }
-        if (to.ops.empty() || !Info(to.ops.back().kind).Has('E')) Give(to, Closing(), -1);
+        gone = std::move(before);
         scopes.pop_back();
         return to;
     }
 
-    // What a call may use. What it could leave behind, or would need once more for each round
-    // of a recursion, is in the way.
+    // What a call may use. What it would need once more for each round of a recursion is in the way.
     int Free(const Op &o) {
         auto &callee = m.functions[o.callee];
         auto taken = First();
-        auto held = any_of(scopes.begin(), scopes.end(), [](auto &s) { return !s.on.empty(); });
         if (taken && f->cycle && callee.cycle == f->cycle) throw NotLowered { "an array on a data stack while the function calls itself" };
-        if ((held || regions) && !from[o.callee].to.empty()) throw NotLowered { "an array on a data stack while a call can be left" };
         return taken;
     }
 };
+
+// What functions say of storage in one of them, in terms of its copies: a function that was
+// declared in a defer is called from all copies of that, or never.
+inline void Renamed(Module &m, int function, const Exits &exits) {
+    auto Now = [&](Roots &roots) { if (any_of(roots.begin(), roots.end(), [&](auto &r) { return r.function == function; })) roots = exits.Lead(roots, function); };
+    for (auto &f : m.functions) {
+        for (auto &v : f.values) Now(v.roots);
+        for (auto &s : f.storage) { Now(s.roots); Now(s.given); }
+        for (auto &r : f.resultroots) Now(r);
+    }
+}
 
 // Makes MIR of all functions that it can, and gives why it cannot of the others: "" for those
 // that it has lowered. With `some`, chance leaves out about half of them, for tests of how
@@ -221,7 +207,11 @@ inline vector<string> Lower(Module &m, uint32_t some = 0) {
         if (m.functions[i].mir) continue;
         auto mixed = ((uint64_t)some << 32 | i) * 0x9e3779b97f4a7c15u;
         if (some && (mixed ^ mixed >> 32) * 0x9e3779b97f4a7c15u >> 63) { why[i] = "left out"; continue; }
-        if (auto made = Lowering { m, from }.Lower((int)i, why[i])) m.functions[i] = std::move(*made);
+        Lowering lowering { m, from };
+        auto made = lowering.Lower((int)i, why[i]);
+        if (!made) continue;
+        Renamed(m, (int)i, *lowering.exits);
+        m.functions[i] = std::move(*made);
     }
     return why;
 }

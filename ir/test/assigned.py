@@ -374,6 +374,10 @@ TEXTS = [
     ("""fn main() { return } export fn f() with own @a: i64[>..] { return }""", []),
     # What a call goes on to do does not matter if it never returns.
     ("""fn main() { local @a: i64 call f() with @a !1 %v = load @a return } fn f() with @x: i64 { call f() with @x !1 return }""", []),
+    # What is done when a call is left counts, in MIR.
+    ("""fn main() { local @a: i64 call f() with @a !1 %v = load @a return }
+        mir fn f() with @x: i64 { call g() free 0 left !1 { store @x, 1:i64 leave } store @x, 2:i64 return }
+        fn g() { return from f }""", []),
 ]
 
 

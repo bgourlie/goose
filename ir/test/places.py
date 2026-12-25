@@ -162,6 +162,24 @@ PLACES = [
      "take result 0, @a; give @a; build result 0; build result 0; keep result 0, @a", 0),
     ("fn f(n: i64) -> i64[>..] { if n > 5 { return if n > 6 { [n] } else { list(n) }; } let a: i64[>..] = list(n); return a; }",
      "build result 0; build result 0; take result 0, @a; keep result 0, @a", 0),
+    # An array in a return that has a result already is none, one whose return can be left may be, and what is after a loop
+    # does not depend on the ways through it.
+    ("fn f(n: i64) -> i64[>..], i64 { for i in n { let a: i64[>..] = list(i); return a, if i == 1 { continue; } else { i }; } return [], 0; }",
+     "take result 0, @a; give @a; keep result 0, @a; build result 0", 0),
+    ("fn f(n: i64) -> i64[>..], i64 { return [n], { let q: i64[>..] = list(n); if n > 1 { return q, 2; } q.len }; }",
+     "build result 0; take 0, @q; build result 0; copy $r#2, @q; give @q; give @q", 4),
+    ("fn f(n: i64) -> i64[>..], i64 { var k = n; return loop { k -= 1; if k > 5 { continue; } break [k]; }, if n > 2 { return [n], 1; } "
+     "else { 3 }; }",
+     "build result 0; build result 0", 0),
+    ("fn f(n: i64) -> i64[>..], i64 { return [n], if n > 5 { return block { if n > 8 { break [n]; } [n, n] }, if n > 9 { return [n], 1; } "
+     "else { 3 }; } else { 2 }; }",
+     "build result 0; build result 0; build result 0; build result 0", 0),
+    ("fn f(n: i64) -> i64[>..] { let a: i64[>..] = block { [n, if n > 1 { break [n, 7]; } else { 2 }] }; let b: i64[>..] = block { [n, if n > 1 { "
+     "break [n, 7]; } else { 2 }] }; a.append(b); return a; }",
+     "take result 0, @a; take 0, @b; copy $a#3, @b; give @b; keep result 0, @a", 2),
+    ("fn f(n: i64) -> i64[>..] { let a: i64[>..] = [n, { let b: i64[>..] = block { [n, if n > 1 { break [n, 7]; } else { 2 }] }; if n > 8 { "
+     "return b; } b.len }]; return a; }",
+     "take result 0, @a; take 0, @b; give @a; build result 0; copy $r, @b; give @b; give @b; keep result 0, @a", 0),
 ]
 
 FIRST = "print as $t { build init @a as $a { write $a, 1:i64 } render $t, @a }"
@@ -172,4 +190,10 @@ TAKEN = [
     (f"local @a: i64[>..] {FIRST} call g() !1 return", "take 0, @a; print 1; call g() free 1; give @a"),
     (f"scope {{ {AROUND} }} call g() !1 return", "take 0, @b; print 1; take 2, @a; give @a; give @b; call g() free 0"),
     (f"{AROUND} call g() !1 return", "take 0, @b; take 1, @a; print 2; call g() free 2; give @a; give @b"),
+    # A drop and an exit are on no stack. In a defer that runs after what is around
+    # it was given up, those stacks are free.
+    ("local @b: i64[>..] block :b { build init @b as $b { local @a: i64[>..] print as $t { build init @a as $a { write $a, 1:i64 } render $t, @a "
+     "} break :b } } return", "take 0, @b; print 1; take 2, @a; give @a; give @b"),
+    ("block :b { defer { local @c: i64[>..] build init @c as $c { } } print as $t { break :b } } return", "print 0; take 0, @c; give @c; take 0, @c#2; give @c#2"),
+    ("block :b { defer { local @c: i64[>..] build init @c as $c { } } scope { local @a: i64[>..] build init @a as $a { } break :b } } return", "take 0, @a; give @a; take 0, @c; give @c; take 0, @c#2; give @c#2"),
 ]

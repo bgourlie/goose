@@ -49,6 +49,15 @@ CHAIN = ("fn g(%n: i64) -> i64[>..], i64 { return { build result 0 as $r { write
          "fn h(%n: i64) -> i64[>..], i64 { return { build result 0 as $r { %k = call i(%n) into $r !4 write $r, 8:i64 } produce %k } }\n"
          "fn i(%n: i64) -> i64[>..], i64 { %m = mul %n, 2:i64 !5 return { build result 0 as $r { call list(%n) into $r !5 } produce %m } }")
 
+def ways(*ways):
+    """A program that calls f in each of these ways, and prints what it gets behind a 1."""
+    return "fn main() { " + "".join(
+        f"scope {{ local @a{i}: i64[>..] build init @a{i} as $a{i} {{ write $a{i}, 1:i64 %k{i} = call f({c}, {d}) into $a{i} !3 write $a{i}, %k{i} }} "
+        f"print as $p{i} {{ render $p{i}, @a{i} }} }} " for i, (c, d) in enumerate(ways)) + "return }\n"
+
+WAYS = ways(("true", "true"), ("true", "false"), ("false", "true"), ("false", "false"))
+SOME = ways(("true", "true"), ("false", "true"))
+
 RESULTS = [
     # A call builds behind what is there, and what comes after it behind that.
     (f"fn main() {{ {A} build append @a as $b {{ write $b, 4:i64 call list(2:i64) into $b !3 write $b, 5:i64 call list(0:i64) into $b !3 }} {show('@a')} return }}",
@@ -61,6 +70,49 @@ RESULTS = [
     # In MIR a return from has what it brings somewhere else until it is there, as HIR has.
     ("fn main() { local @a: i64[>..] build init @a as $a { write $a, 9:i64 call f() into $a !3 } " + show("@a") + "return }\nfn f() -> i64[>..] { call g() !4 unreachable }\n"
      "mir fn g() { return from f { build result 0 as $r { write $r, 1:i64 } } }", "[9, 1]\n", None),
+    # What has been appended is given up, with something and with nothing there of it.
+    ("mir fn main() { local @a: i64[>..] take 0, @a build init @a as $a { write $a, 1:i64 } count %i = 0:i64, 4:i64 :l { build append @a as $b { "
+     "%z = eq %i, 0:i64 if %z { drop $b push @a, 7:i64 continue :l } write $b, %i %t = eq %i, 2:i64 if %t { drop $b push @a, 8:i64 continue :l } write $b, 5:i64 } } "
+     "print 1 as $t { render $t, @a } give @a return }", "[1, 7, 1, 5, 8, 3, 5]\n", None),
+    # So is a new content, which leaves the array empty, and one that another takes the place of.
+    ("mir fn main() { local @a: i64[>..] take 0, @a build init @a as $a { write $a, 1:i64 } count %i = 0:i64, 2:i64 { block :b { build assign @a as $b { write $b, 4:i64 write $b, 5:i64 "
+     "%z = eq %i, 0:i64 if %z { drop $b push @a, 7:i64 break :b } } } print 1 as $t { render $t, @a } } give @a return }", "[7]\n[4, 5]\n", None),
+    ("mir fn main() { local @a: i64[>..] take 0, @a block :b { build init @a as $a { write $a, 1:i64 write $a, 2:i64 %c = eq 1:i64, 1:i64 if %c { build init @a as $b { write $b, 7:i64 } drop $a break :b } } } "
+     "push @a, 8:i64 print 1 as $t { render $t, @a } give @a return }", "[7, 8]\n", None),
+    # A line is, and another begun.
+    ("mir fn main() { count %i = 0:i64, 3:i64 :l { print 0 as $t { render $t, %i %z = eq %i, 1:i64 if %z { drop $t print 0 as $u { render $u, 9:i64 } continue :l } render $t, %i } } return }",
+     "00\n9\n22\n", None),
+    # The defers can print as well, with an array of their own, once the line is given up.
+    ("fn main() { defer { print as $u { local @t: i64[>..] build init @t as $q { write $q, 5:i64 } render $u, @t } } print as $t { render $t, 1:i64 return } return }", "[5]\n", None),
+    # A result has been built within another one's region for it, and is given up with that.
+    *(("fn main() { local @c: i64[>..] build init @c as $c { write $c, 1:i64 call f(" + c + ") into $c !3 } " + show("@c") + "return }\n"
+       "fn f(%c: i64) -> i64[>..] { block :b { return { build result 0 as $r { write $r, 5:i64 build result 0 as $s { write $s, 6:i64 write $s, 7:i64 } "
+       "%y = eq %c, 1:i64 if %y { break :b } return { build result 0 as $t { write $t, 8:i64 } } } } } return { build result 0 as $u { write $u, 9:i64 } } }", out, None)
+      for c, out in (("0:i64", "[1, 8]\n"), ("1:i64", "[1, 9]\n"))),
+    # A result is, while it is built or afterwards, and the return goes on elsewhere.
+    *(("fn main() { local @c: i64[>..] build init @c as $c { write $c, 1:i64 %k = call f(" + c + ") into $c !3 write $c, 2:i64 } " + show("@c") + "return }\n"
+       "mir fn f(%c: i64) -> i64[>..], i64 { count %i = 0:i64, 1:i64 :l { return { build result 0 as $r { write $r, 5:i64 %y = eq %c, 1:i64 if %y { drop $r break :l } write $r, 6:i64 } "
+       "%z = eq %c, 2:i64 if %z { drop $r return { build result 0 as $s { write $s, 7:i64 } produce 0:i64 } } produce 0:i64 } } "
+       "return { build result 0 as $t { write $t, 8:i64 } produce 0:i64 } }", out, None)
+      for c, out in (("0:i64", "[1, 5, 6, 2]\n"), ("1:i64", "[1, 8, 2]\n"), ("2:i64", "[1, 7, 2]\n"))),
+    # What is done when a call is left can end the program.
+    ("mir fn main() { local @x: i64 store @x, 1:i64 call h() with @x free 0 left !3 { leave } return }\n"
+     "mir fn h() with @x: i64 { call g() with @x free 0 left !4 { exit 3:i64 } return }\nmir fn g() with @x: i64 { store @x, 2:i64 return from main }", "", 3),
+    # So can what is done when the last call of a return is left, and that is not what the return does.
+    ("fn main() { local @c: i64[>..] build init @c as $c { call f() into $c !3 } " + show("@c") + "return }\n"
+     "mir fn f() -> i64[>..] { return { build result 0 as $r { write $r, 1:i64 } call g(false) free 0 left !4 { drop $r exit 3:i64 } } }\n"
+     "mir fn g(%c: bool) { if %c { return from main } return }", "[1]\n", None),
+    # A function is left while it builds an array of its own, a line, a result, and one of its caller's.
+    *(("fn main() { local @c: i64[>..] build init @c as $c { write $c, 1:i64 %k = call f(" + c + ") into $c !3 write $c, %k } " + show("@c") + "return }\n"
+       "mir fn f(%c: bool) -> i64[>..], i64 { local @a: i64[>..] take 0, @a build init @a as $a { write $a, 3:i64 } %r = ref @a "
+       "%n = call g(%r, %c) free 1 left !4 { print 1 as $t { render $t, @a } give @a leave } "
+       "return { build result 0 as $r { copy $r, @a } give @a produce %n } }\n"
+       "mir fn g(%r: i64[>..]&, %c: bool) -> i64 { local @b: i64[>..] take 0, @b build init @b as $b { write $b, 4:i64 } "
+       "build append %r.* as $a { write $a, 5:i64 build append @b as $c { write $c, 6:i64 print 1 as $t { render $t, 7:i64 "
+       "%n = call h(%c) free 2 left !5 { drop $t drop $c drop $a push @b, 8:i64 %l = len @b push %r.*, %l give @b leave } render $t, %n } write $c, 9:i64 } copy $a, @b } "
+       "%m = len @b give @b return %m }\n"
+       "mir fn h(%c: bool) -> i64 { if %c { return from f { build result 0 as $s { write $s, 0:i64 } produce 2:i64 } } return 3:i64 }", out, None)
+      for c, out in (("true", "[3, 2]\n[1, 0, 2]\n"), ("false", "73\n[1, 3, 5, 4, 6, 9, 3]\n"))),
     # An array that is declared before the return and gets its contents in it.
     ("fn main() { local @a: i64[>..] build init @a as $a { call f() into $a !3 } " + show("@a") + "return }\n"
      "fn f() -> i64[>..] { local @a: i64[>..] return { build init @a as $a { write $a, 1:i64 } push @a, 2:i64 build result 0 as $r { move $r, @a } } }", "[1, 2]\n", None),
@@ -78,7 +130,7 @@ RESULTS = [
       for c, out in (("true", "[1, 7, 2]\n"), ("false", "[1, 4, 5, 3]\n"))),
     # In MIR, too, a return from gives what another function's caller wants.
     ("fn main() { local @c: i64[>..] build init @c as $c { %k = call f() into $c !3 write $c, %k } " + show("@c") + "return }\n"
-     "mir fn f() -> i64[>..], i64 { return { %n = call g() free 0 !4 build result 0 as $r { write $r, 1:i64 } produce %n } }\n"
+     "mir fn f() -> i64[>..], i64 { return { %n = call g() free 0 left !4 { leave } build result 0 as $r { write $r, 1:i64 } produce %n } }\n"
      "mir fn g() -> i64 { return from f { build result 0 as $s { write $s, 7:i64 } produce 2:i64 } }", "[7, 2]\n", None),
     # One is built from the function's own arrays, one of which another call has made.
     (f"fn main() {{ local @c: i64[>..] build init @c as $c {{ call own(2:i64) into $c !3 }} {show('@c')} return }}\n"
@@ -276,6 +328,139 @@ RESULTS = [
     ("defer { call say(1:i64) !3 } count %i = 0:i64, 3:i64 :l { defer { call say(%i) !3 } %b = eq %i, 1:i64 if %b { continue :l } "
      "print as $t { render $t, \"at \" render $t, %i } } return", "at 0\n0\n1\nat 2\n2\n1\n", None),
     ("defer { loop :l { defer { call say(2:i64) !3 } break :l } } call say(1:i64) !3 return", "1\n2\n", None),
+    # A defer is written out at each way out: its values, places, limits, labels and roots are those of the copy.
+    ("fn main() { local @a: i64[>..] build init @a as $a { write $a, 4:i64 write $a, 5:i64 write $a, 6:i64 } count %k = 0:i64, 3:i64 :l { defer { "
+     "%l = len @a count %i = 0:i64, %l :m { %v = load @a[%i < %l] %z = eq %v, 5:i64 if %z { continue :m } %n = add %i, 1:i64 !5 %s = slice @a, "
+     "0:i64, %n, 3:i64 !5 local @x: i64 store @x, %n local @r: i64& in @a | in @x %x = ref @x store @r, %x %y = load @r %w = load %y.* print as "
+     "$t { render $t, %v render $t, \" \" render $t, %w render $t, %s } } } %o = eq %k, 1:i64 if %o { continue :l } } return }",
+     "4 1[4]\n6 3[4, 5, 6]\n4 1[4]\n6 3[4, 5, 6]\n4 1[4]\n6 3[4, 5, 6]\n", None),
+    # One that is nested too deeply where an exit comes to it leaves the function as it is.
+    ("fn main() { call f(true) !3 call f(false) !3 return }\n"
+     "fn f(%c: bool) { defer { " + "if %c { " * 600 + "call say(1:i64) !3 " + "} " * 601 + "if %c { " * 600 + "return " + "} " * 600 + "call say(2:i64) !3 return }", "1\n2\n", None),
+    ("fn main() { call f() !3 return }\nfn f() { defer { call say(1:i64) !3 } " + "scope { " * 998 + "call g() !1 " + "} " * 998 + "return }\nfn g() { return from f }", "1\n", None),
+    # What is declared in one leads to what is declared later in the defer around it, and to what another function
+    # says that it leads to.
+    ("fn main() { call f(1:i64) !3 call f(5:i64) !3 return }\n"
+     "fn f(%n: i64) { local @x: i64 store @x, 7:i64 defer { %x = ref @x local @xs: i64&[>..] in @x | in @b build init @xs as $x { write $x, %x } "
+     "scope { defer { local @q: i64& in @x | in @b store @q, %x call say(%n) !3 } } local @b: i64 store @b, %n %b = ref @b push @xs, %b "
+     "for %v in @xs { %w = load %v.* call say(%w) !3 } } %c = lt 3:i64, %n if %c { return } call say(0:i64) !3 return }",
+     "0\n1\n7\n1\n5\n7\n5\n", None),
+    ("fn main() { call f(1:i64) !3 call f(5:i64) !3 return }\n"
+     "fn f(%n: i64) { defer { local @x: i64 store @x, %n %x = ref @x local @r: i64& in @x store @r, %x call add() with @r !3 %y = load @x call say(%y) !3 } "
+     "%c = lt 3:i64, %n if %c { return } call say(0:i64) !3 return }\n"
+     "fn add() with @r: i64& in @x of f { %r = load @r %v = load %r.* %w = add %v, 1:i64 !5 store %r.*, %w return }",
+     "0\n2\n6\n", None),
+    # That can be in a defer further in, which has several copies in one of the outer one, or in one that is never
+    # written, or that is written before the end of what it is outside of.
+    ("fn main() { call f(true) !3 call f(false) !3 return }\n"
+     "fn f(%c: bool) { defer { local @r: i64& in @x block :b { defer { local @x: i64 store @x, 1:i64 %p = ref @x store @r, %p %v = load %p.* call say(%v) !3 } "
+     "if %c { break :b } } } if %c { return } call say(0:i64) !3 return }", "1\n0\n1\n", None),
+    ("fn main() { call f() !3 return }\nfn f() { defer { local @x: i64 store @x, 1:i64 %p = ref @x call g(%p) !3 } call say(0:i64) !3 exit 0:i64 }\n"
+     "fn g(%p: i64& in @x of f) { store %p.*, 2:i64 return }", "0\n", None),
+    ("fn main() { call f() !3 return }\nfn f() { local @r: i64& outlives @x defer { local @y: i64 store @y, 1:i64 %p = ref @y store @r, %p %v = load %p.* call say(%v) !3 } "
+     "scope { local @x: i64 return } unreachable }", "1\n", None),
+    # An array that is passed by value can have references to it, too.
+    ("fn main() { local @a: i64&[>..] build init @a as $a { } call f(true) with @a !3 local @b: i64&[>..] build init @b as $b { } call f(false) with @b !3 return }\n"
+     "fn f(%c: bool) with own @a: i64&[>..] in @x given nowhere { defer { local @x: i64 store @x, 1:i64 %p = ref @x push @a, %p %v = load %p.* call say(%v) !3 } "
+     "if %c { return } call say(0:i64) !3 return }", "1\n0\n1\n", None),
+    # Without the storage that is never there, %p would say what the class is.
+    ("fn main() { local @a: i64 store @a, 1:i64 local @b: i64 store @b, 2:i64 defer { local @x: i64 store @x, 3:i64 %r = ref @x call g(%r, %r) !3 } "
+     "%p = ref @a %q = ref @b call g(%p, %q) !3 exit 0:i64 }\n"
+     "fn g(%p: i64& outlives #1 | in @x of main, %q: i64& outlives #1) { local @r: i64& in #1 store @r, %q %v = load %q.* call say(%v) !3 return }", "2\n", None),
+    # Whether a return that is left has built a result by then depends on the way: an if, one in another, a loop that
+    # may run not at all, one that is left with it, and an else that begins with nothing.
+    (SOME + "fn f(%c: bool, %d: bool) -> i64[>..], i64 { block :o { return { if %c { build result 0 as $r { write $r, 5:i64 } } else { } if %d "
+     "{ break :o } exit 3:i64 } } return { build result 0 as $last { write $last, 9:i64 } produce 8:i64 } }",
+     "[1, 9, 8]\n[1, 9, 8]\n", None),
+    (SOME + "fn f(%c: bool, %d: bool) -> i64[>..], i64 { block :o { return { if %c { } else { build result 0 as $r { write $r, 5:i64 } } if %d "
+     "{ break :o } exit 3:i64 } } return { build result 0 as $last { write $last, 9:i64 } produce 8:i64 } }",
+     "[1, 9, 8]\n[1, 9, 8]\n", None),
+    (SOME + "fn f(%c: bool, %d: bool) -> i64[>..], i64 { block :o { return { if %c { } else { if %c { } else { build result 0 as $r { write $r, "
+     "5:i64 } } } if %d { break :o } exit 3:i64 } } return { build result 0 as $last { write $last, 9:i64 } produce 8:i64 } }",
+     "[1, 9, 8]\n[1, 9, 8]\n", None),
+    (SOME + "fn f(%c: bool, %d: bool) -> i64[>..], i64 { block :o { return { %n = if %c -> i64 { produce 1:i64 } else { produce 0:i64 } count "
+     "%i = 0:i64, %n :l { build result 0 as $r { write $r, 5:i64 } break :l } if %d { break :o } exit 3:i64 } } return { build result 0 "
+     "as $last { write $last, 9:i64 } produce 8:i64 } }",
+     "[1, 9, 8]\n[1, 9, 8]\n", None),
+    (SOME + "fn f(%c: bool, %d: bool) -> i64[>..], i64 { block :o { return { loop :l { if %c { build result 0 as $r { write $r, 5:i64 } break "
+     ":l } else { build result 0 as $s { write $s, 6:i64 } break :l } } if %d { break :o } exit 3:i64 } } return { build result 0 as "
+     "$last { write $last, 9:i64 } produce 8:i64 } }",
+     "[1, 9, 8]\n[1, 9, 8]\n", None),
+    (WAYS + "fn f(%c: bool, %d: bool) -> i64[>..], i64 { block :o { return { if %c { build result 0 as $r { write $r, 5:i64 } } else { if %d { "
+     "break :o } build result 0 as $s { write $s, 6:i64 } } produce 4:i64 } } return { build result 0 as $last { write $last, 9:i64 } "
+     "produce 8:i64 } }",
+     "[1, 5, 4]\n[1, 5, 4]\n[1, 9, 8]\n[1, 6, 4]\n", None),
+    # A return in a return builds the same result again, also behind an if where another one did, and one that goes back
+    # into the return or the region around it gives up only what is its own.
+    (WAYS + "fn f(%c: bool, %d: bool) -> i64[>..], i64 { return { build result 0 as $r { write $r, 5:i64 } %x = if %c -> i64 { return { build "
+     "result 0 as $s { write $s, 20:i64 } produce 21:i64 } } else { produce 2:i64 } %y = if %d -> i64 { return { build result 0 as $t { "
+     "write $t, 30:i64 } produce 31:i64 } } else { produce 2:i64 } produce %y } }",
+     "[1, 20, 21]\n[1, 20, 21]\n[1, 30, 31]\n[1, 5, 2]\n", None),
+    (WAYS + "fn f(%c: bool, %d: bool) -> i64[>..], i64 { return { build result 0 as $r { write $r, 5:i64 } %x = block :b -> i64 { return { "
+     "build result 0 as $s { write $s, 7:i64 } if %c { break :b, 3:i64 } produce 6:i64 } } produce %x } }",
+     "[1, 5, 3]\n[1, 5, 3]\n[1, 7, 6]\n[1, 7, 6]\n", None),
+    (WAYS + "fn f(%c: bool, %d: bool) -> i64[>..], i64 { return { build result 0 as $r { write $r, 5:i64 count %i = 0:i64, 2:i64 :l { return { "
+     "build result 0 as $s { write $s, 7:i64 if %c { continue :l } write $s, 8:i64 } produce 6:i64 } } write $r, 4:i64 } produce 3:i64 } "
+     "}",
+     "[1, 5, 4, 3]\n[1, 5, 4, 3]\n[1, 7, 8, 6]\n[1, 7, 8, 6]\n", None),
+    (WAYS + "fn f(%c: bool, %d: bool) -> i64[>..], i64 { block :o { return { build result 0 as $r { write $r, 5:i64 if %c { return { build "
+     "result 0 as $s { write $s, 7:i64 } produce 6:i64 } } else { if %d { break :o } } write $r, 4:i64 } produce 3:i64 } } return { "
+     "build result 0 as $last { write $last, 9:i64 } produce 8:i64 } }",
+     "[1, 7, 6]\n[1, 7, 6]\n[1, 9, 8]\n[1, 5, 4, 3]\n", None),
+    (WAYS + "fn f(%c: bool, %d: bool) -> i64[>..], i64 { block :o { return { build result 0 as $r { write $r, 5:i64 } %x = if %c -> i64 { "
+     "return { build result 0 as $s { write $s, 7:i64 } if %d { break :o } produce 6:i64 } } else { produce 4:i64 } produce %x } } "
+     "return { build result 0 as $last { write $last, 9:i64 } produce 8:i64 } }",
+     "[1, 9, 8]\n[1, 7, 6]\n[1, 5, 4]\n[1, 5, 4]\n", None),
+    # A region in one for the same array or result, which has another name, or another way to it: what the inner one
+    # has built stays if that is done, and the outer one goes on if it is not.
+    (WAYS + "fn f(%c: bool, %d: bool) -> i64[>..], i64 { return { block :b { build result 0 as $r { write $r, 5:i64 block :m { build result 0 "
+     "as $s { write $s, 7:i64 if %c { break :m } write $s, 8:i64 } break :b } write $r, 4:i64 } } produce 3:i64 } }",
+     "[1, 5, 4, 3]\n[1, 5, 4, 3]\n[1, 7, 8, 3]\n[1, 7, 8, 3]\n", None),
+    (WAYS + "fn f(%c: bool, %d: bool) -> i64[>..], i64 { return { block :b { build result 0 as $r { write $r, 5:i64 build result 0 as $s { "
+     "write $s, 7:i64 } break :b } } produce 3:i64 } }",
+     "[1, 7, 3]\n[1, 7, 3]\n[1, 7, 3]\n[1, 7, 3]\n", None),
+    ("fn main() { call f(true) !3 call f(false) !3 return }\nfn f(%c: bool) { local @a: i64[>..] build init @a as $i { write $i, 9:i64 } %r = ref "
+     "@a block :b { build assign @a as $a { write $a, 1:i64 block :m { build assign %r.* as $b { write $b, 7:i64 if %c { break :m } write $b, "
+     "8:i64 } break :b } write $a, 2:i64 } } print as $show { render $show, @a } return }",
+     "[1, 2]\n[7, 8]\n", None),
+    # An array that is a result already, and another return after that: in a loop, out of the return, in it, and not at all.
+    (WAYS + "fn f(%c: bool, %d: bool) -> i64[>..], i64 { count %i = 0:i64, 2:i64 :l { local @a: i64[>..] build init @a as $a { write $a, 3:i64 "
+     "write $a, 4:i64 } return { build result 0 as $m { move $m, @a } if %c { continue :l } if %d { return { build result 0 as $r { "
+     "write $r, 7:i64 } produce 6:i64 } } produce %i } } return { build result 0 as $last { write $last, 9:i64 } produce 8:i64 } }",
+     "[1, 9, 8]\n[1, 9, 8]\n[1, 7, 6]\n[1, 3, 4, 0]\n", None),
+    (WAYS + "fn f(%c: bool, %d: bool) -> i64[>..], i64 { block :o { local @a: i64[>..] build init @a as $a { write $a, 3:i64 write $a, 4:i64 } "
+     "if %c { return { build result 0 as $m { move $m, @a } break :o } } return { build result 0 as $n { move $n, @a } produce 1:i64 } } "
+     "return { build result 0 as $last { write $last, 9:i64 } produce 8:i64 } }",
+     "[1, 9, 8]\n[1, 9, 8]\n[1, 3, 4, 1]\n[1, 3, 4, 1]\n", None),
+    (WAYS + "fn f(%c: bool, %d: bool) -> i64[>..], i64 { local @a: i64[>..] build init @a as $a { write $a, 3:i64 write $a, 4:i64 } if %d { "
+     "return { build result 0 as $m { move $m, @a } produce 1:i64 } } return { build result 0 as $r { write $r, 5:i64 } if %c { return { "
+     "build result 0 as $s { write $s, 7:i64 } produce 6:i64 } } produce 4:i64 } }",
+     "[1, 3, 4, 1]\n[1, 7, 6]\n[1, 3, 4, 1]\n[1, 5, 4]\n", None),
+    (WAYS + "fn f(%c: bool, %d: bool) -> i64[>..], i64 { local @a: i64[>..] build init @a as $a { write $a, 3:i64 write $a, 4:i64 } return { "
+     "build result 0 as $m { move $m, @a } %x = if %c -> i64 { return { build result 0 as $r { write $r, 7:i64 } %l = len @a produce %l "
+     "} } else { produce 4:i64 } produce %x } }",
+     "[1, 7, 2]\n[1, 7, 2]\n[1, 3, 4, 4]\n[1, 3, 4, 4]\n", None),
+    (WAYS + "fn f(%c: bool, %d: bool) -> i64[>..], i64 { local @a: i64[>..] build init @a as $a { write $a, 3:i64 write $a, 4:i64 } block :o { "
+     "return { build result 0 as $r { write $r, 7:i64 } if %c { break :o } produce 4:i64 } } push @a, 5:i64 return { build result 0 as "
+     "$m { move $m, @a } produce 1:i64 } }",
+     "[1, 3, 4, 5, 1]\n[1, 3, 4, 5, 1]\n[1, 7, 4]\n[1, 7, 4]\n", None),
+    # The defers of a block that is left in a line, when the line is given up already.
+    ("print as $t { render $t, 1:i64 block :b { defer { local @c: i64[>..] build init @c as $c { write $c, 5:i64 } print as $v { render $v, @c } "
+     "} print as $u { render $u, 2:i64 break :b } } render $t, 3:i64 } return",
+     "[5]\n13\n", None),
+    # A return that can be left stays in the line around it, which is given up at its end.
+    (WAYS + "fn f(%c: bool, %d: bool) -> i64[>..], i64 { print as $t { render $t, 1:i64 block :o { return { build result 0 as $r { write $r, "
+     "5:i64 } if %c { break :o } produce 4:i64 } } render $t, 2:i64 } return { build result 0 as $last { write $last, 9:i64 } produce "
+     "8:i64 } }",
+     "12\n[1, 9, 8]\n12\n[1, 9, 8]\n[1, 5, 4]\n[1, 5, 4]\n", None),
+    # A result in the region of another one, and an array of a fixed size that is left.
+    ("fn main() { local @a: i64[>..] local @b: i64[>..] build init @a as $a { write $a, 1:i64 build init @b as $b { write $b, 2:i64 write $b, "
+     "3:i64 call f() into $a, $b !3 } } print as $show { render $show, @a render $show, @b } return }\nfn f() -> i64[>..], i64[>..] { return { "
+     "build result 0 as $r { write $r, 5:i64 build result 1 as $s { write $s, 7:i64 } write $r, 6:i64 } } }",
+     "[1, 5, 6][2, 3, 7]\n", None),
+    ("count %i = 0:i64, 2:i64 :l { local @a: i64[2] build init @a as $a { write $a, 1:i64 %z = eq %i, 0:i64 if %z { continue :l } write $a, 2:i64 "
+     "} print as $show { render $show, @a } } return",
+     "[1, 2]\n", None),
     # A return from goes through the functions between.
     ("fn main() { call f() !3 call say(9:i64) !3 return } fn f() { defer { call say(3:i64) !3 } call g() !3 unreachable } fn g() { "
      "local @a: i64[>..] build init @a as $a { defer { call say(2:i64) !3 } call h() !3 } return } fn h() { defer { call say(1:i64) !3 } "

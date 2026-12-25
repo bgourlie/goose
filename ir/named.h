@@ -176,20 +176,22 @@ struct Named {
                 if (as[id] < 0 && none_of(locals.begin(), locals.end(), [&](int other) { return as[other] == i && Together(id, other); })) as[id] = i;
     }
 
-    void Find(const Block &b, vector<int> &there) {
+    // `inside`: of a return, which may have begun to build a result. An array there is none.
+    void Find(const Block &b, vector<int> &there, bool inside = false) {
         auto before = there.size();
         for (auto &o : b.ops) {
             if (o.kind == OP_LOCAL) {
+                if (inside) continue;
                 auto id = get<StorageRef>(o.args[0]).id;
                 if (m.types[f.storage[id].type].kind != T_GROW) continue;
                 around[id] = there;
                 there.push_back(id);
                 locals.push_back(id);
-            } else if (o.kind == OP_RETURN && !o.blocks.empty()) {
-                returns.push_back({ &o, there });       // What is in it is no local for the other returns.
-            } else {
-                for (auto &inner : o.blocks) Find(inner, there);
+                continue;
             }
+            auto returns = o.kind == OP_RETURN && !o.blocks.empty();
+            if (returns) this->returns.push_back({ &o, there });
+            for (auto &inner : o.blocks) Find(inner, there, inside || returns);
         }
         there.resize(before);
     }
@@ -223,8 +225,19 @@ struct Named {
         return all;
     }
 
+    // Whether a break or continue in a return leaves that.
+    static bool Leaves(const Op &ret) {
+        set<int> inside, to;
+        auto Look = [&](auto &self, const Op &o) -> void {
+            if (o.label >= 0) (o.blocks.empty() ? to : inside).insert(o.label);
+            for (auto &b : o.blocks) for (auto &inner : b.ops) self(self, inner);
+        };
+        Look(Look, ret);
+        return !includes(inside.begin(), inside.end(), to.begin(), to.end());
+    }
+
     // Each return has to give it as this result, and not change it after that. Or it does not need
-    // it any more when the result is built.
+    // it any more when the result is built, and nothing can go on with it instead.
     bool Can(int id, int result) const {
         auto moved = false;
         optional<Reach> reach;
@@ -235,6 +248,7 @@ struct Named {
             if (at < 0) continue;
             if (!reach) reach.emplace(m, f, id);
             auto gives = Gives(ops[at]) == id;
+            if (!gives && Leaves(*r.op)) return false;
             for (auto i = (size_t)at + gives; i < ops.size(); i++) if (gives ? reach->Changes(ops[i]) : reach->Uses(ops[i])) return false;
             moved |= gives;
         }

@@ -112,7 +112,7 @@ struct Assignments : FlowWalk<uint8_t> {
             case OP_RETURN:
             case OP_RETURN_FROM:
                 if (!o.blocks.empty()) Walk(o.blocks[0]);
-                Exit(o.kind == OP_RETURN ? fn : o.callee);
+                Exit(o, o.kind == OP_RETURN ? fn : o.callee);
                 break;
             default:
                 Control(o);
@@ -120,8 +120,8 @@ struct Assignments : FlowWalk<uint8_t> {
     }
 
     // Leaves this function, to where a call of `to` was made.
-    void Exit(int to) {
-        auto left = Leave(0);
+    void Exit(const Op &o, int to) {
+        auto left = o.kind == OP_CALL ? Leave(o) : Leave(0);
         State there { left.reached, {} };
         for (auto l : f->with) there.has.push_back(left.has[l]);
         Join(exits[fn][to], there, there.has.size());
@@ -138,7 +138,7 @@ struct Assignments : FlowWalk<uint8_t> {
             at = before;
             for (size_t i = 0; i < given.size(); i++) at.has[given[i]] = Then(left.has[i], before.has[given[i]]);
             // The call that it goes back to is this one, or one of a function further out.
-            if (to == o.callee) after = at; else Exit(to);
+            if (to == o.callee) after = at; else Exit(o, to);
         }
         at = after;
     }

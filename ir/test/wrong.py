@@ -345,6 +345,8 @@ FLOW = [
     ("fn f() -> i64[>..] { return { if true { build result 0 as $r { } } build result 0 as $s { } } }", "build result 0 as $s",
      "result 0 has been built already, on some of the ways here"),
     ("return from both { produce 1:i64 }", "return from both", "result 0 of both is not built"),
+    # What is done when a call is left.
+    ("mir fn f() { local @a: i64[2] call g() free 0 left !1 { %x = load @a leave } return } fn g() { return from f }", "%x = load @a", "@a has no contents yet"),
 ]
 
 # Of MIR: where arrays have their place on a data stack, and until when.
@@ -426,8 +428,8 @@ STACKS = [
     ("mir fn f(%c: bool) { print 0 as $t { if %c { return } } return }", "return", "what is being built in $t is not given up"),
     ("mir fn f() { loop :l { print 0 as $t { break :l } } return }", "break :l", "what is being built in $t is not given up"),
     ("mir fn f() { loop :l { print 0 as $t { continue :l } } unreachable }", "continue :l", "what is being built in $t is not given up"),
-    ("fn f() { call h() !1 return } mir fn h() { print 0 as $t { call g() free 1 !1 } return } fn g() { return from f }", "call g() free 1 !1",
-     "g can be left, and what is being built in $t would not be given up"),
+    ("fn f() { call h() !1 return } mir fn h() { print 0 as $t { call g() free 1 left !1 { leave } } return } fn g() { return from f }", "leave",
+     "what is being built in $t is not given up"),
     # Whichever way it goes, it is given back.
     (f"mir fn f() {{ {A} return }}", "return", "@a is not given back"),
     (f"mir fn f() {{ {A} give @a give @a return }}", "give @a", "@a has no place on a data stack"),
@@ -458,34 +460,70 @@ STACKS = [
     ("mir fn f() cycle 1 { call g() free 0 !1 return } fn g() { call h() !1 return } fn h() { call f() !1 return }", "",
      "it can call g and be called by it, but they have not the same cycle"),
     # A call that does not come back here.
-    (f"mir fn f() {{ {A} call g() free 1 !3 give @a return }} fn g() {{ return from f }}", "call g() free 1 !3", "g can be left, and @a would not be given back"),
-    (f"mir fn f() {{ call h() free 0 !3 return }} mir fn h() {{ {A} call g() free 1 !4 give @a return }} fn g() {{ return from f }}", "call g() free 1 !4",
-     "g can be left, and @a would not be given back"),
-    ("mir fn f(%a: i64[>..]&) { build append %a.* as $a { call g() free 0 !3 } return } fn g() { return from f }", "call g() free 0 !3",
-     "g can be left, and what is being built in $a would not be given up"),
+    (f"mir fn f() {{ {A} call g() free 1 left !3 {{ leave }} give @a return }} fn g() {{ return from f }}", "leave", "@a is not given back"),
+    (f"mir fn f() {{ call h() free 0 left !3 {{ leave }} return }} mir fn h() {{ {A} call g() free 1 left !4 {{ leave }} give @a return }} fn g() {{ return from f }}", "leave",
+     "@a is not given back"),
+    ("mir fn f(%a: i64[>..]&) { build append %a.* as $a { call g() free 0 left !3 { leave } } return } fn g() { return from f }", "leave",
+     "what is being built in $a is not given up"),
     # A result stays where it is built until the return is done.
-    (f"mir fn f() -> i64[>..], i64 {{ return {{ {DONE} %n = call g() free 0 !3 produce %n }} }} {LEFT}", "%n = call g() free 0 !3", "g can be left, and result 0 would not be given up"),
-    (f"mir fn f(%c: bool) -> i64[>..], i64 {{ return {{ if %c {{ {DONE} }} else {{ {AGAIN} }} %n = call g() free 0 !3 produce %n }} }} {LEFT}", "%n = call g() free 0 !3",
-     "g can be left, and result 0 would not be given up"),
+    (f"mir fn f() -> i64[>..], i64 {{ return {{ {DONE} %n = call g() free 0 left !3 {{ leave }} produce %n }} }} {LEFT}", "leave", "result 0 is not given up"),
+    (f"mir fn f(%c: bool) -> i64[>..], i64 {{ return {{ if %c {{ {DONE} }} else {{ {AGAIN} }} %n = call g() free 0 left !3 {{ leave }} produce %n }} }} {LEFT}", "leave",
+     "result 0 is not given up"),
     (f"mir fn f(%c: bool) -> i64[>..], i64 {{ loop :l {{ return {{ {DONE} if %c {{ break :l }} produce 1:i64 }} }} exit 1:i64 }}", "break :l", "result 0 is not given up"),
     (f"mir fn f(%c: bool) -> i64[>..], i64 {{ loop :l {{ return {{ {DONE} if %c {{ continue :l }} produce 1:i64 }} }} unreachable }}", "continue :l", "result 0 is not given up"),
     (f"mir fn f(%c: bool) -> i64[>..], i64 {{ return {{ {DONE} if %c {{ return {{ {AGAIN} produce 1:i64 }} }} produce 1:i64 }} }}",
-     "return", "result 0 is not given up"),
-    (f"mir fn f(%c: bool) -> i64[>..], i64 {{ return {{ {DONE} if %c {{ return {{ %n = call g() free 0 !3 {AGAIN} exit 1:i64 }} }} exit 1:i64 }} }} {LEFT}",
-     "%n = call g() free 0 !3", "g can be left, and result 0 would not be given up"),
-    (f"mir fn f() -> i64[>..], i64 {{ return {{ build result 0 as $r {{ %n = call g() free 0 !3 }} produce 1:i64 }} }} {LEFT}", "%n = call g() free 0 !3",
-     "g can be left, and what is being built in $r would not be given up"),
+     "build result 0 as $s", "the return around it has not given up its result 0"),
+    (f"mir fn f(%c: bool) -> i64[>..], i64 {{ return {{ {DONE} if %c {{ return {{ %n = call g() free 0 left !3 {{ leave }} exit 1:i64 }} }} exit 1:i64 }} }} {LEFT}",
+     "leave", "result 0 is not given up"),
+    (f"mir fn f() -> i64[>..], i64 {{ return {{ build result 0 as $r {{ %n = call g() free 0 left !3 {{ leave }} }} produce 1:i64 }} }} {LEFT}", "leave",
+     "what is being built in $r is not given up"),
     # The same if it is there on some ways only, or is that of the return further in, or of another function.
-    (f"mir fn f(%c: bool) -> i64[>..], i64 {{ return {{ if %c {{ {DONE} }} %n = call g() free 0 !3 exit 1:i64 }} }} {LEFT}", "%n = call g() free 0 !3",
-     "g can be left, and result 0 would not be given up"),
+    (f"mir fn f(%c: bool) -> i64[>..], i64 {{ return {{ if %c {{ {DONE} }} %n = call g() free 0 left !3 {{ leave }} exit 1:i64 }} }} {LEFT}", "leave",
+     "result 0 is not given up"),
     (f"mir fn f(%c: bool) -> i64[>..], i64 {{ loop :l {{ return {{ if %c {{ {DONE} }} if %c {{ break :l }} exit 1:i64 }} }} exit 1:i64 }}", "break :l", "result 0 is not given up"),
     (f"mir fn f(%c: bool) -> i64[>..], i64 {{ return {{ loop :l {{ return {{ {AGAIN} if %c {{ break :l }} produce 1:i64 }} }} {DONE} produce 1:i64 }} }}", "break :l",
      "result 0 is not given up"),
-    (f"fn f() -> i64[>..], i64 {{ %n = call g() !2 exit 1:i64 }} mir fn g() -> i64 {{ return from f {{ {DONE} %n = call h() free 0 !3 produce %n }} }} {LEFT.replace('fn g', 'fn h')}",
-     "%n = call h() free 0 !3", "h can be left, and result 0 would not be given up"),
+    (f"fn f() -> i64[>..], i64 {{ %n = call g() !2 exit 1:i64 }} mir fn g() -> i64 {{ return from f {{ {DONE} %n = call h() free 0 left !3 {{ leave }} produce %n }} }} {LEFT.replace('fn g', 'fn h')}",
+     "leave", "result 0 is not given up"),
+    # What a call says of its being left. Only one that can be left does.
+    ("fn f() { leave }", "leave", "there is no leave in HIR"),
+    ("fn f() { call g() left !1 { exit 0:i64 } return } fn g() { return from f }", "call g() left !1", "only in MIR it says what is done when it is left"),
+    ("mir fn f() { call g() free 0 !1 return } fn g() { return from f }", "call g() free 0 !1", "g can be left, and it does not say what is done then"),
+    ("mir fn f() { call never() free 0 left !1 { leave } unreachable }", "call never() free 0 left !1", "never cannot be left"),
+    ("mir fn f() { call g() free 0 left !1 { } return } fn g() { return from f }", "call g() free 0 left !1", "its block has to end in a leave, or in what else ends a block"),
+    ("mir fn f() { leave }", "leave", "it is not the end of what is done when a call is left"),
+    ("mir fn f() { call g() free 0 left !1 { scope { leave } exit 0:i64 } return } fn g() { return from f }", "leave", "it is not the end of what is done when a call is left"),
+    # From there it goes nowhere else.
+    ("mir fn f() { loop :l { call g() free 0 left !1 { break :l } } return } fn g() { return from f }", "break :l", "it would leave the block of a call, or :l is not around it"),
+    ("mir fn f() { call g() free 0 left !1 { return } return } fn g() { return from f }", "return", "it would leave the block of a call"),
+    ("mir fn f() { call g() free 0 left !1 { call h() free 0 left !1 { leave } leave } return } fn g() { return from f } fn h() { return from f }", "call h() free 0 left !1",
+     "it calls h, in which there is a return from, while another is under way"),
+    (f"mir fn f() -> i64[>..], i64 {{ return {{ %n = call g() free 0 left !3 {{ {DONE} leave }} {AGAIN} produce %n }} }} {LEFT}", "build result 0 as $r", "the return around it is being left"),
+    (f"mir fn f() -> i64[>..], i64 {{ local @a: i64[>..] %n = call g() free 0 left !3 {{ take result 0, @a give @a leave }} exit 1:i64 }} {LEFT}", "take result 0, @a", "the function is being left"),
+    (f"mir fn f() -> i64[>..], i64 {{ {R} return {{ %n = call g() free 0 left !3 {{ keep result 0, @a leave }} give @a {DONE} produce %n }} }} {LEFT}", "keep result 0, @a", "there is no return of f around it"),
+    # What a region builds is given up once, and then there is nothing of it.
+    ("fn f() { print as $t { drop $t return } return }", "drop $t", "there is no drop in HIR"),
+    ("mir fn f() { print 0 as $t { drop $t drop $t return } return }", "drop $t", "it has been given up already"),
+    ("mir fn f() { print 0 as $t { drop $t render $t, 1:i64 return } return }", "render $t, 1:i64", "$t has been given up"),
+    ("mir fn f() { print 0 as $t { drop $t } return }", "print 0 as $t", "its end is reached, though it has been given up"),
+    ("mir fn f(%c: bool) { print 0 as $t { if %c { drop $t } } return }", "print 0 as $t", "its end is reached, though it has been given up"),
+    ("mir fn f() { print 0 as $t { } drop $t return }", "drop $t", "there is no $t here"),
+    ("mir fn f() { local @a: i64[2] build init @a as $a { drop $a return } return }", "drop $a", "it builds an array of a fixed size, which is not given up"),
+    (f"mir fn f() -> i64[>..] {{ return {{ {DONE} drop $r }} }}", "return", "result 0 has been given up"),
+    # What a region has built is not there for the one around it to give up.
+    ("mir fn f() -> i64[>..] { return { block :b { build result 0 as $r { build result 0 as $s { write $s, 1:i64 drop $r } break :b } } } }", "drop $r", "a region in it has taken its place"),
+    ("mir fn f() -> i64[>..] { return { block :b { build result 0 as $r { build result 0 as $s { write $s, 1:i64 } drop $r break :b } } } }", "drop $r", "a region in it has taken its place"),
+    ("mir fn f() { local @a: i64[>..] take 0, @a block :b { build init @a as $a { build init @a as $b { write $b, 1:i64 drop $a } break :b } } give @a return }", "drop $a",
+     "a region in it has taken its place"),
+    # A return within another builds its result in the same place.
+    ("mir fn f() -> i64[>..] { return { build result 0 as $r { return { build result 0 as $s { write $s, 1:i64 } } } } }", "build result 0 as $s", "the return around it has not given up its result 0"),
+    (f"mir fn f() -> i64[>..] {{ return {{ {DONE} return {{ build result 0 as $s {{ write $s, 1:i64 }} }} }} }}", "build result 0 as $s", "the return around it has not given up its result 0"),
+    (f"mir fn f() -> i64[>..] {{ return {{ {DONE} drop $r drop $r exit 0:i64 }} }}", "drop $r", "result 0 is not there"),
+    (f"mir fn f(%c: bool) -> i64[>..] {{ return {{ if %c {{ {DONE} }} drop $r exit 0:i64 }} }}", "drop $r", "result 0 is there only on some of the ways here"),
+    (f"mir fn f(%c: bool) -> i64[>..] {{ if %c {{ return {{ {DONE} }} }} return {{ drop $r exit 0:i64 }} }}", "drop $r", "there is no $r here"),
     # An exit out of the region itself.
     ("mir fn f(%c: bool) -> i64[>..] { loop :l { return { build result 0 as $r { if %c { break :l } } } } exit 1:i64 }", "break :l", "what is being built in $r is not given up"),
-    ("mir fn f(%c: bool) -> i64[>..] { return { build result 0 as $r { if %c { return { build result 0 as $s { } } } } } }", "return", "what is being built in $r is not given up"),
+    ("mir fn f(%c: bool) -> i64[>..] { return { build result 0 as $r { if %c { return { build result 0 as $s { } } } } } }", "build result 0 as $s", "the return around it has not given up its result 0"),
     # An array that is a result: only a local of its type can be, in a function of its own return.
     ("fn f() -> i64[>..] { local @a: i64[>..] take result 0, @a exit 0:i64 }", "take result 0, @a", "there is no take result in HIR"),
     ("fn f() -> i64[>..] { local @a: i64[>..] return { keep result 0, @a } }", "keep result 0, @a", "there is no keep result in HIR"),
@@ -529,10 +567,21 @@ STACKS = [
     (f"mir fn f() -> i64[>..] {{ scope {{ {R} }} exit 0:i64 }}", "build init @a as $a", "@a is not given back"),
     (f"mir fn f(%c: bool) -> i64[>..] {{ loop :l {{ {R} if %c {{ break :l }} return {{ keep result 0, @a }} }} exit 0:i64 }}", "break :l", "@a is not given back"),
     ("mir fn f(%c: bool) -> i64[>..], i64 { loop :l { " + R + "return { keep result 0, @a if %c { break :l } produce 1:i64 } } exit 0:i64 }", "break :l", "result 0 is not given up"),
-    (f"mir fn f() -> i64[>..], i64 {{ {R} return {{ keep result 0, @a %n = call g() free 0 !3 produce %n }} }} {LEFT}", "%n = call g() free 0 !3", "g can be left, and result 0 would not be given up"),
-    (f"mir fn f() -> i64[>..], i64 {{ {R} %n = call g() free 0 !3 return {{ keep result 0, @a produce %n }} }} {LEFT}", "%n = call g() free 0 !3", "g can be left, and @a would not be given back"),
+    (f"mir fn f() -> i64[>..], i64 {{ {R} return {{ keep result 0, @a %n = call g() free 0 left !3 {{ leave }} produce %n }} }} {LEFT}", "leave", "result 0 is not given up"),
+    (f"mir fn f() -> i64[>..], i64 {{ {R} %n = call g() free 0 left !3 {{ leave }} return {{ keep result 0, @a produce %n }} }} {LEFT}", "leave", "@a is not given back"),
     # What the block of the return is made of is given back in it.
     (f"mir fn f() -> i64[>..] {{ {A} build init @a as $a {{ }} return {{ build result 0 as $r {{ copy $r, @a }} }} }}", "return", "@a is not given back"),
+    # What comes after a call that can be left is looked at like all else. Then: given up on one of the ways only.
+    ("mir fn f() { local @a: i64[>..] take 0, @a  call g() free 1 left !1 { give @a leave } return } fn g() { return from f }", "return", "@a is not given back"),
+    ("mir fn f(%c: bool) { print 0 as $t { if %c { drop $t } drop $t return } return }", "drop $t", "it has been given up already"),
+    ("mir fn f(%c: bool) { print 0 as $t { if %c { drop $t } return } return }", "return", "what is being built in $t is not given up"),
+    ("mir fn f(%c: bool) -> i64[>..] { return { build result 0 as $r { write $r, 1:i64 } if %c { drop $r } } }", "return", "result 0 has been given up"),
+    ("mir fn f() -> i64[>..] { return { build result 0 as $r { write $r, 1:i64 } write $r, 1:i64 } }", "write $r, 1:i64", "there is no $r here"),
+    # The array that is being built may be changed again only if that is given up whichever way it gets there.
+    ("mir fn f(%c: bool) { local @a: i64[>..] take 0, @a build init @a as $i { write $i, 9:i64 } build append @a as $b { write $b, 1:i64 if %c { "
+     "drop $b } push @a, 2:i64 exit 0:i64 } unreachable }", "push @a, 2:i64", "it may change the length of an array while elements are being built behind it"),
+    ("mir fn f(%c: bool) { local @a: i64[>..] take 0, @a build init @a as $i { write $i, 9:i64 } build assign @a as $b { write $b, 1:i64 if %c { "
+     "drop $b } push @a, 2:i64 exit 0:i64 } unreachable }", "push @a, 2:i64", "it uses the array that is being assigned to"),
 ]
 
 RIGHT = [
@@ -558,11 +607,11 @@ RIGHT = [
     f"mir fn f() -> i64[>..] {{ {A} build init @a as $a {{ }} return {{ build result 0 as $r {{ copy $r, @a }} give @a }} }}",
     # A loop within the return, and exits and calls that can be left before a result is done, or where none is.
     f"mir fn f(%c: bool) -> i64[>..], i64 {{ return {{ {DONE} loop :l {{ if %c {{ break :l }} continue :l }} produce 1:i64 }} }}",
-    f"mir fn f(%c: bool) -> i64[>..], i64 {{ loop :l {{ return {{ if %c {{ break :l }} %n = call g() free 0 !3 {DONE} produce %n }} }} exit 1:i64 }} {LEFT}",
-    f"mir fn f(%c: bool) -> i64[>..], i64 {{ return {{ if %c {{ {DONE} }} else {{ %n = call g() free 0 !3 {AGAIN} }} produce 1:i64 }} }} {LEFT}",
-    f"mir fn f(%c: bool) -> i64[>..], i64 {{ return {{ if %c {{ {DONE} exit 1:i64 }} %n = call g() free 0 !3 {AGAIN} produce %n }} }} {LEFT}",
+    f"mir fn f(%c: bool) -> i64[>..], i64 {{ loop :l {{ return {{ if %c {{ break :l }} %n = call g() free 0 left !3 {{ leave }} {DONE} produce %n }} }} exit 1:i64 }} {LEFT}",
+    f"mir fn f(%c: bool) -> i64[>..], i64 {{ return {{ if %c {{ {DONE} }} else {{ %n = call g() free 0 left !3 {{ leave }} {AGAIN} }} produce 1:i64 }} }} {LEFT}",
+    f"mir fn f(%c: bool) -> i64[>..], i64 {{ return {{ if %c {{ {DONE} exit 1:i64 }} %n = call g() free 0 left !3 {{ leave }} {AGAIN} produce %n }} }} {LEFT}",
     # Another array is done by then, and no result.
-    f"mir fn f() -> i64[>..], i64 {{ return {{ scope {{ {A} build init @a as $a {{ }} give @a }} %n = call g() free 0 !3 {DONE} produce %n }} }} {LEFT}",
+    f"mir fn f() -> i64[>..], i64 {{ return {{ scope {{ {A} build init @a as $a {{ }} give @a }} %n = call g() free 0 left !3 {{ leave }} {DONE} produce %n }} }} {LEFT}",
     # One of a fixed size, when the way leads out of the region that builds it.
     f"mir fn f(%c: bool) {{ {F} build init @a as $a {{ if %c {{ give @a return }} {FILL} }} give @a return }}",
     f"mir fn f(%c: bool) {{ loop :l {{ {F} build init @a as $a {{ if %c {{ give @a continue :l }} {FILL} }} give @a }} unreachable }}",
@@ -575,9 +624,21 @@ RIGHT = [
     # A recursion, with nothing on a stack at the call.
     f"mir fn f(%c: bool) cycle 1 {{ scope {{ {A} give @a }} call f(%c) free 0 !1 {A.replace('@a', '@b')} call never() free 1 !1 unreachable }}",
     "mir fn f() cycle 4 { call g() free 0 !1 return } mir fn g() cycle 4 { call f() free 0 !1 return }",
+    # What is given up before an exit, and what the arrays can be used for then.
+    "mir fn f() { loop :l { print 0 as $t { drop $t break :l } } print 0 as $u { } return }",
+    f"mir fn f(%c: bool) {{ {A} build init @a as $a {{ }} block :b {{ build append @a as $b {{ write $b, 1:i64 if %c {{ drop $b push @a, 2:i64 break :b }} }} }} give @a return }}",
+    f"mir fn f(%c: bool) {{ {A} build init @a as $a {{ }} block :b {{ build assign @a as $b {{ write $b, 1:i64 if %c {{ drop $b push @a, 2:i64 break :b }} }} }} give @a return }}",
+    f"mir fn f(%c: bool) {{ {A} build init @a as $a {{ if %c {{ drop $a give @a return }} }} give @a return }}",
+    f"mir fn f(%c: bool) -> i64[>..] {{ return {{ {DONE} if %c {{ drop $r return {{ {AGAIN} }} }} }} }}",
+    f"mir fn f(%c: bool) -> i64[>..] {{ return {{ build result 0 as $r {{ if %c {{ drop $r return {{ {AGAIN} }} }} }} }} }}",
+    f"mir fn f() -> i64[>..], i64 {{ {A} return {{ {DONE} %n = call g() free 1 left !3 {{ drop $r give @a leave }} give @a produce %n }} }} {LEFT}",
+    f"mir fn f() -> i64[>..], i64 {{ return {{ build result 0 as $r {{ print 0 as $t {{ %n = call g() free 1 left !3 {{ drop $t drop $r scope {{ {A} give @a }} leave }} }} }} produce 1:i64 }} }} {LEFT}",
+    # If one further in has built it, there is nothing of the one around it any more, nor after that was given up.
+    "mir fn f() -> i64[>..] { loop :l { return { build result 0 as $r { build result 0 as $s { write $s, 1:i64 } drop $s break :l } } } exit 0:i64 }",
+    f"mir fn f(%c: bool) -> i64[>..] {{ return {{ block :b {{ build result 0 as $r {{ if %c {{ {AGAIN} break :b }} }} }} }} }}",
     # One within the function that gives up what was begun in it, or before anything was.
-    f"mir fn f() {{ call g() free 0 !3 {A} give @a return }} fn g() {{ return from f }}",
-    "mir fn f() { local @a: i64[2] build init @a as $a { write $a, 1:i64 write $a, 1:i64 call g() free 0 !3 } return } fn g() { return from f }",
+    f"mir fn f() {{ call g() free 0 left !3 {{ leave }} {A} give @a return }} fn g() {{ return from f }}",
+    "mir fn f() { local @a: i64[2] build init @a as $a { write $a, 1:i64 write $a, 1:i64 call g() free 0 left !3 { leave } } return } fn g() { return from f }",
     # Texts of prints, one in the other, after each other, and what is made while one is there.
     "mir fn f() { print 0 as $t { print 1 as $u { render $t, 1:i64 } render $t, 2:i64 } print 0 as $v { } return }",
     f"mir fn f() {{ {A} build init @a as $a {{ print 1 as $t {{ }} }} print 1 as $u {{ local @b: i64[>..] take 2, @b give @b render $u, @a }} give @a return }}",
@@ -688,4 +749,13 @@ RIGHT = [
     "fn f(%c: bool) { " + "".join(f"block :b{i} {{ defer {{ " for i in range(60)) + "".join(f"}} if %c {{ break :b{i} }} }}" for i in reversed(range(60)))
     + " return }",
     "".join("defer { " for _ in range(60)) + "}" * 60 + " return",
+    # What a return from builds is its own, and the result of the return around it is still there after that.
+    "mir fn f(%c: bool) -> i64[>..] { return { build result 0 as $r { write $r, 1:i64 } if %c { drop $r return from h { build result 0 as $s { "
+     "write $s, 1:i64 } } } drop $r exit 0:i64 } } fn h() -> i64[>..] { exit 0:i64 }",
+    # Where nothing was written, or it was given up, nothing is behind the array.
+    "mir fn f(%a: i64[>..]&, %c: bool) { build append %a.* as $b { if %c { write $b, 1:i64 drop $b } push %a.*, 2:i64 exit 0:i64 } unreachable }",
+    # Nobody knows there that it was given up, but it was.
+    "mir fn f(%p: i64[>..]&) { build assign %p.* as $a { if true { drop $a return } else { drop $a return } drop $a push %p.*, 1:i64 return } return }",
+    # A line that has been given up is on no stack.
+    "mir fn f() { print 0 as $t { drop $t call g() free 0 !1 return } return } fn g() { return }",
 ]

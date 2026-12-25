@@ -114,6 +114,16 @@ PROGRAMS += [
     "fn main() { var n: u64 = 18446744073709551615; exit(n); }\n",
     # A message that looks like the compiler's.
     "fn main() { abort(\"a.goose:1: error: no\"); }\n",
+    # A function in a defer that nothing ever comes to.
+    """fn f(n: i64) {
+    defer { var x = n; let r .= x; fn add() { r += 1; } add(); print(x); }
+    loop {
+        print("round");
+        assert(n > 7);
+    }
+}
+fn main() { f(1); }
+""",
 ]
 
 # The compiler's own generator gives something else for these: it has a result where the
@@ -145,4 +155,8 @@ fn main() {
     }
     print(all);
 }
+""", """fn rounds(n: i64) {
+    for i in n { var k = i; let a: i64[>..] = loop { k += 1; break [k, i, if k < 4 { continue; } else { 99 }]; }; print(a, a.len); }
+}
+fn main() { rounds(5); }
 """]

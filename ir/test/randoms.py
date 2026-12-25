@@ -279,7 +279,18 @@ class Program:
             return "[]"
         if self.chance(0.12) or count and count > 9:
             return f"[{self.value(element, d - 1)}; {self.r.randint(1, 3) if count is None else count}]"
-        return f"[{', '.join(self.value(element, d - 1) for _ in range(count or self.r.randint(1, 3)))}]"
+        return f"[{', '.join(self.piece(element, d - 1) for _ in range(count or self.r.randint(1, 3)))}]"
+
+    def piece(self, t, d):
+        """A part of something that is being built, which it may be the end of."""
+        if d >= 0 and self.chance(0.12):
+            known = [f for f in self.functions if f[1:] == (["i64"], "i64", True) and not self.deferring]
+            if t == "i64" and known and self.chance(0.6):
+                self.far = True
+                return f"{self.r.choice(known)[0]}({self.value(t, 0)})"
+            if leave := self.exit(d):
+                return f"(if {self.value('bool', d)} {{ {leave} }} else {{ {self.value(t, d)} }})"
+        return self.value(t, d)
 
     # An array may shrink if its name begins with q, or if it is a T[>..<]. There are
     # references and slices only to what is in the others.
@@ -345,13 +356,23 @@ class Program:
         options = []
         if self.breaks:
             given, loop = self.breaks[-1]
-            options.append(lambda: f"break {self.value(given, d - 1)};" if given else "break;")
+            options.append(lambda: f"break {self.broken(given, d - 1)};" if given else "break;")
             if loop:
                 options.append(lambda: "continue;")
         # A defer may not leave the block that it is in, nor call what leaves its caller.
         if self.returns and not self.deferring:
             options += [lambda: self.leaving(*self.r.choice(self.returns), d)] * 2
         return self.any(options)
+
+    def broken(self, t, d):
+        """What a break gives."""
+        if not self.plain or "[>" not in t:
+            return self.value(t, d)
+        # As in a return, the compiler does not give it up when another exit takes its place.
+        around, self.returns, self.breaks = (self.returns, self.breaks), [], []
+        text = self.value(t, d)
+        self.returns, self.breaks = around
+        return text
 
     def leaving(self, target, result, d):
         self.far = self.far or bool(target) or self.returns[-1][0] == "passed"
@@ -397,7 +418,7 @@ class Program:
         if self.chance(0.5):
             return self.within(lambda: f"(block {{ {self.giving(t, d)} }})", t, False)
         def end():
-            return f"break {self.value(t, d)};"
+            return f"break {self.broken(t, d)};"
         w = self.name("w")
         return self.within(lambda: f"({{ var {w} = 0; loop {{ {w}++; if {w} > 3 {{ {end()} }} {self.body(d, end, 1)} }} }})", t)
 
@@ -473,6 +494,12 @@ class Program:
             lines.append(f"guard {left} > 0 else {{ return{' ' + (self.returned if self.plain else self.value)(result, 1) if result else ''}; }}")
             self.functions.append((name, [f"={left} - 1", *takes], result, True))
             parameters, takes = {left: ("i64", False), **parameters}, ["small", *takes]
+        if self.plain and self.chance(0.4) and not any(a in (result or "") for a in "&:>"):
+            # One in it that ends it, for some of what it is given.
+            leaver, p = self.name("h"), self.name("p")
+            ends = f"return{' ' + self.value(result, 0) if result else ''} from {name};"
+            lines.append(f"fn {leaver}({p}: i64) -> i64 {{ if {p} & {self.r.choice([1, 3, 3])} == {self.r.randint(0, 1)} {{ {ends} }} return {p} ^ 5; }}")
+            self.functions.append((leaver, ["i64"], "i64", True))
         lines += [self.statement(d) for _ in range(self.r.randint(3, 6) if top else self.r.randint(1, 3))]
         lines.append(last)
         if result:
@@ -516,7 +543,7 @@ class Program:
 
     def show(self, d):
         known = [n for n, _ in self.variables(lambda t: True)]
-        what = [lambda: self.value("i64", d), lambda: self.value(self.type(), d), lambda: self.r.choice(known), lambda: self.view(d) if self.plain != 1 else self.value("bool", d),
+        what = [lambda: self.piece("i64", d), lambda: self.piece(self.type(), d), lambda: self.r.choice(known), lambda: self.view(d) if self.plain != 1 else self.value("bool", d),
                 lambda: self.r.choice(['" "', '"\\n"', '""', "'x'"])]
         return f"print({', '.join(self.r.choice(what)() for _ in range(self.r.randint(0, 5)))});"
 

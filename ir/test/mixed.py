@@ -5,7 +5,8 @@
 1. The programs in mixed/, with many choices of which functions come from the IR, in each way
    that GOOSE_IR has. Those have to have run, and need as many data stacks as with the old
    generator.
-2. The small programs that fail, in failures.py. What each does is known from its HIR.
+2. The small programs that fail, in failures.py, and one that the compiler's own generator
+   gets wrong, in programs/. What each does is known from its HIR.
 3. The compiler's tests, samples and benchmarks, as far as they have such a function:
    with all of them from the IR, and with none. printed.txt has their names, and those of
    mixed/, a line for each program. If one is missing, that is a failure, and new ones are
@@ -48,8 +49,10 @@ STACKS = re.compile(rb"^fn (.*): (\d+) own, (\d+) with callees$", re.M)
 # These need fewer data stacks than with the old generator, and what calls them may, too: a
 # call that is never reached is left out, and with it the function. And a large array is built
 # in its place, and not on another stack first. Of two arrays that a function returns by
-# their names, one is built where the result goes.
-FEWER = {"never.goose": ["given"], "rows.goose": ["rows"], "named.goose": ["either", "last", "chain", "next", "crossed"], "fixed.goose": ["captured"], "large.goose": ["early", "beyond", "bytes", "set", "slices", "growers", "ends"]}
+# their names, one is built where the result goes. A defer has the stacks that the
+# temporaries of the return had.
+FEWER = {"never.goose": ["given"], "rows.goose": ["rows"], "named.goose": ["either", "last", "chain", "next", "crossed"], "fixed.goose": ["captured"], "large.goose": ["early", "beyond", "bytes", "set", "slices", "growers", "ends"],
+         "exits.goose": ["large", "leaves", "lines"]}
 # Here the old generator has too few: it builds an array where the result goes that has to be
 # another one.
 MORE = HERE / "mixed" / "counts.goose"
@@ -254,7 +257,8 @@ def by_chance(args, small, seed):
         return "refused", 0, None
     named, made = functions(args, small, file)
     old, new = (stacks(args, small, file, choice) for choice in ("none", "all"))
-    if more := worse(old, new):
+    # What fails without c.h is no surprise.
+    if not (isinstance(old, str) and VOID.search(old.encode())) and (more := worse(old, new)):
         return "different", 0, f"FAIL {file} --stacks\n{more}"
     void = False
     for choice in ("none", "all", f"chance:{seed}:50", f"chance:{seed + 1}:50"):
@@ -263,7 +267,9 @@ def by_chance(args, small, seed):
         if VOID.search(got[2]) and (void or choice == "none"):
             void = True
             continue
-        if got != want and not (endless(got) and endless(want) and (got[1].startswith(want[1]) or want[1].startswith(got[1]))):
+        # The interpreter may be stopped before what is much faster has ended.
+        slow = want[0] is None and got[1].startswith(want[1])
+        if got != want and not slow and not (endless(got) and endless(want) and (got[1].startswith(want[1]) or want[1].startswith(got[1]))):
             return "different", 0, f"FAIL {file}\n" + difference(f"GOOSE_IR={choice}", got, "as HIR", want)
     return "without C from today's generator" if void else "same", sum(what == "ir" for _, what in named), None
 
@@ -366,6 +372,7 @@ def main():
             for i, text in enumerate(dict.fromkeys(PROGRAMS + OTHERWISE)):
                 files.append(small / f"failure{i}.goose")
                 files[-1].write_text(text)
+            files.append(HERE / "programs" / "drops.goose")
             first = pool.map(lambda f: written(args, small, f), OURS)
             second = pool.map(lambda f: failing(args, f), files)
             known = [f.relative_to(ROOT) for d in ("test", "samples", "bench/goose", "ir/test/mixed") for f in sorted((ROOT / d).rglob("*.goose"))]

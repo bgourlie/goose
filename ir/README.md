@@ -16,6 +16,7 @@ form, has besides. [The design](../docs/design/ir.md) says why.
 | [translate.h](translate.h) | the translator: makes HIR of a program that the type checker has accepted |
 | [from_goose.cpp](from_goose.cpp) | from a file to HIR: the compiler's parser and checker, then the translator |
 | [lower.h](lower.h) | makes [MIR](#mir) of HIR |
+| [exits.h](exits.h) | writes out [what an exit does](#what-an-exit-does), for lower.h |
 | [named.h](named.h) | which of a function's own arrays are [built where the caller wants a result](#mir), for that |
 | [main.cpp](main.cpp) | `goose-ir`, the program that works on it |
 | [c.h](c.h) | prints a function in MIR as [C](#c-from-hir), and chooses which ones |
@@ -472,9 +473,9 @@ gives up another.)
 
 * `build init` is also how a fixed-size array is made, with exactly as many
   elements as its type says. The others are for a `T[>..]`.
-* While a `build assign` is open, nothing but another such region may use P,
-  under this name or another, in a function that is called or in a defer. Nor
-  may P be handed to a call.
+* While a `build assign` is open, nothing but another such region in the same call of
+  the same function may use P, under this name or another, in a function that is called
+  or in a defer. Nor may P be handed to a call.
 * While a `build append` is open, P is an ordinary array without the new
   elements. But from the first `write` or `copy` on, or from where a `call …
   into` begins, the new elements are being built behind it. Until the region has
@@ -717,7 +718,8 @@ mir fn total(%xs: i64[:]) -> i64 !1 {
 ```
 
 All that MIR has in common with HIR means the same in both. It has no `move` and no
-`defer`, and these besides:
+`defer`, an [exit](#what-an-exit-does) may leave nothing to be done, and there are these
+operations besides:
 
 | | |
 |---|---|
@@ -726,7 +728,11 @@ All that MIR has in common with HIR means the same in both. It has no `move` and
 | `give @x` | It ends there: the top of its stack is again where it was at the `take`. Its contents are gone, if it had any. |
 | `keep result N, @x` | It ends as well, but its contents are result `N` now. Only in the block of a `return`, and not of a `return … from`. |
 | `print K as $t { … }` | The text of the line is on stack `K`, from when the region begins until it ends. The stack has nothing else on it then. Each `render` puts its text at the top. |
+| `drop $s` | What this region has built is given up: the top goes back to where the first `write` found it. If there was none yet in a `build append`, it stays where it is, since the array need not be the last one there. Nothing can be written after that, and the region can only be left. If a region in it has built the same array or result, that has taken the place of this one, and stays: a `build init` or `build assign` leaves the top at its end, and a `build result` has no `drop` of its own then. |
+| | In a `return`, `drop $r` after the end of a `build result … as $r` gives up that result. Nothing may lie behind it. |
 | `call f(%a) free N` | `f` may use the function's stacks from `N` on. Its own stack 0 is that one. |
+| `call f(%a) free N left { … }` | The block is done if a `return … from` leaves the call, and there are no results then. Each call that this can happen to has to say it, and no other may. |
+| `leave` | Ends such a block, and only there: the `return … from` goes on to the caller. If it ends in this function, it does so here. |
 | `fn f() cycle N` | Those with the same number can call each other, and so be called again before they are done. HIR can say it, too, and MIR has to. |
 
 A `T[>..]` has to have a place when it is used, and so has a `T[n]` that there is a
@@ -753,8 +759,8 @@ it from the start. For a `T[>..]` this is what the operations do besides:
 | `build init`, `build append` | The first `write` or `copy` finds the top at the end of the array, and each moves it. The array has them when the region ends: its length is then as far as the top. |
 | `build assign` | The same, once the array is empty. |
 
-If a `build init` or `build assign` takes the place of one around it, what that has built
-so far is removed first.
+If a `build init`, `build assign` or `build result` takes the place of one around it, what
+that has built so far is removed first.
 
 So a stack has only one array at a time that can get longer: that of the last `take`.
 
@@ -830,25 +836,74 @@ same `return`, so that an array can be wrong there which that changes. And it wa
 it longer or shorter where it is. Its place still belongs to the caller. The caller's
 `give` comes after the call, and goes back to where the array began.
 
+### What an exit does
+
+In HIR an exit runs defers and drops what is being built. In MIR it only goes somewhere else,
+or takes its values along. All the rest is written out in front of it, for one block after the
+other, from the innermost to the last that it leaves: what the `defer`s there do, a `give` for
+each array that has its place in the block, and a `drop` for what the block builds, or for each
+result that is there already in that of a `return`. A value that the exit takes along is
+computed before that. The same is in the block of each call that a `return … from` can leave,
+up to the end of the function.
+
+```
+mir fn among(%xs: i64[>..]&, %x: i64) -> i64 {
+    local @own: i64[>..]
+    take 0, @own
+    build init @own as $own { write $own, %x }
+    build append %xs.* as $b {
+        write $b, %x
+        %i = call find(%xs, %x) free 1 left !3 {
+            drop $b
+            push %xs.*, 0:i64       // This was a defer.
+            give @own
+            leave
+        }
+        write $b, %i
+    }
+    push %xs.*, 0:i64
+    give @own
+    return 1:i64
+}
+```
+
+[exits.h](exits.h) does that before places are given out, and so each exit gets a copy of a
+`defer` of its own. A `return` that takes the place of another, or of a region for a result,
+first gives up what these have: in `return [1], if c { return [7, 8], 9; } else { 2 };` the
+first result of the outer return is dropped before the inner one builds its own.
+
+Each copy of a `defer` has storage of its own, and roots that lead there. If a function is
+declared in the `defer`, what it says of that storage, it then says of all the copies.
+
+A `T[n]` has all its place from the start. What has been built of it needs no `drop`, and it can
+be given back within its region, if the way then leads out of there.
+
+### What is checked
+
 The verifier checks, whichever way a function goes: that what is used has its place,
 that no two have the same stack or the same result's place at the same time, even if both are
 empty, that each is given back before its block ends or is left, that a call leaves alone the stacks that
 are in use, and that a function that can be called again leaves all of them alone. An
-exit may not leave a region that builds a `T[>..]` or text, and nor may a call that a
-`return … from` can leave: what is above the array would stay there. The same is true of
-a `return` once one of its results is built, until it is done. A `T[n]` has all its
-place from the start, and can be given back while it is being built, if the way then
-leads out of there. The interpreter has the stacks as they are, with the size of
+exit may not leave a region that builds a `T[>..]` or text, or a `return` with a result that is
+done, without a `drop` of it, and nor may a call. A `return` in one that has a result already
+may only build the same one after that was dropped. The interpreter has the stacks as they are, with the size of
 everything in bytes. It checks once more that what gets longer is at the top, that a
 reference to an array is not used after its `give`, that nothing else gets the stack of a
 text, and that a function has left nothing but its result on the caller's stack. If only
 one of the two functions is in MIR, or a `return … from` brings a result, that is kept
 apart and copied.
 
-Not made into MIR so far: functions with a `defer` or a `return … from`, and those with an
-exit that gives up an array or a text that is being built, or a result. Nor those where a
-call that may not come back finds something of it on a stack, or one that may call the
-function again something on one of its own.
+Not made into MIR so far:
+
+* a `return … from` that brings a `T[>..]`,
+* a function where a call that may call it again finds something on one of its own stacks,
+* an array whose region goes on after another one for the same array, in it, was given up: that
+  has removed what the first had built. Likewise a `return` that goes on after one in it was,
+* a `return` in a region that still writes to that (no program does),
+* a function that leaves a `return`, where it depends on the way whether a result of it is
+  done, and
+* one with so many exits that there would be more than 200,000 operations, or with more than
+  1,000 blocks in each other once each exit has its copy of the `defer`s.
 
 ## C from HIR
 
@@ -871,21 +926,22 @@ with their calls, control flow and captured variables. Not if
 * it is not made into [MIR](#mir),
 * an array of more than 4,096 bytes is a parameter or a result, or is copied as a whole,
 * a `return … from` in another function can give it a result that is a `T[>..]`,
+* such a `return … from` can leave a call in it, and it has more to do then than to give back
+  what is on its own stacks: the result is on the stack of what would have to be dropped,
 * it needs a copy that the program does not ask for: what `xs.append` gets from an `if`
   or a block is built elsewhere first,
 * a call in it builds a result into a `T[n]`,
-* it is a `simd fn`, or is handed a reusable array,
+* it is a `simd fn`, or is handed a reusable array, or
 * it has a type like `T[>..]&[2]` in it, and the program also has a `T[>..<]` of the same
-  elements: with that, it would be one type in HIR and two in C, or
-* it builds an array while the same one is being built around that.
+  elements: with that, it would be one type in HIR and two in C.
 
 What a function has to keep to so that both kinds can call each other is asked of the
 compiler's generator, and not said twice: the signature, the order of the captured
 variables, which data stacks a call hands on, and what follows a call that a
 `return … from` can leave. No function needs more data stacks from the IR than from the
 other one, unless that builds an array where a result goes which is copied here: because it
-should be, or until step 9 of the plan, because a later call in the same `return` is handed
-the array and could change it. How long a result is, the callee says, and the top of its stack
+should be, or until step 9 of the plan, because a later call in the same `return` or in a
+`defer` could change it. How long a result is, the callee says, and the top of its stack
 is set by that: a function of the other generator can return with the top elsewhere, if it
 changes the array after that result has been evaluated. What an operation does is in c.h, mostly by one of the
 functions of [the runtime](../src/runtime/runtime.h).

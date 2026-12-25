@@ -149,6 +149,7 @@ using Operand = variant<Val, Place, StorageRef, SinkRef, Text>;
     X(WRITE,         "write",          "$v",    '0', "") \
     X(COPY,          "copy",           "$a",    '0', "") \
     X(MOVE,          "move",           "$p",    '0', "H") \
+    X(DROP,          "drop",           "$",     '0', "M") \
     X(PRINT,         "print",          "",      '0', "R") \
     X(RENDER,        "render",         "$x",    '0', "") \
     /* Control. */ \
@@ -166,6 +167,7 @@ using Operand = variant<Val, Place, StorageRef, SinkRef, Text>;
     X(CONTINUE,      "continue",       "",      '0', "SE") \
     X(RETURN,        "return",         "",      '0', "SE") \
     X(RETURN_FROM,   "return from",    "",      '0', "SE") \
+    X(LEAVE,         "leave",          "",      '0', "ME") \
     X(ABORT,         "abort",          "s",     '0', "E") \
     X(EXIT,          "exit",           "v",     '0', "E") \
     X(UNREACHABLE,   "unreachable",    "",      '0', "E")
@@ -219,6 +221,8 @@ struct Op {
     int label = -1;             // block and loops: its name, or -1. break, continue: its target.
     int callee = -1;            // call: Module::functions. return from: the function it leaves.
 };
+
+inline bool Loops(const Op &o) { return o.kind == OP_LOOP || o.kind == OP_COUNT || o.kind == OP_FOR || o.kind == OP_FOR_REF; }
 
 // ---- Functions and modules --------------------------------------------------
 

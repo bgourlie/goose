@@ -343,11 +343,22 @@ static const struct { const char *message, *text; } unverified[] = {
       "local @b: i64[>..] take result 0, @b local @c: i64[>..] take result 0, @c build init @c as $c { } return { keep result 0, @c give @b }" },
     { "@b has its place on this stack", "local @a: i64[>..] take 0, @a build init @a as $a { call h() into $a free 1 } give @a return } mir fn h() -> i64[>..] { "
       "local @b: i64[>..] take result 0, @b return { build result 0 as $r { } give @b }" },
-    // Of an array that it hands over, too, and what is left of a result that a `return from` replaces.
+    // Of an array that it hands over, too.
     { "take result 0, @c: @b has its place on this stack", "local @a: i64[>..] take 0, @a build init @a as $a { call h() into $a free 1 } give @a return } mir fn h() -> i64[>..] { "
       "local @b: i64[>..] take result 0, @b build init @b as $b { } call k() with @b free 0 local @c: i64[>..] take result 0, @c build init @c as $c { } return { keep result 0, @c give @b } } fn k() with own @x: i64[>..] { return" },
-    { "something lies below result 0 on its stack", "local @a: i64[>..] take 0, @a build init @a as $a { call h() into $a free 1 } give @a return } mir fn h() -> i64[>..] { "
-      "return { build result 0 as $r { write $r, 1:i64 call k() free 0 } } } fn k() { return from h { build result 0 as $r { write $r, 2:i64 } }" },
+    // What was built has to go before it is left, whether a region around the call builds it, or one that has ended.
+    { "build result 0 as $r: what it has built is not given up", "local @a: i64[>..] take 0, @a build init @a as $a { call h() into $a free 1 } give @a return } mir fn h() -> i64[>..] { "
+      "return { build result 0 as $r { write $r, 1:i64 call k() free 0 left { leave } } } } fn k() { return from h { build result 0 as $r { write $r, 2:i64 } }" },
+    { "result 0 is not given up", "local @a: i64[>..] take 0, @a build init @a as $a { call h() into $a free 1 } give @a return } mir fn h() -> i64[>..] { "
+      "return { build result 0 as $r { write $r, 1:i64 } call k() free 0 left { leave } } } fn k() { return from h { build result 0 as $r { write $r, 2:i64 } }" },
+    { "drop $r: there is nothing to give up", "local @a: i64[>..] take 0, @a build init @a as $a { call h() into $a free 1 } give @a return } mir fn h() -> i64[>..] { "
+      "return { build result 0 as $r { write $r, 1:i64 } drop $r drop $r exit 0:i64 }" },
+    { "drop $r: something lies behind result 0", "local @a: i64[>..] take 0, @a build init @a as $a { call h() into $a free 1 } give @a return } mir fn h() -> i64[>..] { "
+      "local @b: i64[>..] return { build result 0 as $r { write $r, 1:i64 } take result 0, @b build init @b as $b { write $b, 1:i64 } drop $r exit 0:i64 }" },
+    { "result 0 is not there", "local @a: i64[>..] take 0, @a build init @a as $a { call h() into $a free 1 } give @a return } mir fn h() -> i64[>..] { "
+      "return { build result 0 as $r { write $r, 1:i64 } drop $r }" },
+    { "it goes on after a call that was left", "call h() free 0 return } mir fn h() { call k() free 0 left { } return } fn k() { return from h" },
+    { "nothing is being left", "leave" },
     { "@a has no place on a stack", "local @a: i64[>..] build init @a as $a { } return" },
     { "@a has no place on a stack", "local @a: i64[>..] give @a return" },
     { "@a has no place on a stack", "local @a: i64[2] build init @a as $a { write $a, 1:i64 write $a, 1:i64 } give @a return" },
@@ -356,18 +367,19 @@ static const struct { const char *message, *text; } unverified[] = {
     { "@a has its place on this stack", "local @a: i64[>..] take 2, @a call g() free 1 give @a return" },
     { "@a has its place already", "local @a: i64[>..] take 0, @a take 1, @a return" },
     { "@a is still being built", "local @a: i64[>..] take 0, @a build init @a as $a { give @a } return" },
-    { "elements are being built behind @a", "local @a: i64[>..] take 0, @a build init @a as $a { write $a, 1:i64 } "
-      "block :b { build append @a as $b { write $b, 2:i64 break :b } } push @a, 3:i64 give @a return" },
-    { "elements are being built behind @a", "local @a: i64[>..] take 0, @a build init @a as $a { write $a, 1:i64 } "
+    // An exit gives up what was built only if it says so, and then only once.
+    { "build append @a as $b: what it has built is not given up", "local @a: i64[>..] take 0, @a build init @a as $a { write $a, 1:i64 } "
       "block :b { build append @a as $b { write $b, 2:i64 break :b } } give @a return" },
-    { "elements are being built behind @a", "local @a: i64[>..] take 0, @a build init @a as $a { write $a, 1:i64 } "
-      "build append @a as $b { block :c { build append @a as $c { write $c, 2:i64 break :c } } write $b, 3:i64 } exit 0:i64" },
+    { "print 0 as $t: what it has built is not given up", "block :b { print 0 as $t { break :b } } return" },
+    { "it has been given up already", "block :b { print 0 as $t { drop $t drop $t break :b } } return" },
+    { "what it builds has been given up", "local @a: i64[>..] take 0, @a build init @a as $a { drop $a write $a, 1:i64 } give @a return" },
+    { "its end is reached, though it has been given up", "local @a: i64[>..] take 0, @a build init @a as $a { drop $a } give @a return" },
+    { "an array of a fixed size is not given up", "local @a: i64[2] block :b { build init @a as $a { drop $a break :b } } return" },
     // The text of a print has a stack to itself, even while there is none of it yet.
     { "@a has its place on this stack", "local @a: i64[>..] take 0, @a print 0 as $t { } give @a return" },
     { "a line of text is on this stack", "print 0 as $t { local @a: i64[>..] take 0, @a give @a } return" },
     { "a line of text is on this stack", "print 0 as $t { print 0 as $u { } } return" },
     { "a line of text is on this stack", "print 1 as $t { call g() free 0 } return" },
-    { "a line of text is on this stack", "block :b { print 0 as $t { break :b } } print 0 as $u { } return" },
     { "@a has no contents yet", "local @a: i64[2] take 0, @a build init @a as $a { write $a, 1:i64 write $a, 1:i64 } give @a %x = load @a return" },
 };
 
@@ -412,14 +424,17 @@ static int Known() {
     in.steps = 1000;
     if (auto end = in.Run(); end.how != Outcome::STOPPED) { failed++; printf("FAIL an endless loop is not stopped\n"); }
     // Values and storage that a pass has left behind may have a type, and roots, that there are not.
-    auto left = ReadModule("module debug fn main() { return }");
+    auto left = ReadModule("module debug fn main() { return } fn f() { return }");
     left.functions[0].values.push_back({ "old", 9999, { { Root::IN, 99 } }, Value::EXACT });
     left.functions[0].storage.push_back({ "old", 9999, L_LOCAL, { { Root::IN, 99 } }, { { Root::IN, 99 } } });
     if (auto end = Interpreter { left, [](const string &) {} }.Run(); !Said(left).empty() || end.how != Outcome::ENDED) { failed++; printf("FAIL a value left behind\n"); }
+    left.functions[1].values.push_back({ "older", 9999, { { Root::IN, 99, 0, 0 } }, Value::NOTHING });
+    Lower(left);
+    if (!Said(left).empty()) { failed++; printf("FAIL a value left behind, in MIR\n"); }
     auto leads = ReadModule(leading);
     for (auto &d : missing)
         if (auto s = Watched(leads, d.make, INT64_MAX); s != d.message) { failed++; printf("FAIL damage\n     expected: %s\n     got: %s\n", d.message, s.c_str()); }
-    printf("%d passed, %d failed\n", (int)(size(damages) + size(missing) + size(unverified)) + 2 - failed, failed);
+    printf("%d passed, %d failed\n", (int)(size(damages) + size(missing) + size(unverified)) + 3 - failed, failed);
     return failed ? 1 : 0;
 }
 

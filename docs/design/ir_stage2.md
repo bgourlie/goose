@@ -5,7 +5,7 @@ the work goes, what each has to show, and when to stop. Each step still gets a s
 of its own before it is built. If one finds that this plan has to change, it is changed
 here in the same commit.
 
-**Where it is:** steps 1 to 7 are done, and 8 is next.
+**Where it is:** steps 1 to 7 are done, and the first half of 8.
 
 ## 1. What it is for
 
@@ -50,7 +50,8 @@ functions in them, 2,469 are covered. About that many come within reach step by 
 | `defer`, `return … from`, and exits while something is built | 2,468 | 647 | 8 |
 
 Step 2 came to 770, in 362 programs, step 3 to 1,578, in 506, step 4 to 1,844, in 555,
-step 5 to 1,884, in 558, step 6 to 2,260, in 634, and step 7 to 2,346, in 640.
+step 5 to 1,884, in 558, step 6 to 2,260, in 634, step 7 to 2,346, in 640, and the first half of
+step 8 to 2,421, in 645.
 
 In `bench/goose` it is 31 of 170 functions, and 4 of 32 programs as a whole. That is
 still too little to judge speed.
@@ -94,7 +95,8 @@ operation that is in both means the same in both.
 
 **6. What a step cannot do right yet, it leaves to today's generator**, with the reason,
 and these are counted. A copy that the spec does not allow is not right either, even if
-the program prints the same. So the C is right after every step.
+the program prints the same. So the C is right after every step. There is one exception, for
+[results that wait](#an-exit-whose-value-lies-behind-what-it-gives-up) until an exit is done.
 
 **7. Simple C first.** Each value is computed into a C variable, declared at the start of
 the function. Values that are not needed at the same time share one, or a recursion would
@@ -162,20 +164,24 @@ Only for what HIR covers. What there is of it so far is described in
   regions what they do to the top and when. They are not taken apart into writing at the top,
   moving it and changing the length, as was planned first: nothing needs these parts by
   themselves so far, and a `push` that is whole can be recognized as one. An exit that
-  gives up what is being built does need to set the top back by itself. That comes with
-  step 8.
+  gives up what is being built does need to set the top back by itself: that is `drop`.
 * **What a region is building** lies behind the array, and is not counted in its length
   until the end. A call into a region writes at the top as it is then, and gives its count
   apart. The count is what holds, and the top is set by it: a function of today's generator
   can return with the top elsewhere, if the array changes after that result. To give a region
-  up is to set the top back to where the region began to write. That is not where it was
-  entered, since an array that is appended to can change before the first write.
+  up is to set the top to the end of what the array has. For a new content that is nothing, or
+  what another region for the same array has built, which has ended. For an append it is where
+  the region began to write, and if it has not, the top stays where it is. That is not where
+  it was entered, since an array that is appended to can change before the first write. Nor is it always
+  the array's end: something of another function can lie behind that, if nothing was written.
 * **What an exit does, in order.** It completes its value. Then, for each block that it
-  leaves, from the innermost out, it runs the defers, gives up what was being built and
-  gives back the room. At the very end the value goes to where it belongs. All of it is
-  written out at every exit.
+  leaves, from the innermost out, it runs the defers, gives back the room, and gives up what
+  was being built, and the results that a return has already. At the very end the value goes to
+  where it belongs. All of it is written out at every exit, with the defers, so that the exit
+  itself only goes.
 * **How a long return crosses functions.** After a call that one can pass through there
-  is a test: go on, leave as well, or stop here and take the results.
+  is a test: go on, leave as well, or stop here and take the results. What there is to do if
+  it leaves is in a block of the call.
 
 Control flow stays structured: `if`, loops, and blocks that can be left.
 
@@ -207,18 +213,41 @@ fn build(n: i64) -> i64[>..] { var out: i64[>..] = [10, 20]; fill(out, n); retur
 `xs`, the next has to see that, and `[9, 9]` may not change. Today's generator gets this
 wrong.
 
-The proposal needs no copy besides the one that the spec has
-([§7.3](../goose_spec.md#73-return-values-and-result-placement)): **the emptied array goes
-on behind the value.** Its start becomes the end of the value, and its length 0, so that it
-can grow there. The value has its start and its length noted. Where the return ends, it is moved
-down by these, and not by where the top is then. The array itself always ends with
-the exit, since it is a local that was to become the same result.
+It is not only assignments. A defer that pushes to `out` writes over the `[9, 9]`, too, and
+so does one that makes `out` shorter first.
 
-Two things have to be shown before this is built: that this last sentence is always so,
-and that nothing relies on the start of an array staying where it is. The first is argued here
-for long returns only. A `break` that carries a value has to be looked at by itself. If the
-function where the return ends comes from today's generator, `fill` has to as well, since
-that one goes by the top.
+**What was planned first does not work:** to let the emptied array go on behind the value,
+with a new start. `out` has another name in each function that has a reference to it, but the
+start is in one place, so that would do. But it need not be a named result. An array that
+a caller of `build` appends to can be on the same stack, has contents, and is not over when the
+exit is.
+
+So **a result waits elsewhere where something could get in its way.** For each `return … from`
+that brings an array:
+
+1. If something may change an array that lies where the result goes, from where the first
+   result is begun until all that the exit has to do in this function is done, the results are built on
+   free stacks of the function's own, one for each. They are copied to where they go at the end.
+   Such an array is any that the function has not made itself on a stack of its own, and a
+   call that is handed one, or something that can lead to one, may change it.
+2. In a function that the return passes through, the same is asked of what is done there: of
+   the block of the call. If so, the result waits on a stack of that function until then.
+3. Otherwise the results are built where they go, and nothing is copied but what the spec
+   has ([§7.3](../goose_spec.md#73-return-values-and-result-placement)): at the end of each
+   function they are moved down to where the top is then.
+
+The first two make a copy that would not be needed if the array lies on another stack after
+all, which a function cannot tell. That is the exception to decision 6. One stack for the
+whole way would need one copy at most. It needs functions that know of it on the whole way, and
+so it has to wait until today's generator is not among them.
+
+**If the functions come from both generators, a program can go wrong that is right with either.**
+In `build`, let there be two arrays that are returned by their names, each by another `return`.
+Today's generator builds none of them where the result goes, but the IR can do that with one. If
+`fill` comes from today's generator then, its defer pushes over the `[9, 9]`. The same can happen
+in a function that only gives on the result of another, since that is built in the same place. So the
+IR may name a result in a function that a `return … from` brings an array to or through only if
+today's generator names the same array for it, or if all functions on the way come from the IR.
 
 ## 6. Steps
 
@@ -295,8 +324,11 @@ with HIR, and not with today's C.
 *Done when* examples with the expected place and number of copies pass.
 
 **8. Exits.**
-Defers, regions that are left early, and `return … from`. All of it goes through one
-description of what an exit does. The case above is proved first, and built only then.
+In two commits. The first has defers, regions and returns that are given up, and `return …
+from` with results that are only values, all of it through one description of what an exit does.
+Another function's array can pass through a function then only if there is nothing to do but
+to give back that function's own arrays. The second has arrays as results of a `return … from`, as
+section 5 says.
 *Done when* `storage/resizable_assign_return_from_result` passes, and the interpreter
 shows that the array and the value really were on the same stack. Also variants with two
 defers in different functions, a push that the next one reads, a destination on another

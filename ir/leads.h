@@ -302,7 +302,7 @@ struct LeadsTo : FlowWalk<Places> {
                 // They are complete before any defer runs.
                 vector<Places> results { at.has.begin() + size, at.has.end() };
                 at.has.resize(size);
-                if (at.reached) Exit(to, results);
+                if (at.reached) Exit(o, to, results);
                 break;
             }
             case OP_PRODUCE: {
@@ -351,8 +351,8 @@ struct LeadsTo : FlowWalk<Places> {
     }
 
     // Leaves this function, to where a call of `to` was made.
-    void Exit(int to, const vector<Places> &results) {
-        auto left = Leave(0);
+    void Exit(const Op &o, int to, const vector<Places> &results) {
+        auto left = o.kind == OP_CALL ? Leave(o) : Leave(0);
         State there { left.reached, {} };
         auto Add = [&](int i) { there.has.push_back(i < 0 ? Places {} : left.has[i]); };
         for (auto l : f->with) Add(k->names[l + 1].in);
@@ -420,7 +420,7 @@ struct LeadsTo : FlowWalk<Places> {
             while (next != left.has.end()) results.push_back(Here(*next++));
             // The call that it goes back to is this one, or one of a function further out.
             if (to != o.callee) {
-                Exit(to, results);
+                Exit(o, to, results);
                 continue;
             }
             auto value = o.results.begin();
