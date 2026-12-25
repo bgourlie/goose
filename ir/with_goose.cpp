@@ -19,6 +19,7 @@ namespace goose::hir {
 #include "lower.h"
 #include "translate.h"
 #include "inplace.h"
+#include "fold.h"
 #include "c.h"
 
 namespace goose::hir {

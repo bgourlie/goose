@@ -5,7 +5,8 @@ the work goes, what each has to show, and when to stop. Each step still gets a s
 of its own before it is built. If one finds that this plan has to change, it is changed
 here in the same commit.
 
-**Where it is:** steps 1 to 8b are done. Step 9 is not needed, as was measured.
+**Where it is:** done. Step 9 was not needed, as was measured. [Section 10](#10-what-stage-2-cost-and-found)
+says what it cost, what came out, and what to do next.
 
 ## 1. What it is for
 
@@ -101,7 +102,7 @@ the program prints the same. So the C is right after every step. There is one ex
 **7. Simple C first.** Each value is computed into a C variable, declared at the start of
 the function. Values that are not needed at the same time share one, or a recursion would
 not get as deep as today. Keeping a stack's top in a variable across a loop is not part of
-stage 2, and folding values into expressions only if step 10 shows a need.
+stage 2, and folding values into expressions only if step 10 shows a need. (It did, for TinyCC.)
 
 **8. A `defer` may not use long returns at all, in HIR too.** The spec forbids it, also
 in what the body calls ([§6.6](../goose_spec.md#66-defer)), and one variable in the
@@ -380,7 +381,7 @@ result is written to where it is stored. The C has about as many copies as today
 That the interpreter knows nothing of it is an advantage for the tests.
 *Done when* recursions with such arrays get as deep as today, and the tests count the copies.
 Of eight that were measured, one that does next to nothing else gets a quarter less deep:
-not for a copy, but since each value has a variable of its own, which is for step 10.
+not for a copy, but since each value has a variable of its own. Step 10 changes that.
 
 What is left out, until there are more functions that need it:
 
@@ -435,21 +436,11 @@ there is a program that needs it one day:
   from the IR all the same.
 
 **10. Measure and decide.**
-The C is compared with that of today's generator from the same tree: speed with clang and
-TinyCC, size, the time that the compiler takes, and how deep a recursion can get. If TinyCC
-shows a real loss in any of these, values are folded into expressions, by all the rules of
-[ir.md, Appendix B](ir.md#appendix-b-folding-temporaries-into-c). Today's generator also
-makes loops faster by itself, without the optimizer: it keeps the top and the length of an
-array that gets longer in C variables, fills arrays with `memset`, and divides by a magic
-number where the divisor stays the same. The C from the IR has none of that, so it is
-measured what that costs. The worst found so far is a loop that pushes bytes, or fills an
-array with them: that takes up to 40 times as long with clang and gcc, since a store through
-a `uint8_t *` could change the top itself, and so the top is loaded and stored for each
-byte. With `i64` nothing is lost. What stage 2 cost and found is written down, with a
-recommendation for stage 3.
-
-After step 6 stage 3 could begin, if there is reason to: the optimization would have
-functions and whole programs to work on.
+The C is compared with that of today's generator from the same tree: speed with clang, gcc and
+TinyCC, size, the time that the compiler takes, and how deep a recursion can get. Where TinyCC
+showed a real loss, values are folded into expressions, by the rules of
+[ir.md, Appendix B](ir.md#appendix-b-folding-temporaries-into-c). What came out is in
+[section 10](#10-what-stage-2-cost-and-found).
 
 ## 7. How each step is tested
 
@@ -504,7 +495,136 @@ together. After step 4 is a natural point to look at the whole again.
 * Structs, globals, floats and all else that HIR does not have. They come in stage 4.
 * Inlining, BCE and any other optimization on HIR. That is stage 3 and later, and so are
   positions within inlined calls, and checks that were removed.
-* Tops kept in variables across a loop. So loops that push will be slower than today's,
-  and step 10 has to say by how much.
+* Tops kept in variables across a loop. So loops that push are slower than today's: with bytes by
+  20 to 30% with clang and gcc, and with TinyCC by 10%, whatever they push
+  ([section 10](#10-what-stage-2-cost-and-found)).
 * `-g`: with debug information, all functions come from today's generator.
 * A switch in `goose` itself. That is decided after stage 3.
+
+## 10. What stage 2 cost and found
+
+### The C
+
+[measure.py](../../ir/test/measure.py) gives most of these numbers. The size of the programs in
+`bench/` and the compiler's own time were measured apart. All compare C from the IR, in every
+function that has it, with `GOOSE_IR=none`. So both are without the optimizer, and with all bounds
+checks.
+
+**Speed.** The time of the IR's C over the time of today's, so less than 1 is faster (Ryzen, best of
+up to 5 runs each):
+
+| [speed/](../../ir/test/speed) | clang `-O2` | gcc `-O2` | TinyCC | |
+|---|---:|---:|---:|---|
+| `by_value` | 1.04 | 1.00 | 1.05 | arrays of a fixed size as parameters |
+| `calls` | 1.04 | 1.01 | 1.00 | small functions, called often |
+| `divide` | 1.00 | 1.00 | 1.00 | division, by what a loop does not change |
+| `leaving` | 1.73 | 1.28 | 1.02 | `return … from` with an array, past `defer` |
+| `matrix` | 0.99 | 1.00 | 0.89 | arrays in arrays |
+| `named` | 0.76 | 1.02 | 1.08 | named results |
+| `printing` | 1.03 | 0.99 | 1.01 | `print` |
+| `push_bytes` | 1.29 | 1.20 | 1.10 | bytes, pushed one by one |
+| `push_ints` | 1.03 | 1.00 | 1.10 | numbers, pushed one by one |
+| `sieve` | 1.00 | 1.03 | 1.04 | an array of `bool`, filled and read |
+| `sort` | 0.98 | 0.99 | 1.00 | slices, read and written |
+| `values` | 1.00 | 1.00 | 1.06 | values from `if`, `match` and blocks |
+
+TinyCC's times include compiling. Before values stood where they are used, six of the twelve took 1.16
+to 1.88 times as long with it, and `sieve` 1.21 with clang and 1.49 with gcc.
+
+These programs do little else than what they measure. In `bench/`, 35 programs have functions from the
+IR and run long enough. All of them take between 0.94 and 1.03 times as long with clang.
+
+**Size.** The functions that differ, 4,199 in 711 programs, have 0.92 times as much C. Of the 82
+programs in `bench/` with functions from the IR, the machine code is the same size to 0.1%, with clang
+and gcc. The programs in `test/speed` and `test/mixed`, which are there to have unusual functions, have
+1.21 times as much with clang and 1.07 with gcc.
+
+**The compiler** spends 7% of its own time on the IR: half a millisecond of 7 for a program, on average,
+most of it for HIR and MIR. That is without the C compiler.
+
+**Recursions** get at least as deep as with today's C, in all of the eleven kinds that are measured,
+and up to twice as deep.
+
+### What was found
+
+* **The two generators fit together**, function by function, with everything on the data stacks.
+  What both have to keep to ([section 4](#4-what-both-generators-have-to-keep-to)) got longer, but
+  it is asked of today's generator and not said twice. The one thing that could not be shared is
+  where the arrays are that a `return … from` brings. So functions that are tied by one come from
+  the same generator.
+* **MIR had to say less than planned.** What an array does to its stack stays one operation
+  (`push`, `append`, a `return` with its results), and c.h prints it. Written out into steps, it
+  would have been harder to check, and nothing uses the steps yet. Native code will need them.
+* **None of the reasons to stop came up.** What a program means, c.h takes from MIR alone, and MIR
+  means the same before and after each step. c.h asks the tree for what decision 4 and section 4
+  name, and for one thing more: whether a function has a `chunk`. Today's generator overlooks that
+  such a function can write to its array parameter. That goes when the mistake goes.
+* **Five mistakes of today's generator**, on top of those from stage 1. The worst: a `defer` that
+  changes an array while a `return … from` brings another one on the same stack gives wrong
+  elements, and a function that writes to its array parameter through `chunk` changes the caller's
+  variable. In the programs that show them, the C from the IR does what the spec says.
+* **The interpreter was worth its price.** Most mistakes in the lowering and in c.h showed
+  as a difference to it before the step was finished, in a random program or in one that a
+  reviewer wrote for that. With two generators alone, nobody could have said which one is right.
+
+### What it cost
+
+* About 4,700 lines: 1,500 to print C, 1,000 to make MIR, 1,700 that the verifier, the interpreter
+  and the translator grew by, and the rest for `goose-with-ir` and `goose-ir`. On top of that, 7,000
+  lines of tests and their programs.
+* `src/` is unchanged. Four places in three of its files are patched in the build.
+* **What upkeep costs is still not known.** Master has not moved since the branch was made, so
+  there has been nothing to merge. The first merge after a change to `codegen*.h` will show it.
+
+### What to do next
+
+Of the 7,888 functions that step 9 counted, this many need nothing that HIR lacks, if one thing
+after the other is added, always the one that brings the most functions. This goes by all that a
+function mentions, not only by what is in the way first. A program counts if that is so of all
+its functions:
+
+| With | Functions | In `samples/` and `bench/goose` | Whole programs |
+|---|---:|---:|---:|
+| what there is | 2,489 | 150 of 739 | 126 of 1,131 |
+| structs of a fixed size | 3,351 | 209 | 183 |
+| floats | 3,919 | 287 | 213 |
+| globals that are no constants | 4,433 | 401 | 286 |
+| the other builtins, `str` and `format` among them | 4,817 | 443 | 351 |
+| enums of a fixed size | 5,195 | | 396 |
+| other structs | 5,576 | | 479 |
+| `T[]` | 5,984 | | 554 |
+| `T[..k]`, optionals and relative references | 7,022 | | 796 |
+
+By itself, a struct of a fixed size is in 2,887 of them, a global in 1,218 and a float in 1,083.
+
+Recommended, in this order:
+
+1. **Structs of a fixed size.** More functions need them than anything else, and they are
+   the first real test of places with fields, of roots in a field, and of what
+   [the analysis of references](../../ir/README.md#where-references-lead) is good for. Floats are
+   little work, since no analysis and no rule about storage has to know them, and bring the most
+   after structs. So they can go with them.
+2. **Look at it again**, with the programs in `bench/goose` in which time is spent. The table only
+   counts functions. If those that take the time still lack something, that comes next. By the table,
+   it would be globals.
+3. **Inlining functions that are called once**, stage 3 as planned. By hand it brought nothing with
+   clang and gcc, which do it themselves, and 1.5 to 2.5 times the speed with TinyCC, in programs
+   that spend their time in such calls. It is the first pass that changes HIR, and so the first
+   test of whether that is safe. That is reason enough to do it before HIR covers everything.
+
+So stage 3 and the first part of stage 4 change places. That inlining is worth less with clang does
+not speak against the IR: C compilers inline well, and native code will not have one to do it.
+
+Not recommended: more speed in the C for single cases, unless a real program shows a loss, and
+moving BCE now. Nothing here has measured which checks cost time, and in which functions.
+
+**What is slower and stays so:**
+
+* *Loops that push bytes, if they do more than fill an array with one value.* Today's generator
+  keeps the top of the stack in a variable during the loop, and the IR stores it each time. 120 of
+  3,657 functions that were looked at push or write a byte in a loop. With numbers it makes next to
+  no difference with clang and gcc. A pass in MIR could do it.
+* *`return … from` with an array, past a `defer`.* The array is set aside. That is about a nanosecond
+  for each call in `speed/leaving.goose`, with a few elements, and more with a long array
+  ([section 5](#an-exit-whose-value-lies-behind-what-it-gives-up)). Today's C does not do it, and is
+  wrong if the `defer` pushes to the same stack.

@@ -64,6 +64,10 @@ COPIES = {"sliced": 1, "makes": 1, "args": 15, "gives": 1, "results": 21, "turns
 ROOM = 65
 # With one half of these from the other generator: those that compare, and then those that hand over.
 HALVES = {"identity.goose": ["main,same_as,same_after", "same,as_given,itself,small,members,slices"]}
+# How many variables the functions of folded.goose have, apart from their parameters, and how many arrays in it are filled by `memset`.
+VARIABLES = {"memset": 11, "plain": 1, "chain": 1, "stores": 3, "hands": 5, "down": 3, "wraps": 11, "sizes": 2, "kinds": 2, "takers": 7, "rest": 1, "squared": 1, "stored": 4, "three": 1,
+             "element": 4, "pushed": 3, "called": 4, "bump": 1, "branch": 5, "matched": 4, "deferred": 2, "swapped": 7, "turn": 0, "around": 5, "limit": 2, "views": 3,
+             "shorter": 5, "shortened": 5, "total": 4, "follows": 6, "appended": 4, "filled": 46, "more": 18, "between": 1, "another": 2, "several": 13, "given": 8, "part": 4}
 # Two of these can tell that two parameters are one array, and two write to what they are handed.
 WITHOUT = [('return x.index_of(y[3], "in another array");', b"in another array"), ('return x.range_index(y[3..5], "in another array");', b"in another array"),
            ("let s = x.chunk(0, 2); s[2] = 7; return y[2];", b"11\n"), ("let k: i64[3] = [0, 20, 40]; let s = x.chunk_at(k[..], 0); s[2] = 7; return y[2];", b"11\n")]
@@ -84,8 +88,10 @@ TIME = re.compile(rb"\d+(\.\d+)?(?= ?(ns|us|ms|s|sec|seconds)\b)")
 # With an optimizing C compiler, a loop that fills an array is a memset with a size that can wrap.
 FILLED = ROOT / "test" / "runtime" / "resize_fill_overflow.goose"
 # The other generator looks for that only in the first of these, and all have to end like it.
-FILLS = ["fn main() { let a: i64[>..] = []; let r .= a; let n = 2305843009213693952; for i in a.len..n { %s; } print(a.len); }\n" % push
-         for push in ("a.push(default<i64>())", "a.push(0)", "a.push({ 0 })", "r.push(0)")]
+FILLS = ["fn main() { let x: i32 = 0; let a: i64[>..] = []; let r .= a; let n = 2305843009213693952; for i in a.len..n { %s; } print(a.len); }\n" % push
+         for push in ("a.push(default<i64>())", "a.push(0)", "a.push({ 0 })", "r.push(0)", "a.push(x)")]
+# And one that counts with an i32, and has more elements than an i32 can count.
+FILLS.append("fn main() { let a: i64[>..] = []; var lo = -2000000000 as i32; var hi = 2000000000 as i32; for _ in lo..hi { a.push(0); } print(a.len); }\n")
 # The programs of mixed/. One of them has several files, which only one of can run.
 OURS = sorted(f for f in (HERE / "mixed").rglob("*.goose") if "\nfn main()" in f.read_text())
 
@@ -250,6 +256,12 @@ def written(args, small, file):
             _, out, errors = goose(args, "all", one)
             if right not in out + errors:
                 return f"FAIL {file}\n{body}\ngives {readable(out + errors)}, without {right.decode()}"
+    if file.name == "folded.goose":
+        c = small / "variables.c"
+        goose(args, "all", "-o", c, file)
+        found = variables(c.read_text())
+        if wrong := {name: found[name] for name in VARIABLES if found[name] != VARIABLES[name]}:
+            return f"FAIL {file}\nnot as many variables as these need: {VARIABLES}\nbut {wrong}"
     if file.name == MERGED:
         made = []
         for choice in ("none", "all"):
@@ -259,6 +271,15 @@ def written(args, small, file):
         if made[0] != made[1] or len(made[0]) != 3:
             return f"FAIL {file}\nnot the same functions: {made}"
     return None
+
+
+def variables(text):
+    """How many variables each function in this C has, and how many `memset`s there are in them."""
+    found = Counter()
+    for name, body in re.findall(r"^static [^\n]*?(\w+)_g(?:_\d+)?\([^\n]*\{\n(.*?)^\}", text, re.M | re.S):
+        found[name] += len(re.findall(r"^    \w+(?: \*)? \w+;$", body, re.M))
+        found["memset"] += body.count("memset(")
+    return found
 
 
 def copies(text):

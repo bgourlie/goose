@@ -21,6 +21,7 @@ form, has besides. [The design](../docs/design/ir.md) says why.
 | [main.cpp](main.cpp) | `goose-ir`, the program that works on it |
 | [c.h](c.h) | prints a function in MIR as [C](#c-from-hir), and chooses which ones |
 | [inplace.h](inplace.h) | which arrays of a fixed size [need no variable of their own](#arrays-of-a-fixed-size) in that |
+| [fold.h](fold.h) | which values [need no variable](#values-that-stand-where-they-are-used) in that |
 | [with_goose.cpp](with_goose.cpp) | `goose-with-ir`, the compiler with that in it |
 | [patched.cmake](patched.cmake) | makes changed copies of the compiler's files, for `goose-with-ir` ([with_ir.cmake](with_ir.cmake)) and `goose-ir-past` ([past.cmake](test/past.cmake)) |
 | [test/](test) | programs written in HIR by hand and in Goose, and the test scripts |
@@ -45,6 +46,7 @@ python ir/test/compare.py --goose-ir build/ir/goose-ir --goose build/goose --ran
 python ir/test/mixed.py --goose-ir build/ir/goose-ir --goose build/ir/goose-with-ir    # C from HIR
 python ir/test/mixed.py --goose-ir build/ir/goose-ir --goose build/ir/goose-with-ir --random 2000 --seed 1
 python ir/test/mixed.py --goose-ir build/ir/goose-ir --goose build/ir/goose-with-ir --native
+python ir/test/measure.py --goose build/ir/goose-with-ir      # speed, size, and depth of recursion
 ```
 
 `--random` makes up programs, and `--native` takes gcc and clang, as far as they are there.
@@ -64,6 +66,7 @@ A test goes where it fits first:
 | [randoms.py](test/randoms.py) | writes random programs |
 | `mixed/*` | programs for [C from HIR](#c-from-hir): each is run with many choices of which functions come from HIR |
 | [printed.txt](test/printed.txt) | the functions in all of the compiler's tests, samples and benchmarks whose C has to come from HIR. [mixed.py](test/mixed.py) tests them, and writes that file |
+| `speed/*` | programs that take about a second, for [measure.py](test/measure.py), which says how the C from HIR compares with the other one. It is no test: only `mixed.py` can fail |
 | `WRONG` in [run.py](test/run.py) | programs that the compiler itself gets wrong, with what is right |
 | [runs.py](test/runs.py) | small HIR programs, with what they do |
 | [places.py](test/places.py) | Goose functions that return arrays by their names, with what MIR has to do with those, and how many elements are copied |
@@ -1006,10 +1009,18 @@ If a function returns just what a call in its `return` gives, the call puts the 
 its own go, and nothing is left to do after it. C compilers that optimize make a jump of that,
 so that such a recursion can be of any depth.
 
-Each value is computed into a C variable. Those that are not needed at the same time
+A value is computed into a C variable, if it cannot [stand where it is
+used](#values-that-stand-where-they-are-used). Values that are not needed at the same time
 share one, since a C compiler that does not optimize, as TinyCC, gives each variable a
 place in the function's frame. Without that, a recursion with integers got only a third as
 deep as it does today.
+
+A `count` that does nothing but `push` or `write` one value, or its counter, is not printed as a loop
+of pushes, if it has to load nothing for that. If it is always the same byte or `bool`, it is a
+`memset`. Otherwise the top of the stack is in a variable until the end. C compilers do not do that by
+themselves if an element is a byte, since a store of one could change the top. If it does have to load
+something, or to widen a number, there is only a check before the loop that so many elements fit: a C
+compiler can make a `memset` of it, too, and then its size could wrap around.
 
 A function is looked through before anything of it is written. If something in it cannot
 be printed, nothing of it has been.
@@ -1045,6 +1056,29 @@ and a function to whose parameter a reference or slice is made copies it. The ot
 does hand over a variable twice, or once more as a slice: `f(a, a)`, `f(a, a[..])`. If a function
 from the IR gets that, and only hands both on to a function of the other generator, they are
 still one array there, as they are without the IR.
+
+#### Values that stand where they are used
+
+With a variable for each value, clang and gcc make the same machine code as without, but TinyCC
+stores and loads each of them. So [fold.h](fold.h) looks for two kinds that need none, by the
+rules of [the design's Appendix B](../docs/design/ir.md#appendix-b-folding-temporaries-into-c):
+
+* *Names*: the `load` of a whole variable, and the `len` of one, or of a slice that is itself a
+  name. In C, that is the variable's own name, wherever the value is used. All uses have to be
+  in the same block, and nothing before the last one may change anything. The last one can
+  itself be an operation that does, if it reads its operands first. The head of a `count` cannot be
+  a use: C reads it again and again. The `len` of a slice that is a parameter is always a name,
+  since nothing changes a parameter.
+* *Folds*: a number or a `bool` that is used once, by the next operation, not counting names. It has
+  to come from a `load`, a `len`, a comparison, or arithmetic other than `div` and `mod`, which can
+  need more than an expression. That stands where it is used: as an operand of another one of these,
+  as what is stored, written or pushed, as a condition, as an argument, or as a result. That can go
+  on for eight in a row. As nothing comes between the two, nothing can change, and what aborts still
+  does so in the same order. Only one operand of each operation can be such a one, so C's own order
+  does not matter.
+
+An expression has the type of its value, as a cast or by the helper that it calls, since it has no
+variable to give it that. What is in it keeps its variable until it is printed.
 
 Three variables of the environment are for finding a mistake:
 

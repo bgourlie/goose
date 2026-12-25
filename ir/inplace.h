@@ -32,9 +32,10 @@ struct InPlace {
         written.resize(f.storage.size());
         param.assign(f.storage.size(), -1);
         for (size_t i = 0; i < f.storage.size(); i++) hidden[i] = f.storage[i].kind != L_LOCAL;
-        if (!look || none_of(f.values.begin(), f.values.end(), [&](auto &v) { return m.types[v.type].kind == T_FIXED; })) return;
-        Params();
+        look = look && any_of(f.values.begin(), f.values.end(), [&](auto &v) { return m.types[v.type].kind == T_FIXED; });
+        if (look) Params();
         Count(f.body);
+        if (!look) return;
         for (size_t i = 0; i < param.size(); i++) if (param[i] >= 0 && uses[f.params[param[i]]] > 1) param[i] = -1;
         set<int> made;
         Find(f.body, made);

@@ -325,6 +325,7 @@ struct ToC {
         }
         Find(f.body);
         place = make_unique<InPlace>(m, f, !cg.noelide);
+        folds = make_unique<Folds>(m, f, *place);
         last.resize(f.values.size());
         deep.resize(f.values.size());
         own.resize(f.values.size());
@@ -349,6 +350,8 @@ struct ToC {
     vector<const Op *> path;                    // The operations around the one that is looked at, and that itself.
 
     unique_ptr<InPlace> place;
+    unique_ptr<Folds> folds;
+    vector<int> waiting;                        // Whose variables are in an expression that is not printed yet. So nothing else gets them before.
 
     // Whether some storage is where the caller has put a parameter. If the function does not write to
     // that, as the other generator sees it, that can be the caller's own array, and also what another
@@ -445,12 +448,16 @@ struct ToC {
         for (auto &o : b.ops) {
             if (o.pos >= 0) cg.srcline = LineOf(o.pos);
             // No result has the variable of an operand: both can be in use at once.
-            for (auto v : o.results) if (!place->loads.count(v) && !place->lands.count(v) && Given(v).empty()) Define(v);
+            auto folded = folds->Has(o);
+            for (auto v : o.results) if (!folded && !place->loads.count(v) && !place->lands.count(v) && Given(v).empty()) Define(v);
             auto ntemps = temps.size();
             Do(o, around);
             for (; temps.size() > ntemps; temps.pop_back()) unused[temps.back().first].push_back(temps.back().second);
             if (auto it = done.find(&o); it != done.end())
-                for (auto v : it->second) if (own[v]) unused[CType(f.values[v].type)].push_back(values[v]);
+                for (auto v : it->second) if (own[v]) waiting.push_back(v);
+            if (folded) continue;
+            for (auto v : waiting) unused[CType(f.values[v].type)].push_back(values[v]);
+            waiting.clear();
         }
         // Other blocks than these need not have been gone through.
         if (around && !Info(around->kind).Has('R') && around->kind != OP_SCOPE)
@@ -521,7 +528,12 @@ struct ToC {
 
     void Do(const Op &o, const Op *around) {
         auto Loc = [&] { return cg.LocArgs(LineOf(o.pos)); };
-        auto Gives = [&](const string &x) { cg.L(values[o.results[0]], " = ", x, ";"); };
+        auto Gives = [&](const string &x) {
+            auto v = o.results[0];
+            if (folds->names.count(v)) values[v] = x;
+            else if (folds->folds.count(v)) values[v] = cat("(", x, ")");
+            else cg.L(values[v], " = ", x, ";");
+        };
         auto A = [&](size_t i) { return Of(o.args[i]); };
         // One of the helpers for arithmetic. Of a signed type, it is told where it is.
         auto Helper = [&](const char *name, const string &args) {
@@ -762,7 +774,7 @@ struct ToC {
                 } else {
                     Define(o.blocks[0].binders[0]);
                     auto &i = values[o.blocks[0].binders[0]];
-                    Fills(o);
+                    if (Fills(o)) break;
                     cg.L("for (", i, " = ", A(0), "; ", i, " < ", A(1), "; ", i, "++) {");
                 }
                 Inside(o.blocks[0], &o);
@@ -1051,38 +1063,81 @@ struct ToC {
     }
 
     // C compilers make one memset of a loop that does nothing but fill an array, for which the
-    // size is computed: more than there can be would not get as far as the guard page.
-    void Fills(const Op &loop) {
+    // size is computed: more than there can be would not get as far as the guard page. If the loop is
+    // printed here as a whole, this gives true.
+    bool Fills(const Op &loop) {
         vector<const Op *> before;
         const Op *fills = nullptr;
-        if (!Fills(loop.blocks[0], before, fills) || !fills) return;
-        for (auto o : before) for (auto v : o->results) Define(v);
-        auto place = fills->kind == OP_PUSH ? &get<Place>(fills->args[0]) : nullptr;
-        auto elem = place ? m.types[At(*place).type].sub : sinks[get<SinkRef>(fills->args[0]).id].elem;
+        if (!Fills(loop.blocks[0], before, fills) || !fills) return false;
+        for (auto o : before) if (!folds->Has(*o)) for (auto v : o->results) Define(v);
+        auto into = fills->kind == OP_PUSH ? &get<Place>(fills->args[0]) : nullptr;
+        auto elem = into ? m.types[At(*into).type].sub : sinks[get<SinkRef>(fills->args[0]).id].elem;
         auto &i = values[loop.blocks[0].binders[0]];
         auto lo = Of(loop.args[0]), hi = Of(loop.args[1]);
-        auto much = cat("if (", hi, " > ", lo, " && (uint64_t)", hi, " - (uint64_t)", lo, " > GS_STACK_RESERVE / ", SizeOf(elem), ") ");
-        if (!place) {
-            if (auto &to = sinks[get<SinkRef>(fills->args[0]).id]; to.at.empty()) cg.L(much, "gs_stack_overflow(", to.stack, "->top);");
-            return;
+        auto n = cat("(uint64_t)", hi, lo == "0" ? "" : cat(" - (uint64_t)", lo));      // An i32 could overflow.
+        auto much = cat("if (", hi, " > ", lo, " && ", n, " > GS_STACK_RESERVE / ", SizeOf(elem), ") ");
+        auto whole = before.empty();
+        // In a loop, a C compiler would store the top for each byte, since a byte could be a part of it.
+        auto Fill = [&](const string &stack) {
+            auto &e = m.types[elem];
+            auto &x = fills->args[1];
+            auto v = get_if<Val>(&x);
+            auto same = !v || v->Immediate() || v->id != loop.blocks[0].binders[0];
+            if (same && (e.kind == T_BOOL || (e.kind == T_INT && e.bits == 8))) {
+                cg.L("memset(", stack, "->top, ", Of(x), ", (size_t)(", n, "));");
+                cg.L(stack, "->top += ", n, ";");
+                return;
+            }
+            auto to = Temp(cat(CType(elem), " *"));
+            cg.L(to, " = (", CType(elem), " *)", stack, "->top;");
+            cg.L("for (", i, " = ", lo, "; ", i, " < ", hi, "; ", i, "++) *", to, "++ = ", Of(x), ";");
+            cg.L(stack, "->top = (uint8_t *)", to, ";");
+        };
+        if (!into) {
+            auto &to = sinks[get<SinkRef>(fills->args[0]).id];
+            if (!to.at.empty()) return false;
+            cg.L(much, "gs_stack_overflow(", to.stack, "->top);");
+            if (!whole) return false;
+            cg.L("if (", hi, " > ", lo, ") {");
+            cg.ind++;
+            auto was = to.begun;
+            To(fills->args[0]);
+            Fill(to.stack);
+            if (was != YES) to.begun = PERHAPS;
+            cg.ind--;
+            cg.L("}");
+            return true;
+        }
+        // If the loop loads nothing, this leads to the same array each time.
+        if ((!into->onvalue && into->steps.empty()) || (whole && none_of(into->steps.begin(), into->steps.end(), [](auto &s) { return s.kind == S_INDEX; }))) {
+            auto a = At(*into);
+            cg.L(much, "gs_stack_overflow(", a.stack, "->top);");
+            if (!whole) return false;
+            cg.L("if (", hi, " > ", lo, ") {");
+            cg.ind++;
+            Fill(a.stack);
+            cg.L(LenOf(a), " += (int64_t)(", n, ");");
+            cg.ind--;
+            cg.L("}");
+            return true;
         }
         // It may be the loop itself that finds the array.
-        if (!place->onvalue && place->steps.empty()) { cg.L(much, "gs_stack_overflow(", At(*place).stack, "->top);"); return; }
         cg.L(much, "{");
         cg.ind++;
         cg.L(i, " = ", lo, ";");
         for (auto o : before) Do(*o, nullptr);
-        cg.L("gs_stack_overflow(", At(*place).stack, "->top);");
+        cg.L("gs_stack_overflow(", At(*into).stack, "->top);");
         cg.ind--;
         cg.L("}");
+        return false;
     }
-    // Whether all it does is one push or write. `before`: what it reads for that.
-    static bool Fills(const Block &b, vector<const Op *> &before, const Op *&fills) {
+    // Whether all it does is one push or write. `before`: what it reads for that. None of it can fail.
+    bool Fills(const Block &b, vector<const Op *> &before, const Op *&fills) {
         for (auto &o : b.ops) {
             if (o.kind == OP_SCOPE) { if (!Fills(o.blocks[0], before, fills)) return false; continue; }
             if (fills) return false;
             if (o.kind == OP_PUSH || o.kind == OP_WRITE) fills = &o;
-            else if (o.kind == OP_LOAD || o.kind == OP_REF) before.push_back(&o);
+            else if (o.kind == OP_LOAD || o.kind == OP_REF || o.kind == OP_WRAP || (o.kind == OP_CONV && Widens(StorageOf(TypeOf(o.args[0])), StorageOf(o.type)))) before.push_back(&o);
             else return false;
         }
         return true;
@@ -1141,13 +1196,15 @@ struct ToC {
         cg.L(values[o.results[0]], " = ", cg.DivQ(CodeGen::IntCT(s), x, b), ";");
     }
 
+    static bool Widens(IntStorage from, IntStorage to) {
+        return from == to || (from != IS_U64 && IntRange(from).first >= IntRange(to).first && IntRange(from).second <= IntRange(to).second);
+    }
     string Convert(const Op &o, const string &x, const string &loc) {
         auto from = StorageOf(TypeOf(o.args[0])), to = StorageOf(o.type);
         auto name = cat("\"", IntStorageName(to), "\", ", loc);
+        if (Widens(from, to)) return cat("(", CodeGen::IntCT(to), ")(", x, ")");
         auto [lo, hi] = IntRange(to);
-        if (from == IS_U64 && to != IS_U64) return cat("(", CodeGen::IntCT(to), ")GS_RANGE_U(", x, ", ", (uint64_t)hi, "ULL, ", name, ")");
-        auto [least, most] = IntRange(from);
-        if (from == to || (least >= lo && most <= hi)) return cat("(", CodeGen::IntCT(to), ")(", x, ")");
+        if (from == IS_U64) return cat("(", CodeGen::IntCT(to), ")GS_RANGE_U(", x, ", ", (uint64_t)hi, "ULL, ", name, ")");
         return cat("(", CodeGen::IntCT(to), ")GS_RANGE((int64_t)(", x, "), ", CodeGen::IntStr(lo), ", ", CodeGen::IntStr(hi), ", ", name, ")");
     }
 

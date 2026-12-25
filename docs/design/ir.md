@@ -987,7 +987,8 @@ to go on to the hard examples below, and when, is still to be decided.
 today's generator for the rest. The interpreter now runs after each lowering
 step as well. The two generators must share signature planning, hidden
 arguments and stack accounting (`BoundStacks`), since a function's stack need
-depends on its callees. [The plan of stage 2](ir_stage2.md) has the steps.
+depends on its callees. [The plan of stage 2](ir_stage2.md) has the steps. It is done, and
+[what came out](ir_stage2.md#10-what-stage-2-cost-and-found) is there as well.
 
 Milestones for these two stages, all existing tests under `test/`:
 
@@ -998,7 +999,9 @@ Milestones for these two stages, all existing tests under `test/`:
 | 2 | `storage/resizable_assign_return_from_result` | a returned value on the same stack as an abandoned array, with and without a `defer` that reads the array |
 
 **Stage 3: one optimization on HIR**, as above. It has to do without roots that
-can be relied on: a case that needs one is left alone.
+can be relied on: a case that needs one is left alone. After stage 2, the
+[recommendation](ir_stage2.md#what-to-do-next) is to take structs of a fixed size from
+stage 4 first. That is still to be decided.
 
 **Hard examples for the analysis**, if the trial goes on. One is a struct that
 holds references, given to a function that reads and changes them through

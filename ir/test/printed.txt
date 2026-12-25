@@ -683,6 +683,7 @@ ir/test/mixed/deep.goose main steps eval round walk turned
 ir/test/mixed/ending.goose main passes ends
 ir/test/mixed/exits.goose main rounds value arrays list show twice begins assigns appends before maybe results show#2 line fixed large deep ys2 lines instead leaves giving stop given between building made found seek gets gets.leave gives counts off start climbs starts anew others long
 ir/test/mixed/fixed.goose one upto over most nothing bytes calls changed before twice printed eats eaten captured captured.whole captured.change captured.read built nested empty
+ir/test/mixed/folded.goose main plain chain stores hands plain#2 down wraps stored three element pushed called called.bump branch matched deferred swapped swapped.turn around limit views follows appended shorter shortened total scoped listed looped popped longer joined anew elements kept sizes kinds takers ends rest squared bytes another several filled filled#2 filled#3 filled#4 filled#5 more between given part
 ir/test/mixed/full.goose main line
 ir/test/mixed/growing.goose main filled left built first shared more add_to shared.both shared.add fewer sizes spent narrow rounds
 ir/test/mixed/handed.goose main sliced makes byslice left four args both gives mixes sets reads byref args.inside args.bump results turns two byrefs hands keeps deep passes leaves part inner some rows rows.more large quiet takes later views captured captured.inside captured.calls elements byelem between at between.bump stored stored.own ends one picks joins either small high low pair down same
