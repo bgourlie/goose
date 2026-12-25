@@ -1,7 +1,7 @@
 // The compiler, as `goose` has it, but for its main.
 #define main goose_original_main
 #ifdef GOOSE_IR_PAST
-    #include <past/main.cpp>    // test/past.cmake
+    #include <goose-ir-past/main.cpp>    // test/past.cmake
 #else
     #include "../src/main.cpp"
 #endif

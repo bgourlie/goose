@@ -16,10 +16,13 @@ what it consists of and what each operation means.
 | [translate.h](translate.h) | the translator: makes HIR of a program that the type checker has accepted |
 | [from_goose.cpp](from_goose.cpp) | from a file to HIR: the compiler's parser and checker, then the translator |
 | [main.cpp](main.cpp) | `goose-ir`, the program that works on it |
+| [c.h](c.h) | prints a function as [C](#c-from-hir), and chooses which ones |
+| [with_goose.cpp](with_goose.cpp) | `goose-with-ir`, the compiler with that in it |
+| [patched.cmake](patched.cmake) | makes changed copies of the compiler's files, for `goose-with-ir` ([with_ir.cmake](with_ir.cmake)) and `goose-ir-past` ([past.cmake](test/past.cmake)) |
 | [test/](test) | programs written in HIR by hand and in Goose, and the test scripts |
 
 ```sh
-cmake --build build --target goose goose-ir goose-ir-shape goose-ir-past
+cmake --build build --target goose goose-ir goose-ir-shape goose-ir-past goose-with-ir
 build/ir/goose-ir print ir/test/programs/receiver_push.hir     # --types adds types
 build/ir/goose-ir verify ir/test/programs/receiver_push.hir    # says what is wrong
 build/ir/goose-ir run ir/test/programs/receiver_push.hir       # does what the program does
@@ -34,9 +37,13 @@ python ir/test/assigned.py --goose-ir build/ir/goose-ir-past
 python ir/test/leads.py --goose-ir build/ir/goose-ir
 python ir/test/compare.py --goose-ir build/ir/goose-ir --goose build/goose    # every test, both ways
 python ir/test/compare.py --goose-ir build/ir/goose-ir --goose build/goose --random 2000 --seed 1
+python ir/test/mixed.py --goose-ir build/ir/goose-ir --goose build/ir/goose-with-ir    # C from HIR
+python ir/test/mixed.py --goose-ir build/ir/goose-ir --goose build/ir/goose-with-ir --random 2000 --seed 1
+python ir/test/mixed.py --goose-ir build/ir/goose-ir --goose build/ir/goose-with-ir --native
 ```
 
-The last one makes up programs. With `-O 2`, `compare.py` lets the compiler inline.
+`--random` makes up programs, and `--native` takes gcc and clang, as far as they are there.
+With `-O 2`, `compare.py` lets the compiler inline.
 Nothing runs these tests by itself yet, not even CI, so they have to be run by hand
 after a change to the compiler.
 
@@ -50,6 +57,8 @@ A test goes where it fits first:
 | `single/*` | programs with the HIR of [each function by itself](#each-function-by-itself): one that is not covered as a whole, one with functions that C can call, and one in which some are never reached |
 | [functions.txt](test/functions.txt) | the functions in all of the compiler's tests, samples and benchmarks, and in `goose/` and `single/`, that have to be covered. [functions.py](test/functions.py) tests them, and writes that file |
 | [randoms.py](test/randoms.py) | writes random programs |
+| `mixed/*` | programs for [C from HIR](#c-from-hir): each is run with many choices of which functions come from HIR |
+| [printed.txt](test/printed.txt) | the functions in all of the compiler's tests, samples and benchmarks whose C has to come from HIR. [mixed.py](test/mixed.py) tests them, and writes that file |
 | `WRONG` in [run.py](test/run.py) | programs that the compiler itself gets wrong, with what is right |
 | [runs.py](test/runs.py) | small HIR programs, with what they do |
 | [wrong.py](test/wrong.py) | HIR that the verifier has to refuse, or to accept |
@@ -676,6 +685,48 @@ each reference that a function is given or an operation gives, each place that i
 elements that a loop goes over, what is in all storage after a reference was written or a
 call has ended, and which of a function's names are the same storage.
 If something is not among the answers, that is a mistake, `… which was not found`.
+
+## C from HIR
+
+`goose-with-ir` is `goose`, but the body of a function comes from HIR if [c.h](c.h) can
+print all of it. The other functions, and everything around them, come from the
+compiler's own generator, into the same C file. So does all of a program that is
+compiled with `-g`. The optimizer and the removal of bounds checks are off, for all
+functions: both would change the tree that HIR was made from.
+
+```sh
+build/ir/goose-with-ir FILE.goose               # runs it, as `goose` does
+build/ir/goose-with-ir -o FILE.c FILE.goose
+GOOSE_IR=none build/ir/goose-with-ir FILE.goose   # nothing from HIR
+```
+
+Printed so far: functions in which every value and variable is an integer or a `bool`,
+with their calls, control flow and captured variables. Not if there is a `print`, a `defer`
+or a `return … from` in the function itself, or if it is a `simd fn`. A `return … from` in
+a function that it calls may leave it, or end in it.
+
+What a function has to keep to so that both kinds can call each other is asked of the
+compiler's generator, and not said twice: the signature, the order of the captured
+variables, which data stacks a call hands on, and what follows a call that a
+`return … from` can leave. What an operation does is in c.h, mostly by one of
+the functions of [the runtime](../src/runtime/runtime.h).
+
+Each value is computed into a C variable. Those that are not needed at the same time share
+one, since a C compiler that does not optimize, as TinyCC, gives each variable a place in
+the function's frame. Without that, a recursion got only a third as deep as it does today.
+
+A function is looked through before anything of it is written. If something in it cannot
+be printed, nothing of it has been.
+
+Three variables of the environment are for finding a mistake:
+
+| | |
+|---|---|
+| `GOOSE_IR` | which functions come from HIR, of those that can: `all`, `none`, some names with commas between, `range:FROM:TO` by their number from 0, without TO itself, or `chance:SEED:PERCENT` |
+| `GOOSE_IR_LOG` | a file to which a line is added for each function: its name, where it is, and `ir` or why not |
+| `GOOSE_IR_MARK` | if set, each function from HIR says so when it first runs in a thread |
+
+If a program goes wrong with `all` and not with `none`, halving the range finds the function.
 
 ## Written out
 

@@ -39,6 +39,7 @@ PROGRAMS += [
     "fn main() {\n    assert(1 == 1);\n    assert(\n        1 ==\n        2);\n}\n",
     "fn main() {\n    print(1);\n    abort(\n        \"over \\\"here\\\"\\n\");\n}\n",
     "fn stop() -> i64 { abort(\n    \"no line of text\"); }\nfn main() {\n    print(1, 2, stop());\n}\n",
+    "fn stop(n: i64) -> i64 {\n    if n > 1 { return n; }\n    abort(\"too small\");\n}\nfn main() {\n    print(stop(2));\n    print(stop(1));\n}\n",
     # Arrays. Each failure on a line of its own.
     *(f"fn main() {{\n    var a = [1, 2];\n    var xs: {t} = [1, 2];\n    let i = {i};\n    print(\n        {what});\n}}\n"
       for t in ("i64[3 - 1]", "i64[>..]", "i64[>..<]") for i in (-1, 1, 2, 9223372036854775807)

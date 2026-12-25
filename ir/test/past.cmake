@@ -2,53 +2,15 @@
 # where a variable may be used before it is assigned, or a `let` assigned twice,
 # and goes on. So the programs that `goose` refuses for that get to HIR.
 #
-# It has copies of three files of the compiler, with a few places changed. Each has
-# to be there once as it is given here. If one is not, src/ has changed, and only
-# building this target fails.
-set(past "${CMAKE_CURRENT_BINARY_DIR}/past")
-set(pastchanged "")
-file(GLOB pastheaders RELATIVE "${PROJECT_SOURCE_DIR}/src" "${PROJECT_SOURCE_DIR}/src/*.h")
-list(REMOVE_ITEM pastheaders typecheck_exprs.h typecheck_flow.h)
+# It has copies of three files of the compiler, with a few places changed (../patched.cmake).
+set(goose-ir-past_files main.cpp typecheck_exprs.h typecheck_flow.h)
 
-function(past_file name)
-    set(source "${PROJECT_SOURCE_DIR}/src/${name}")
-    if(NOT EXISTS "${source}")
-        set(pastchanged "${pastchanged} src/${name}, which is not there." PARENT_SCOPE)
-        return()
-    endif()
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source}")
-    file(READ "${source}" text)
-    string(REPLACE "\r\n" "\n" text "${text}")
-    math(EXPR last "${ARGC} - 1")
-    foreach(i RANGE 1 ${last} 2)
-        math(EXPR j "${i} + 1")
-        string(REPLACE "${ARGV${i}}" "" without "${text}")
-        string(LENGTH "${text}" before)
-        string(LENGTH "${without}" after)
-        string(LENGTH "${ARGV${i}}" one)
-        math(EXPR gone "${before} - ${after}")
-        if(NOT gone EQUAL one)
-            math(EXPR nth "${j} / 2")
-            set(pastchanged "${pastchanged} src/${name}, change ${nth}.")
-        endif()
-        string(REPLACE "${ARGV${i}}" "${ARGV${j}}" text "${text}")
-    endforeach()
-    # The other headers are not beside it. src/ cannot be a place to look for them,
-    # as <process.h> would then be found there.
-    foreach(header ${pastheaders})
-        string(REPLACE "#include \"${header}\"" "#include \"${PROJECT_SOURCE_DIR}/src/${header}\"" text "${text}")
-    endforeach()
-    set(pastchanged "${pastchanged}" PARENT_SCOPE)
-    file(WRITE "${past}/${name}.new" "${text}")
-    configure_file("${past}/${name}.new" "${past}/${name}" COPYONLY)
-endfunction()
-
-past_file(main.cpp
+patched_file(goose-ir-past main.cpp
     [[#include "typecheck.h"]]
     [[#include "typecheck.h"
 #include <past.h>]])
 
-past_file(typecheck_exprs.h
+patched_file(goose-ir-past typecheck_exprs.h
     [[        if (lv.var && (!lv.var->isvar || !SafeUninitAccess(lv.var->type)))
             RequireAssigned(lv.var, n);]]
     [[        auto fine = lv.var && lv.var->isvar && SafeUninitAccess(lv.var->type);
@@ -61,7 +23,7 @@ past_file(typecheck_exprs.h
     [[    if (vd->assigned || (use.empty() && past.Goes(ast, "use", vd, at))) return;
     // Its initializer's check failed and reported why: a use is no error]])
 
-past_file(typecheck_flow.h
+patched_file(goose-ir-past typecheck_flow.h
     [[            d->assigned = d->maybeassigned = false;
 ]]
     [[            d->assigned = d->maybeassigned = false;
@@ -88,12 +50,8 @@ past_file(typecheck_flow.h
     [[    if (!vd->isvar && vd->maybeassigned && !past.Goes(ast, "again", vd, at))
         FixError(at, cat("cannot ", verb]])
 
-if(pastchanged)
-    add_custom_target(goose-ir-past
-        COMMAND "${CMAKE_COMMAND}" -E echo "src/ has changed where ir/test/past.cmake changes it:${pastchanged}"
-        COMMAND "${CMAKE_COMMAND}" -E false)
-else()
-    goose_ir(goose-ir-past)
+patched_target(goose-ir-past main.cpp from_goose.cpp)
+if(NOT goose-ir-past_changed)
     target_compile_definitions(goose-ir-past PRIVATE GOOSE_IR_PAST)
-    target_include_directories(goose-ir-past BEFORE PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/test")
+    target_include_directories(goose-ir-past BEFORE PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/test")
 endif()

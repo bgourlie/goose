@@ -49,6 +49,16 @@ struct Translator {
         Export();
     }
 
+    // For what prints C: the specialization that each function of the module is, and
+    // the variables that it is handed as storage, in that order. HIR does not say it.
+    struct Source {
+        FnSpec *spec = nullptr;
+        vector<VarDef *> with;
+    };
+    vector<Source> table;
+    unordered_map<const FnSpec *, int> indices;
+    Line LineOf(const Pos &p) const { return { p.line, sources[p.file] }; }
+
     // A function that the program can get to, and if it is not covered, what was in the way.
     struct Tried { FnSpec *spec; NotCovered why; };
     vector<Tried> tried;
@@ -145,12 +155,12 @@ private:
     unordered_set<const FnSpec *> foreign;      // Those that C, or a new thread, can get to.
     unordered_set<const FnSpec *> returning;    // In which, or in what it calls, there is a `return from`.
     vector<FnSpec *> made;          // By index in Module::functions.
-    unordered_map<const FnSpec *, int> indices;
     map<string, int> functionnames;
     unordered_map<const FnSpec *, vector<VarDef *>> captured;
     unordered_set<const VarDef *> located;      // That a function captures, or that there is a reference made to.
     unordered_set<const VarDef *> late;         // Each `let` that is declared without a value.
-    unordered_map<int, int> files;  // Index in Ast::sources to that in Module::files.
+    unordered_map<int, int> files;  // Index in Ast::sources to that in Module::files,
+    vector<int> sources;            // and back.
     vector<int> depths;             // How deeply each type is nested.
     unordered_map<const VarDef *, Val> constants;
     unordered_map<const VarDef *, Root> owners;     // The storage of each variable that has any, and each class of parameters.
@@ -167,7 +177,10 @@ private:
 
     int PosOf(Line l) {
         auto [it, fresh] = files.try_emplace(l.fileidx, (int)m.files.size());
-        if (fresh) m.files.push_back({ ForwardSlashes(ast.sources[l.fileidx].first), ast.StdlibFile(l.fileidx) });
+        if (fresh) {
+            m.files.push_back({ ForwardSlashes(ast.sources[l.fileidx].first), ast.StdlibFile(l.fileidx) });
+            sources.push_back(l.fileidx);
+        }
         return m.AddPos({ it->second, l.line });
     }
 
@@ -388,6 +401,7 @@ private:
         targets.clear();        // Another may have been given up half way.
         temps.clear();
         homes.clear();
+        Source source { sp, {} };
         for (auto &n : names) n.clear();
         vector<pair<VarDef *, Val>> values;
         for (size_t i = 0; i < sp->params.size(); i++) {
@@ -397,6 +411,7 @@ private:
             if (IsKind(t, T_GROW)) {
                 fn.with.push_back(NewStorage(p->name, t, L_OWNED));
                 fn.storage.back().given = roots;
+                source.with.push_back(p);
                 homes[p] = { fn.with.back(), {} };
             } else {
                 values.push_back({ p, NewValue(p->name, t) });
@@ -408,6 +423,7 @@ private:
         for (auto vd : captured[sp]) {
             fn.with.push_back(NewStorage(vd->name, TypeOf(vd->type, vd->line), L_CAPTURED));
             fn.storage.back().once = late.count(vd);
+            source.with.push_back(vd);
             homes[vd] = { fn.with.back(), {} };
         }
         fn.declared = !body;
@@ -425,6 +441,8 @@ private:
         if (DepthOf(fn.body) > MAXDEPTH) throw NotCovered { "blocks nested this deeply", sp->sf->line };
         Claims();
         m.functions[index] = std::move(fn);
+        table.resize(std::max(table.size(), (size_t)index + 1));
+        table[index] = std::move(source);
     }
 
     // ---- Roots -------------------------------------------------------------------

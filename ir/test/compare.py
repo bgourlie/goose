@@ -46,9 +46,9 @@ REFUSAL = re.compile(rb"^(.*: error: .*|.*: codegen: .*|program needs .*)$", re.
 INTERNAL = re.compile(rb": (error|codegen): internal\b")
 
 
-def run(args, argv, text=b""):
+def run(args, argv, text=b"", cwd=ROOT, **env):
     """Exit code, output and errors. There is no exit code if it had to be stopped."""
-    with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=ROOT) as p:
+    with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd, env={**os.environ, **env}) as p:
         stopped, errors = [], []
 
         def stop():

@@ -1,6 +1,7 @@
 # goose-ir, the program that works on Goose's intermediate representation
-# (docs/design/ir.md), and goose-ir-shape and goose-ir-past, for its tests. Not part
-# of a normal build: `cmake --build DIR --target goose-ir goose-ir-shape goose-ir-past`.
+# (docs/design/ir.md), goose-with-ir, the compiler with C from it, and goose-ir-shape
+# and goose-ir-past, for its tests. Not part of a normal build:
+# `cmake --build DIR --target goose-ir goose-with-ir goose-ir-shape goose-ir-past`.
 
 function(ir_options name)
     target_compile_features(${name} PRIVATE cxx_std_20)
@@ -18,7 +19,7 @@ get_target_property(sources goose SOURCES)
 list(REMOVE_ITEM sources src/main.cpp)
 list(TRANSFORM sources PREPEND "${PROJECT_SOURCE_DIR}/" REGEX "^src/")
 function(goose_ir name)
-    add_executable(${name} main.cpp from_goose.cpp ${sources})
+    add_executable(${name} ${ARGN} ${sources})
     foreach(prop INCLUDE_DIRECTORIES COMPILE_DEFINITIONS COMPILE_OPTIONS LINK_OPTIONS LINK_LIBRARIES)
         set_property(TARGET ${name} PROPERTY ${prop} "$<TARGET_PROPERTY:goose,${prop}>")
     endforeach()
@@ -26,8 +27,10 @@ function(goose_ir name)
     add_dependencies(${name} goose_version tcc_runtime)
     ir_options(${name})
 endfunction()
-goose_ir(goose-ir)
+goose_ir(goose-ir main.cpp from_goose.cpp)
+include(patched.cmake)
 include(test/past.cmake)
+include(with_ir.cmake)
 
 add_executable(goose-ir-shape test/shape.cpp)
 if(MSVC)

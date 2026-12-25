@@ -5,7 +5,7 @@ the work goes, what each has to show, and when to stop. Each step still gets a s
 of its own before it is built. If one finds that this plan has to change, it is changed
 here in the same commit.
 
-**Where it is:** step 1 is done.
+**Where it is:** steps 1 and 2 are done.
 
 ## 1. What it is for
 
@@ -38,7 +38,7 @@ generated C defines it, for this experiment only.
 
 **Single functions go much further than whole programs.** 122 of the 1,103 programs that
 compile have only functions that HIR covers. 647 have at least one. Of the 7,747
-functions in them, 2,469 are covered. That many come within reach step by step, at most:
+functions in them, 2,469 are covered. About that many come within reach step by step:
 
 | With | Functions | Programs with at least one | Step |
 |---|---:|---:|---:|
@@ -48,6 +48,8 @@ functions in them, 2,469 are covered. That many come within reach step by step, 
 | such arrays as results and by value, and whole assignment | 1,893 | 567 | 5 |
 | `print` | 2,264 | 641 | 6 |
 | `defer`, `return … from`, and exits while something is built | 2,468 | 647 | 8 |
+
+Step 2 came to 770, in 362 programs.
 
 In `bench/goose` it is 31 of 170 functions, and 4 of 32 programs as a whole. That is
 still too little to judge speed.
@@ -91,9 +93,10 @@ operation that is in both means the same in both.
 and these are counted. A copy that the spec does not allow is not right either, even if
 the program prints the same. So the C is right after every step.
 
-**7. Simple C first.** Each value becomes a C variable, declared at the start of the
-function. Keeping a stack's top in a variable across a loop is not part of stage 2, and
-folding values into expressions only if step 10 shows a need.
+**7. Simple C first.** Each value is computed into a C variable, declared at the start of
+the function. Values that are not needed at the same time share one, or a recursion would
+not get as deep as today. Keeping a stack's top in a variable across a loop is not part of
+stage 2, and folding values into expressions only if step 10 shows a need.
 
 **8. A `defer` may not use long returns at all, in HIR too.** The spec forbids it, also
 in what the body calls ([§6.6](../goose_spec.md#66-defer)), and one variable in the
@@ -120,9 +123,9 @@ A function from the IR is called by functions of today's generator, and calls th
   variable of the caller, and twice the same. The body never writes through it. As a
   caller, the IR always makes a copy when the argument's turn comes, and gives a fresh
   place for a result.
-* **Long returns.** A function that such a return can end in saves the channels when it
-  begins and puts them back at each exit. After a call, `gs_rf` is looked at before the
-  results are, and cleared where the return ends.
+* **Long returns.** A function that such a return can end in, with an array that grows as
+  a result, saves the channel for that when it begins and puts it back at each exit. After
+  a call, `gs_rf` is looked at before the results are, and cleared where the return ends.
 * **Text that is read again.** `MergeSpecs` finds the numbers of long returns and the
   names of channels by their spelling in the C, and `--split` needs to know where each
   function begins and ends. So the IR spells and records these as today's generator does.
@@ -274,8 +277,8 @@ on how many functions are still left out after step 8.
 
 **10. Measure and decide.**
 The C is compared with that of today's generator from the same tree: speed with clang and
-TinyCC, size, and the time that the compiler takes. If TinyCC shows a real loss, values
-are folded into expressions, by all the rules of
+TinyCC, size, the time that the compiler takes, and how deep a recursion can get. If TinyCC
+shows a real loss in any of these, values are folded into expressions, by all the rules of
 [ir.md, Appendix B](ir.md#appendix-b-folding-temporaries-into-c). What stage 2 cost and
 found is written down, with a recommendation for stage 3.
 
@@ -286,13 +289,15 @@ functions and whole programs to work on.
 
 * **The compiler's test suite**, run with `goose-with-ir` twice: with no function from the
   IR, and with all that are covered. Both have to fail in the same tests, those about the
-  optimizer and BCE.
+  optimizer and BCE, and with gcc 16 two that write floats, which today's `goose -O0` fails
+  as well. A test that looks for something in the text of the C can
+  fail with the IR alone. So far one does: "loop shapes keep_chain_value".
 * **A list of the functions that are covered**, as there is one of the programs. If one
   is no longer printed by the IR, that is a failure. For the others the reason is shown.
 * **Calls in all directions**: from the old generator to the IR, back, and between
   functions of the IR. There are tests written for each point of section 4, and random
-  programs in which chance decides where each function comes from. A counter in the
-  generated C shows that the functions really ran.
+  programs in which chance decides where each function comes from. A line that each
+  function prints when it first runs shows that the functions really ran.
 * **Programs that are covered as a whole** also run in the interpreter: as HIR and after
   each lowering step. All of these and both C programs have to print the same, and fail at
   the same place.
