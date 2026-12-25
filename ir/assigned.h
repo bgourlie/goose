@@ -121,7 +121,7 @@ struct Assignments : FlowWalk<uint8_t> {
 
     // Leaves this function, to where a call of `to` was made.
     void Exit(const Op &o, int to) {
-        auto left = o.kind == OP_CALL ? Leave(o) : Leave(0);
+        auto left = Leave(o);
         State there { left.reached, {} };
         for (auto l : f->with) there.has.push_back(left.has[l]);
         Join(exits[fn][to], there, there.has.size());

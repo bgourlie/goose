@@ -1,0 +1,103 @@
+// A `return … from` brings an array past others that are on the same stack. While these get
+// longer or shorter, it is on a stack of the function's own. Else it waits behind their end.
+module release
+file 0 "aside.goose"
+
+mir fn main() {
+    count %how = 0:i64, 4:i64 {
+        scope {
+            local @a: i64[>..]
+            print 1 as $t {
+                take 0, @a
+                build init @a as $a {
+                    write $a, 5:i64
+                    call build(%how) into $a free 2 !1
+                }
+                render $t, @a
+            }
+            give @a
+        }
+    }
+    return
+}
+
+mir fn build(%how: i64) -> i64[>..] {
+    local @out: i64[>..]
+    take result 0, @out
+    build init @out as $out {
+        write $out, 10:i64
+        write $out, 20:i64
+    }
+    %r = ref @out
+    call fill(%r, %how) free 0 left !2 {
+        give @out
+        leave
+    }
+    return {
+        keep result 0, @out
+    }
+}
+
+// Its defer adds to the array, or takes something away.
+mir fn fill(%xs: i64[>..]&, %how: i64) {
+    %adds = eq %how, 1:i64
+    if %adds {
+        call fail(%xs, %how) free 0 left !2 {
+            aside 0
+            push %xs.*, 4:i64
+            %n = len %xs.*
+            print 1 as $t {
+                render $t, %n
+                render $t, " there"
+            }
+            leave
+        }
+    } else {
+        call fail(%xs, %how) free 0 left !2 {
+            %m = len %xs.*
+            %last = sub %m, 1:i64 !3
+            check.pop %m !3
+            pop %xs.*
+            print 0 as $u {
+                render $u, %last
+                render $u, " left"
+            }
+            leave
+        }
+    }
+    return
+}
+
+mir fn fail(%xs: i64[>..]&, %how: i64) {
+    local @x: i64
+    store @x, 7:i64
+    %not = eq %how, 0:i64
+    if %not {
+        return
+    }
+    %pops = eq %how, 3:i64
+    if %pops {
+        // What it brings comes from there, too.
+        return from build {
+            aside 0
+            build result 0 as $r {
+                write $r, 9:i64
+                %n = len %xs.*
+                check.pop %n !4
+                %v = pop %xs.*
+                write $r, %v
+            }
+        } left {
+            push %xs.*, 1:i64
+            leave
+        }
+    }
+    return from build {
+        build result 0 as $s {
+            write $s, 9:i64
+            write $s, %how
+        }
+    } left {
+        leave
+    }
+}

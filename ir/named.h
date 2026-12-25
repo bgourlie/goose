@@ -189,8 +189,8 @@ struct Named {
                 locals.push_back(id);
                 continue;
             }
-            auto returns = o.kind == OP_RETURN && !o.blocks.empty();
-            if (returns) this->returns.push_back({ &o, there });
+            auto returns = (o.kind == OP_RETURN || o.kind == OP_RETURN_FROM) && !o.blocks.empty();
+            if (returns && o.kind == OP_RETURN) this->returns.push_back({ &o, there });
             for (auto &inner : o.blocks) Find(inner, there, inside || returns);
         }
         there.resize(before);

@@ -145,7 +145,8 @@ have to give up, on an array of more than 16 million numbers and the like. That
 is reported after `stopped: `, with exit code 3, and says nothing about the HIR. With
 `--copied`, its last line on standard error says how many elements `copy` and `move` have
 copied, and how many a call in MIR would have to, because they are not where the caller
-builds. Where a function that is HIR has its results, nobody can say.
+builds. Those that a `return … from` brings count each time that they are put aside, or moved down.
+Where a function that is HIR has its results, nobody can say.
 
 ### Each function by itself
 
@@ -724,7 +725,7 @@ operations besides:
 | | |
 |---|---|
 | `take K, @x` | `@x`, a `T[>..]` or `T[n]` of the function's own, gets its place at the top of the function's data stack `K`. They are counted from 0. There is only one `take` of an array in the whole text. |
-| `take result N, @x` | `@x`, a `T[>..]` of the function's own, gets its place where the caller wants result `N`. It counts as the `take` of `@x`, and cannot be in the block of a `return`. |
+| `take result N, @x` | `@x`, a `T[>..]` of the function's own, gets its place where the caller wants result `N`. It counts as the `take` of `@x`, and cannot be in the block of a `return` or in a `left` block. |
 | `give @x` | It ends there: the top of its stack is again where it was at the `take`. Its contents are gone, if it had any. |
 | `keep result N, @x` | It ends as well, but its contents are result `N` now. Only in the block of a `return`, and not of a `return … from`. |
 | `print K as $t { … }` | The text of the line is on stack `K`, from when the region begins until it ends. The stack has nothing else on it then. Each `render` puts its text at the top. |
@@ -732,7 +733,9 @@ operations besides:
 | | In a `return`, `drop $r` after the end of a `build result … as $r` gives up that result. Nothing may lie behind it. |
 | `call f(%a) free N` | `f` may use the function's stacks from `N` on. Its own stack 0 is that one. |
 | `call f(%a) free N left { … }` | The block is done if a `return … from` leaves the call, and there are no results then. Each call that this can happen to has to say it, and no other may. |
-| `leave` | Ends such a block, and only there: the `return … from` goes on to the caller. If it ends in this function, it does so here. |
+| `return from f { … } left { … }` | The same for a `return … from` that brings arrays: the first block builds what it brings, and the second is done when the function is left. |
+| `leave` | Ends such a `left` block, and only there: the `return … from` goes on to the caller. If it ends in this function, it does so here. |
+| `aside K` | Only at the start of a `return … from` or of the `left` block of a call. The arrays that are brought are on the function's own stacks from `K` on until the `leave`, one on each, and nothing else can be. |
 | `fn f() cycle N` | Those with the same number can call each other, and so be called again before they are done. HIR can say it, too, and MIR has to. |
 
 A `T[>..]` has to have a place when it is used, and so has a `T[n]` that there is a
@@ -878,6 +881,39 @@ declared in the `defer`, what it says of that storage, it then says of all the c
 A `T[n]` has all its place from the start. What has been built of it needs no `drop`, and it can
 be given back within its region, if the way then leads out of there.
 
+### What a `return … from` brings
+
+An array that a `return … from` brings is built where the caller of its target wants it. That
+is behind all that the functions on the way have on that stack, and they have something to do
+yet. So there is an order to this:
+
+1. The first block of the `return … from` builds the results.
+2. The top of each of their stacks goes back to where the result begins. The result waits there.
+3. The `left` block is done.
+4. At its `leave`, the results are moved to where the tops are now: down, if something has been
+   given back.
+5. For each function on the way, 2 to 4 are done again, with the `left` block of its call.
+
+While a result waits, nothing on its stack may get longer. Nor may an array change that is on
+it while there is some of the result in step 1. Where that could be, the results are put aside:
+
+```
+mir fn fill(%xs: i64[>..]&, %n: i64) !2 {
+    %k = call fail(%n) free 0 left !2 {
+        aside 0
+        push %xs.*, 4:i64       // This was a defer.
+        leave
+    }
+    push %xs.*, 4:i64
+    return
+}
+```
+
+A function cannot tell where the target's results go. So [lower.h](lower.h) puts them aside if
+an array could change that is not on one of the function's own stacks: one of its caller's, a
+captured one, or one that is a result itself. For an array that a function has made on a stack
+of its own nothing is needed. The stacks that the results go to are further down.
+
 ### What is checked
 
 The verifier checks, whichever way a function goes: that what is used has its place,
@@ -889,13 +925,15 @@ done, without a `drop` of it, and nor may a call. A `return` in one that has a r
 may only build the same one after that was dropped. The interpreter has the stacks as they are, with the size of
 everything in bytes. It checks once more that what gets longer is at the top, that a
 reference to an array is not used after its `give`, that nothing else gets the stack of a
-text, and that a function has left nothing but its result on the caller's stack. If only
-one of the two functions is in MIR, or a `return … from` brings a result, that is kept
-apart and copied.
+text, that nothing gets longer on a stack where a result waits, and that a function has left
+nothing but its result on the caller's stack. If only one of the two functions is in MIR, the
+result is kept apart and copied. The same goes for one that a `return … from` brings, as
+long as it leaves functions in HIR.
 
 Not made into MIR so far:
 
-* a `return … from` that brings a `T[>..]`,
+* a function where results would have to be put aside, and it is not known how many: they can go
+  to a function that has no HIR,
 * a function where a call that may call it again finds something on one of its own stacks,
 * an array whose region goes on after another one for the same array, in it, was given up: that
   has removed what the first had built. Likewise a `return` that goes on after one in it was,
@@ -925,9 +963,8 @@ with their calls, control flow and captured variables. Not if
 
 * it is not made into [MIR](#mir),
 * an array of more than 4,096 bytes is a parameter or a result, or is copied as a whole,
-* a `return … from` in another function can give it a result that is a `T[>..]`,
-* such a `return … from` can leave a call in it, and it has more to do then than to give back
-  what is on its own stacks: the result is on the stack of what would have to be dropped,
+* a `return … from` that brings a `T[>..]` can leave it together with functions that do not come
+  from the IR ([below](#together)),
 * it needs a copy that the program does not ask for: what `xs.append` gets from an `if`
   or a block is built elsewhere first,
 * a call in it builds a result into a `T[n]`,
@@ -939,12 +976,30 @@ What a function has to keep to so that both kinds can call each other is asked o
 compiler's generator, and not said twice: the signature, the order of the captured
 variables, which data stacks a call hands on, and what follows a call that a
 `return … from` can leave. No function needs more data stacks from the IR than from the
-other one, unless that builds an array where a result goes which is copied here: because it
-should be, or until step 9 of the plan, because a later call in the same `return` or in a
-`defer` could change it. How long a result is, the callee says, and the top of its stack
+other one, unless it puts results aside, or that builds an array where a result goes which is
+copied here: because it should be, or until step 9 of the plan, because a later call in the
+same `return` or in a `defer` could change it. How long a result is, the callee says, and the top of its stack
 is set by that: a function of the other generator can return with the top elsewhere, if it
 changes the array after that result has been evaluated. What an operation does is in c.h, mostly by one of the
 functions of [the runtime](../src/runtime/runtime.h).
+
+<a name="together"></a>
+Some functions have to come from the same generator. While a `return … from` with arrays is on
+its way, the other generator has them somewhere else, with other arrays below them. So the
+functions that such a return can leave or goes to are all made from the IR, or none is. Only
+those can come from either that have nothing to do with arrays that grow, but for bringing them:
+they have none, are handed none and give none. `GOOSE_IR` takes all of a group or none, as it
+takes the first.
+
+Any other function can be called on the way, by a `defer` for instance, and something can lie
+behind an array that it is handed then. So what changes how long an array is does the same to
+the top of its stack as in the other generator: `push`, `pop`, `pop_n` and `append` move it,
+and `clear`, an assignment and a `resize` that makes the array shorter set it to where the
+array ends then.
+
+All this is as good as what the other generator does. If a `return … from` leaves an `append`
+that has written something, that stays behind the array there, and only luck decides what the
+next operations find. With some functions from the IR it can be something else.
 
 If a function returns just what a call in its `return` gives, the call puts the results where
 its own go, and nothing is left to do after it. C compilers that optimize make a jump of that,
@@ -966,7 +1021,7 @@ Three variables of the environment are for finding a mistake:
 | | |
 |---|---|
 | `GOOSE_IR` | which functions come from HIR, of those that can: `all`, `none`, some names with commas between, `range:FROM:TO` by their number from 0, without TO itself, or `chance:SEED:PERCENT` |
-| `GOOSE_IR_LOG` | a file to which a line is added for each function: its name, where it is, and `ir` or why not |
+| `GOOSE_IR_LOG` | a file to which a line is added for each function: its name, where it is, and `ir` or why not. Then comes the first of those that it has to do as, if there are any |
 | `GOOSE_IR_MARK` | if set, each function from HIR says so when it first runs in a thread |
 
 If a program goes wrong with `all` and not with `none`, halving the range finds the

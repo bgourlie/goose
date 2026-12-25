@@ -5,7 +5,7 @@
 1. The programs in mixed/, with many choices of which functions come from the IR, in each way
    that GOOSE_IR has. Those have to have run, and need as many data stacks as with the old
    generator.
-2. The small programs that fail, in failures.py, and one that the compiler's own generator
+2. The small programs that fail, in failures.py, and those that the compiler's own generator
    gets wrong, in programs/. What each does is known from its HIR.
 3. The compiler's tests, samples and benchmarks, as far as they have such a function:
    with all of them from the IR, and with none. printed.txt has their names, and those of
@@ -27,7 +27,7 @@ import re
 import subprocess
 import sys
 import tempfile
-from collections import Counter
+from collections import Counter, namedtuple
 from concurrent.futures import ThreadPoolExecutor
 from itertools import combinations
 from pathlib import Path
@@ -52,12 +52,22 @@ STACKS = re.compile(rb"^fn (.*): (\d+) own, (\d+) with callees$", re.M)
 # their names, one is built where the result goes. A defer has the stacks that the
 # temporaries of the return had.
 FEWER = {"never.goose": ["given"], "rows.goose": ["rows"], "named.goose": ["either", "last", "chain", "next", "crossed"], "fixed.goose": ["captured"], "large.goose": ["early", "beyond", "bytes", "set", "slices", "growers", "ends"],
-         "exits.goose": ["large", "leaves", "lines"]}
+         "exits.goose": ["large", "leaves", "lines"], "bringing.goose": ["search"], "tied.goose": ["either", "other"], "private.goose": ["outer5"]}
+# And these need more, for results that are put aside, or for one that a call could change before it is given.
+ASIDE = {"exits.goose": ["leave"], "tied.goose": ["main", "build", "first", "second", "last", "before", "calls", "needs"],
+         "bringing.goose": ["both", "one", "count", "past", "goes", "either", "single", "beyond", "adds", "logs"],
+         "private.goose": ["main", "inner", "inner2", "inner3", "inner4", "outer", "outer2", "outer3", "outer4"]}
 # Here the old generator has too few: it builds an array where the result goes that has to be
 # another one.
 MORE = HERE / "mixed" / "counts.goose"
 # And these stay with the old generator, for a reason that is no fault.
-STAYS = {"growing.goose": ("copied", "a copy that the program does not ask for")}
+STAYS = {"growing.goose": [("copied", "a copy that the program does not ask for")],
+         "bringing.goose": [("halves.after", "what a return from leaves with it is not from the IR")]}
+# All those that have to do as the first of them does, and nobody else.
+TIED = {"bringing.goose": [["twice", "twice.holds"], ["both", "one", "count", "past", "goes"], ["either", "single", "beyond"],
+                           ["adds", "adds.logs", "adds.keeps", "adds.more"], ["takes", "takes.gives", "takes.hands", "takes.handed"], ["tidy", "tidy.own"]],
+        "private.goose": [["outer", "inner"], ["outer2", "inner2"], ["outer3", "inner3"], ["outer4", "inner4"], ["outer5", "inner5"]],
+        "tied.goose": [["build", "second", "first"], ["either", "last"], ["other", "before"], ["calls", "needs", "helps"], ["past", "middle", "some"]]}
 BUILDS = re.compile(rb"^building the package .*\n", re.M)
 THREADS = b"JIT mode does not support threads yet"
 TIME = re.compile(rb"\d+(\.\d+)?(?= ?(ns|us|ms|s|sec|seconds)\b)")
@@ -93,12 +103,17 @@ def stacks(args, small, file, choice):
     return most
 
 
-def worse(want, got):
+def worse(want, got, aside=()):
     """What needs more data stacks than before."""
     if isinstance(want, str) or isinstance(got, str):
         return f"{want}\n{got}"
+    got = {name: n for name, n in got.items() if name not in aside}
     more = {name: (n, want.get(name)) for name, n in got.items() if name not in want or n[0] > want[name][0] or n[1] > want[name][1]}
     return f"more than before: {more}" if more else None
+
+
+def puts_aside(args, file):
+    return re.search(rb"^ +aside \d", run(args, [args.goose_ir, "mir", "--stdlib", args.stdlib, str(file)])[1], re.M)
 
 
 def functions(args, small, file, choice="all", *flags):
@@ -108,7 +123,11 @@ def functions(args, small, file, choice="all", *flags):
     lines = [line.split("\t") for line in log.read_text().splitlines()] if log.exists() else []
     for f in (log, log.with_suffix(".c")):
         f.unlink(missing_ok=True)
-    return [(name, what) for name, _, what in lines], result
+    return [Made(name, what, *with_ or [name]) for name, _, what, *with_ in lines], result
+
+
+# `first`: a function that a `return … from` with arrays can leave does as this one does.
+Made = namedtuple("Made", "name what first")
 
 
 def choices(names):
@@ -127,17 +146,24 @@ def differ(choice, got, want, file, *flags):
 def written(args, small, file):
     """A program of mixed/."""
     all = functions(args, small, file)[0]
-    names = [name for name, what in all if what == "ir"]
+    names = [f.name for f in all if f.what == "ir"]
+    first = {f.name: f.first for f in all if f.what == "ir"}
+    leaders = [name for name in names if first[name] == name]
     if not names:
         return f"FAIL {file}\nnone of it comes from the IR"
-    if file.name in STAYS and STAYS[file.name] not in all:
-        return f"FAIL {file}\nnot so: {STAYS[file.name]}"
+    if stay := set(STAYS.get(file.name, [])) - {f[:2] for f in all}:
+        return f"FAIL {file}\nnot so: {stay}"
+    for want in TIED.get(file.name, []):
+        if (tied := [name for name in names if first[name] == want[0]]) != want:
+            return f"FAIL {file}\nthese have to do as the first: {' '.join(tied)}"
 
     def some(choice, *flags, says="ir"):
         named, made = functions(args, small, file, choice, *flags)
-        return [name for name, what in named if what == says] if made[0] == MADE else [readable(made[2])]
-    for choice, want in [("none", []), ("chance:7:0", []), ("chance:7:100", names), (f"range:1:{len(names)}", names[1:]),
-                         *((f"range:{i}:{i + 1}", [name]) for i, name in enumerate(names))]:
+        return [f.name for f in named if f.what == says] if made[0] == MADE else [readable(made[2])]
+    def like(chosen):
+        return [name for name in names if first[name] in chosen]
+    for choice, want in [("none", []), ("chance:7:0", []), ("chance:7:100", names), (f"range:1:{len(names)}", like(names[1:])),
+                         *((f"range:{i}:{i + 1}", like([name])) for i, name in enumerate(names))]:
         if (got := some(choice)) != want:
             return f"FAIL {file}\nchosen: {choice}, but these come from the IR: {' '.join(got)}"
     if some("all", "-g") or not set(names) <= set(some("all", "-g", says="-g")):
@@ -149,10 +175,10 @@ def written(args, small, file):
             if hir[0] != NOT_COVERED and hir != want:
                 return f"FAIL {file}\n" + difference("as MIR" if how else "as HIR", hir, "none", want)
         threads = THREADS in want[2]
-        for choice in choices(names):
+        for choice in choices(leaders):
             got = goose(args, choice, *debug, file, GOOSE_IR_MARK="1")
             ran = {n.decode() for n in RAN.findall(got[2])}
-            if not threads and ran != set(choice.split(",")):
+            if not threads and ran != set(like(choice.split(","))):
                 return f"FAIL {file}\nchosen: {choice}, but this ran: {' '.join(sorted(ran))}"
             got = *got[:2], RAN.sub(b"", got[2])
             if got != want:
@@ -162,11 +188,13 @@ def written(args, small, file):
     if got != want:
         return differ("all", got, want, file, "--stack-reserve 64K")
     want = stacks(args, small, file, "none")
-    for choice in choices(names):
+    for choice in choices(leaders):
         got = stacks(args, small, file, choice)
         if file == MORE and isinstance(want, dict) and isinstance(got, dict):
             continue
         fewer = FEWER.get(file.name, [])
+        if isinstance(want, dict) and isinstance(got, dict):
+            want, got = ({name: n for name, n in some.items() if name not in ASIDE.get(file.name, [])} for some in (want, got))
         if (isinstance(want, str) or isinstance(got, str) or not {*want} - {*fewer} <= {*got} <= {*want}
                 or any(n[0] != want[f][0] and f not in fewer or n[0] > want[f][0] or n[1] != want[f][1] and not fewer or n[1] > want[f][1] for f, n in got.items())):
             return f"FAIL {file} --stacks, GOOSE_IR={choice}\n{got}\nand not\n{want}"
@@ -219,7 +247,7 @@ def failing(args, file):
 def existing(args, small, file):
     """What is wrong or None, the names that come from the IR, why the others do not, and how it was compared."""
     named, made = functions(args, small, file)
-    names = [name for name, what in named if what == "ir"]
+    names = [f.name for f in named if f.what == "ir"]
     wrong = None
     if b"internal error" in made[2]:
         wrong = f"FAIL {file}\n{readable(made[2])}"
@@ -232,7 +260,7 @@ def existing(args, small, file):
         how = "with a module in C, and not run"
     if names and not wrong:
         need = [stacks(args, small, ROOT / file, choice) for choice in ("none", "all")]
-        if (ROOT / file != MORE or any(isinstance(n, str) for n in need)) and (more := worse(*need)):
+        if (ROOT / file != MORE or any(isinstance(n, str) for n in need)) and (more := worse(*need, ASIDE.get(Path(file).name, []))):
             wrong = f"FAIL {file} --stacks\n{more}"
     for debug in ((), ("--debug",)) if names and not wrong and how == "run" else ():
         want, got = goes("none", *debug), goes("all", *debug)
@@ -245,12 +273,12 @@ def existing(args, small, file):
             how = "run, and never print the same"
             if got[0] != want[0] or bool(got[2]) != bool(want[2]) or goes("none", *debug) == want:
                 wrong = differ("all", got, want, file, *debug)
-    return wrong, names, [what for _, what in named if what != "ir"], how
+    return wrong, names, [f.what for f in named if f.what != "ir"], how
 
 
 def by_chance(args, small, seed):
     file = small / f"{seed}.goose"
-    file.write_text(program(seed))
+    file.write_text(program(seed, seed % 3 > 0))
     debug = ("--debug",) * (seed % 2)
     want = run(args, [args.goose_ir, "run", "--stdlib", args.stdlib, *debug, str(file)])
     if refusal(want):
@@ -258,10 +286,12 @@ def by_chance(args, small, seed):
     named, made = functions(args, small, file)
     old, new = (stacks(args, small, file, choice) for choice in ("none", "all"))
     # What fails without c.h is no surprise.
-    if not (isinstance(old, str) and VOID.search(old.encode())) and (more := worse(old, new)):
+    if not (isinstance(old, str) and VOID.search(old.encode())) and (more := worse(old, new)) and not puts_aside(args, file):
         return "different", 0, f"FAIL {file} --stacks\n{more}"
-    void = False
+    void = wrong = False
     for choice in ("none", "all", f"chance:{seed}:50", f"chance:{seed + 1}:50"):
+        if wrong and choice != "all":
+            continue
         got = goose(args, choice, *debug, file)
         # If it fails without c.h, that is no surprise with it.
         if VOID.search(got[2]) and (void or choice == "none"):
@@ -270,8 +300,14 @@ def by_chance(args, small, seed):
         # The interpreter may be stopped before what is much faster has ended.
         slow = want[0] is None and got[1].startswith(want[1])
         if got != want and not slow and not (endless(got) and endless(want) and (got[1].startswith(want[1]) or want[1].startswith(got[1]))):
+            # The other generator can bring an array wrongly, or lose one that is there.
+            if choice == "none" and seed % 3 > 0:
+                wrong = True
+                continue
             return "different", 0, f"FAIL {file}\n" + difference(f"GOOSE_IR={choice}", got, "as HIR", want)
-    return "without C from today's generator" if void else "same", sum(what == "ir" for _, what in named), None
+    if wrong:
+        return "same, and wrong from today's generator", sum(f.what == "ir" for f in named), None
+    return "without C from today's generator" if void else "same", sum(f.what == "ir" for f in named), None
 
 
 def native(args, small, pool):
@@ -372,7 +408,7 @@ def main():
             for i, text in enumerate(dict.fromkeys(PROGRAMS + OTHERWISE)):
                 files.append(small / f"failure{i}.goose")
                 files[-1].write_text(text)
-            files.append(HERE / "programs" / "drops.goose")
+            files += [HERE / "programs" / f for f in ("drops.goose", "bringing.goose", "foreign.goose")]
             first = pool.map(lambda f: written(args, small, f), OURS)
             second = pool.map(lambda f: failing(args, f), files)
             known = [f.relative_to(ROOT) for d in ("test", "samples", "bench/goose", "ir/test/mixed") for f in sorted((ROOT / d).rglob("*.goose"))]

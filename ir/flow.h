@@ -195,14 +195,15 @@ template<typename T> struct FlowWalk : Checks {
         return left;
     }
 
-    // The same where a call can be left, which can say itself what is done then.
+    // The same where the function is left, if the operation says itself what is done then.
     State leaving;
-    State Leave(const Op &call) {
-        if (call.blocks.empty()) return Leave(0);
+    State Leave(const Op &o) {
+        auto left = LeftBlock(o);
+        if (!left) return Leave(0);
         // It need not come to its end.
         auto outer = exchange(leaving, State { false, at.has });
         auto cur = op;
-        Walk(call.blocks[0]);
+        Walk(*left);
         op = cur;
         return exchange(leaving, outer);
     }

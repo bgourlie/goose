@@ -180,6 +180,16 @@ PLACES = [
     ("fn f(n: i64) -> i64[>..] { let a: i64[>..] = [n, { let b: i64[>..] = block { [n, if n > 1 { break [n, 7]; } else { 2 }] }; if n > 8 { "
      "return b; } b.len }]; return a; }",
      "take result 0, @a; take 0, @b; give @a; build result 0; copy $r, @b; give @b; give @b; keep result 0, @a", 0),
+    # What a return from brings is copied if something was given back below it, and twice where it is put aside.
+    ("fn f(n: i64) -> i64[>..] { fn k() { if n > 1 { return [n, n] from f; } } k(); return [n]; }",
+     "build result 0", 0),
+    ("fn f(n: i64) -> i64[>..] { let a: i64[>..] = list(n); fn k() { if n > 1 { return [n, n] from f; } } k(); return a; }",
+     "take result 0, @a; give @a; keep result 0, @a", 2),
+    ("fn f(n: i64) -> i64[>..] { let a: i64[>..] = list(n); fn k() { defer a.push(1); if n > 1 { return [n, n] from f; } } k(); return a; }",
+     "take result 0, @a; give @a; keep result 0, @a", 4),
+    ("fn f(n: i64) -> i64[>..] { let a: i64[>..] = list(n); fn k() { if n > 1 { return [n, n] from f; } } fn l() { defer a.push(1); k(); } l(); "
+     "return a; }",
+     "take result 0, @a; give @a; keep result 0, @a", 6),
 ]
 
 FIRST = "print as $t { build init @a as $a { write $a, 1:i64 } render $t, @a }"
@@ -196,4 +206,28 @@ TAKEN = [
      "} break :b } } return", "take 0, @b; print 1; take 2, @a; give @a; give @b"),
     ("block :b { defer { local @c: i64[>..] build init @c as $c { } } print as $t { break :b } } return", "print 0; take 0, @c; give @c; take 0, @c#2; give @c#2"),
     ("block :b { defer { local @c: i64[>..] build init @c as $c { } } scope { local @a: i64[>..] build init @a as $a { } break :b } } return", "take 0, @a; give @a; take 0, @c; give @c; take 0, @c#2; give @c#2"),
+    # What a return from can put aside is behind what is there already: one that only its first block uses comes after it, and
+    # one that both use before it.
+    ("return } fn k(%r: i64[>..]&) { local @c: i64[>..] defer { push %r.*, 1:i64 } return from h { build init @c as $c { } build result 0 as $r { "
+     "copy $r, @c } } } fn h() -> i64[>..] { exit 0:i64", "aside 0; take 1, @c; give @c"),
+    ("return } fn k(%r: i64[>..]&) { local @c: i64[>..] defer { push %r.*, 1:i64 push @c, 1:i64 } return from h { build init @c as $c { } build "
+     "result 0 as $r { copy $r, @c } } } fn h() -> i64[>..] { exit 0:i64", "take 0, @c; aside 1; give @c"),
+    # An array that is a result has its place before the return from, and the result of another function is none.
+    ("return } fn k(%c: bool) -> i64[>..] { local @a: i64[>..] return from h { print as $t { } build init @a as $a { } if %c { return { build "
+     "result 0 as $r { move $r, @a } } } build result 0 as $s { } } } fn h() -> i64[>..] { exit 0:i64", "take result 0, @a; print 0; give @a"),
+    ("return } fn k(%c: bool) -> i64[>..] { local @a: i64[>..] build init @a as $a { } if %c { return from h { build result 0 as $r { move $r, @a "
+     "} } } exit 0:i64 } fn h() -> i64[>..] { exit 0:i64", "take 0, @a; give @a"),
+    # Nothing is put aside for what changes before there is something of a result, or gets shorter while it waits. If
+    # nobody knows how much that would be, the function stays HIR.
+    ("return } fn k(%r: i64[>..]&, %c: bool) -> i64[>..] { return from h { if %c { return { build result 0 as $s { } } } if %c { return from f2 { "
+     "build result 0 as $t { } } } push %r.*, 1:i64 build result 0 as $r { } } } fn f2() -> i64[>..] { exit 0:i64 } fn h() -> i64[>..] { exit "
+     "0:i64", ""),
+    ("return } fn k(%r: i64[>..]&) { defer { truncate %r.*, 0:i64 } return from h { build result 0 as $r { } } } fn h() -> i64[>..] { exit 0:i64", ""),
+    ("return } fn k(%r: i64[>..]&) { defer { build assign %r.* as $b { } } return from h { build result 0 as $r { } } } fn h() -> i64[>..] { exit 0:i64", ""),
+    ("return } fn k(%r: i64[>..]&) { return from h { scope { push %r.*, 1:i64 build result 0 as $r { } } } } fn h() -> i64[>..] { exit 0:i64", ""),
+    ("return } fn k(%r: i64[>..]&) { return from h { scope { build result 0 as $r { } push %r.*, 1:i64 } } } fn h() -> i64[>..] { exit 0:i64", "aside 0"),
+    ("return } fn k(%r: i64[>..]&) { return from h { scope { build result 0 as $r { } } push %r.*, 1:i64 } } fn h() -> i64[>..] { exit 0:i64", "aside 0"),
+    ("return } fn k() { local @a: i64[>..] build init @a as $a { } %r = ref @a %s = ref %r.* defer { push %s.*, 1:i64 } return from h { build result 0 as $r { } } } "
+     "fn h() -> i64[>..] { exit 0:i64", "take 0, @a; give @a"),
+    ("return } declare fn e() return from { ? } fn k(%r: i64[>..]&) { defer { push %r.*, 1:i64 } call e() !1 return", "call e()"),
 ]

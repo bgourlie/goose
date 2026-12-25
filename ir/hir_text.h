@@ -259,10 +259,8 @@ struct Printer {
         Position(op.pos);
         if (shallow) return;
         for (size_t i = 0; i < op.blocks.size(); i++) {
-            if (i) {
-                if (op.blocks[i].ops.empty()) break;
-                s += " else";
-            }
+            if (i && op.kind == OP_IF && op.blocks[i].ops.empty()) break;
+            if (i) s += op.kind == OP_IF ? " else" : " left";
             Body(op.blocks[i], ind, i ? nullptr : &op);
         }
         if (!region) Note(&op, nullptr);
@@ -843,6 +841,7 @@ struct Reader {
                     returning.push_back(from ? op.callee : (int)(f - m.functions.data()));
                     op.blocks.push_back(ReadBlock());
                     returning.pop_back();
+                    if (from && Take("left")) op.blocks.push_back(ReadBlock());
                 }
                 break;
             }

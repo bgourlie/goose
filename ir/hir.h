@@ -150,6 +150,7 @@ using Operand = variant<Val, Place, StorageRef, SinkRef, Text>;
     X(COPY,          "copy",           "$a",    '0', "") \
     X(MOVE,          "move",           "$p",    '0', "H") \
     X(DROP,          "drop",           "$",     '0', "M") \
+    X(ASIDE,         "aside",          "N",     '0', "M") \
     X(PRINT,         "print",          "",      '0', "R") \
     X(RENDER,        "render",         "$x",    '0', "") \
     /* Control. */ \
@@ -215,12 +216,19 @@ struct Op {
     vector<Operand> args;       // A call's: values, then storage, then sinks.
     vector<Block> blocks;
     TypeId type = NOTYPE;       // conv and wrap: the type to convert to.
-    int num = -1;               // build, take and keep result: which one, from 0. take: the stack.
+    int num = -1;               // build, take and keep result: which one, from 0. take, aside: the stack.
                                 // print, in MIR: the stack that its text is on.
                                 // call, in MIR: the first of the function's stacks that the callee may use.
     int label = -1;             // block and loops: its name, or -1. break, continue: its target.
     int callee = -1;            // call: Module::functions. return from: the function it leaves.
 };
+
+// What is done when a call is left, or when a `return … from` that brings arrays leaves the
+// function. nullptr: it does not say.
+inline const Block *LeftBlock(const Op &o) {
+    if (o.kind == OP_CALL && !o.blocks.empty()) return &o.blocks[0];
+    return o.kind == OP_RETURN_FROM && o.blocks.size() == 2 ? &o.blocks[1] : nullptr;
+}
 
 inline bool Loops(const Op &o) { return o.kind == OP_LOOP || o.kind == OP_COUNT || o.kind == OP_FOR || o.kind == OP_FOR_REF; }
 

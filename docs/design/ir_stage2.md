@@ -5,7 +5,7 @@ the work goes, what each has to show, and when to stop. Each step still gets a s
 of its own before it is built. If one finds that this plan has to change, it is changed
 here in the same commit.
 
-**Where it is:** steps 1 to 7 are done, and the first half of 8.
+**Where it is:** steps 1 to 8 are done, without 8b.
 
 ## 1. What it is for
 
@@ -50,8 +50,8 @@ functions in them, 2,469 are covered. About that many come within reach step by 
 | `defer`, `return … from`, and exits while something is built | 2,468 | 647 | 8 |
 
 Step 2 came to 770, in 362 programs, step 3 to 1,578, in 506, step 4 to 1,844, in 555,
-step 5 to 1,884, in 558, step 6 to 2,260, in 634, step 7 to 2,346, in 640, and the first half of
-step 8 to 2,421, in 645.
+step 5 to 1,884, in 558, step 6 to 2,260, in 634, step 7 to 2,346, in 640, and step 8 to 2,431,
+in 644.
 
 In `bench/goose` it is 31 of 170 functions, and 4 of 32 programs as a whole. That is
 still too little to judge speed.
@@ -239,15 +239,37 @@ that brings an array:
 The first two make a copy that would not be needed if the array lies on another stack after
 all, which a function cannot tell. That is the exception to decision 6. One stack for the
 whole way would need one copy at most. It needs functions that know of it on the whole way, and
-so it has to wait until today's generator is not among them.
+so it has to wait until today's generator is not among them. Until then each function on the way that
+puts a result aside copies it twice, so what a return costs grows with the length of the
+array times the number of these functions. A program made to show it, with long arrays and
+a defer on each level, took 3 to 4 times as long, and a deep recursion 100 times. Step 10 measures
+it, and also whether it is worth looking at run time if the two stacks are the same one.
 
 **If the functions come from both generators, a program can go wrong that is right with either.**
 In `build`, let there be two arrays that are returned by their names, each by another `return`.
 Today's generator builds none of them where the result goes, but the IR can do that with one. If
-`fill` comes from today's generator then, its defer pushes over the `[9, 9]`. The same can happen
-in a function that only gives on the result of another, since that is built in the same place. So the
-IR may name a result in a function that a `return … from` brings an array to or through only if
-today's generator names the same array for it, or if all functions on the way come from the IR.
+`fill` comes from today's generator then, its defer pushes over the `[9, 9]`. Or let `fill` add
+two elements in its defer, and a function between it and `build` take them away again. In today's
+C they lie behind the `[9, 9]`, and in that from the IR in front of it. Each is right for itself,
+but together the second takes a part of the `[9, 9]`.
+
+It needs no defer. `return xs.pop(), [9] from f` takes an element away before it builds the `[9]`, and
+today's generator goes by where the stack ended before that.
+
+So the functions that such a `return … from` can leave, and those that it goes to, are all made
+from the IR, or none is. Only those can come from either that have nothing to do with arrays that
+grow, but for bringing them. It would be enough if a function changed none that can be where the
+result goes. But the two generators do not agree about where an array is, and all that this would
+bring is 3 functions in the tests and samples. As it is, 15 that could come from the IR stay with
+today's generator, since another one of their group is not covered yet.
+
+A function that is only called on the way can come from either as well: each operation of the IR
+that makes an array longer or shorter does the same to the top of a stack as today's generator
+does, whatever is there.
+
+One limit is left. When a `return … from` leaves an `append` that has written something, today's
+generator leaves that behind the array, which is a mistake for itself: a `push` after it is lost. A
+program where that goes well by chance can give something else with functions from both.
 
 ## 6. Steps
 

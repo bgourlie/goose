@@ -1,6 +1,6 @@
 """Random programs for compare.py, of what the translation to HIR covers.
 
-    python randoms.py SEED
+    python randoms.py SEED [--brings]
 
 prints one. A seed gives the same program with the same version of Python. They
 print what they have changed, and mostly end by themselves; some fail on the way,
@@ -96,8 +96,9 @@ class Program:
     READING = PLAIN + ["loop_array", "refer", "rebind"]
     OWNING = READING + ["grow", "shrink"]
 
-    def __init__(self, seed):
+    def __init__(self, seed, brings):
         self.r = random.Random(seed)
+        self.brings = brings
         self.names = 0
         self.scopes = []            # What each block has: name -> (type, whether it can be assigned to).
         self.functions = OTHERS + PLAIN     # What can be called here.
@@ -500,7 +501,20 @@ class Program:
             ends = f"return{' ' + self.value(result, 0) if result else ''} from {name};"
             lines.append(f"fn {leaver}({p}: i64) -> i64 {{ if {p} & {self.r.choice([1, 3, 3])} == {self.r.randint(0, 1)} {{ {ends} }} return {p} ^ 5; }}")
             self.functions.append((leaver, ["i64"], "i64", True))
+        leavers = [self.bringing(name, result) for _ in range(self.r.randint(1, 2))] if self.brings and "[>" in (result or "") else []
+        lines += [text for _, text in leavers]
         lines += [self.statement(d) for _ in range(self.r.randint(3, 6) if top else self.r.randint(1, 3))]
+        for leaver, _ in leavers:
+            # It is called while something is being built, or in a function between them.
+            call, h = f"{leaver}({self.value('i64', 0)})", self.name("h")
+            known = [n for n, _ in self.variables(self.of("i64[>..]", "i64[>..]&", "i64[>..<]"))]
+            n = self.r.choice(known) if known else None
+            ways = [f"print({call});", f"print([{self.value('i64', 1)}, {call}]);", f"fn {h}() {{ {self.defer(1)} {self.statement(1)} print({call}); }} {h}();"]
+            if n:
+                ways += [f"{n}.push({call});", f"{n}.append([{n}.len, {call}]);", f"{n} = [{self.value('i64', 0)}, {call}];",
+                         f"fn {h}() {{ defer {{ {n}.push(7); print({n}); }} print({call}); }} {h}();"] * 2
+            lines.append(self.r.choice(ways))
+            self.far = True
         lines.append(last)
         if result:
             lines.append(self.value(result, 2) if ", " not in result and "&" not in result and "[:]" not in result and self.chance(0.3) else f"return {self.returned(result, 2)};")
@@ -509,6 +523,19 @@ class Program:
         self.functions = self.functions + [(name, takes, result, far)]
         head = f"{'recursive ' if left else ''}fn {name}({', '.join(f'{p}: {t}' for p, (t, _) in parameters.items())}){' -> ' + result if result else ''}"
         return f"{head} {{\n{own}    " + "\n    ".join(lines) + "\n}\n" if top else f"{head} {{ {' '.join(lines)} }}"
+
+    def bringing(self, target, result):
+        """A function in it that ends it, now and then, with arrays that can grow. It may
+        have something to do before that."""
+        outer = self.scopes, self.returns, self.functions, self.current
+        name, p = self.name("h"), self.name("p")
+        self.scopes, self.returns, self.current = self.scopes + [{p: ("i64", False)}], [("", "i64"), (f" from {target}", result)], name
+        before = [self.statement(1) for _ in range(self.r.randint(0, 2))]
+        d = self.r.randint(0, 2)
+        ends = f"return {', '.join(self.given(t, d) for t in result.split(', '))} from {target};"
+        self.scopes, self.returns, self.functions, self.current = outer
+        self.functions = self.functions + [(name, ["i64"], "i64", True)]
+        return name, f"fn {name}({p}: i64) -> i64 {{ {' '.join(before)} if {p} & {self.r.choice([1, 3, 3])} == {self.r.randint(0, 1)} {{ {ends} }} return {p} ^ 5; }}"
 
     # ---- Statements
 
@@ -682,8 +709,10 @@ class Program:
         return f"assert({self.value('bool', d)} || {self.value('bool', d)});"
 
 
-def program(seed):
-    p = Program(seed)
+def program(seed, brings=False):
+    """`brings`: more returns to functions further out that bring them arrays that can grow. The
+    compiler's own generator does not get all of these right."""
+    p = Program(seed, brings)
     text, plain = LIBRARY, []
     for p.plain, known in (1, PLAIN), (2, PLAIN + READING), (3, PLAIN + READING + OWNING):
         p.functions = known + plain
@@ -704,4 +733,4 @@ def program(seed):
 
 
 if __name__ == "__main__":
-    print(program(int(sys.argv[1])))
+    print(program(int(sys.argv[1]), "--brings" in sys.argv))

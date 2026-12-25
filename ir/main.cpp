@@ -22,7 +22,7 @@
 //       --unchecked, a use of a variable without a value is only a mistake if it
 //       happens. With --leads, where references lead is compared with what `leads`
 //       says, and not with the roots. With --copied, the last line on standard error
-//       says how many elements `copy` and `move` have copied.
+//       says how many elements `copy` and `move` have copied, and results that were moved.
 //   goose-ir mir [--types] FILE
 //       Prints it with each function made into MIR that can be (lower.h), and before the
 //       others why not, as a comment. With --mir, `verify` and `run` take it like that.

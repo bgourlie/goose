@@ -21,7 +21,9 @@ only what they printed until then is compared, and the program counts as too muc
 With --random N it takes N random programs instead, those of the seeds from --seed
 on. `python ir/test/randoms.py SEED` prints one. A difference can also be a fault of
 the compiler, of the kind that WRONG has. One of these is so common there (VOID) that such
-a program is only compared as HIR and as MIR, and counts as "without C".
+a program is only compared as HIR and as MIR, and counts as "without C". Two of three
+have more returns to functions further out that bring arrays which can grow. If the compiler
+has something else there, that counts as "wrong", and is a failure only if it is so often.
 """
 import argparse
 import os
@@ -156,7 +158,8 @@ def compare(args, file, debug):
         if ours[1].startswith(theirs[1]) or theirs[1].startswith(ours[1]):
             return "too much", readable(ours[2]).strip().split("\n")[-1] or "it had to be stopped"
     void = args.random and VOID.search(theirs[2])
-    if (ours != theirs and not void) or crashed:
+    wrong = args.random and Path(file).name.startswith("brings") and ours != theirs and ours[0] != MISTAKE
+    if (ours != theirs and not void and not wrong) or crashed:
         return differ("as HIR", ours, "by the compiler", theirs)
     # The compiler's warnings come with the program, and not with its text.
     code, output, errors = run(args, [args.goose_ir, "run", "-"], hir[1])
@@ -166,7 +169,7 @@ def compare(args, file, debug):
         code, output, errors = run(args, [args.goose_ir, "run", *how, "-"], hir[1])
         if (code, output, hir[2] + errors) != ours:
             return differ(f"as MIR ({' '.join(how)})", (code, output, hir[2] + errors), "as HIR", ours)
-    return ("without C" if void else "same"), ""
+    return "without C" if void else "wrong" if wrong else "same", ""
 
 
 def mended(args, wrong, file):
@@ -207,7 +210,8 @@ def main():
     with ThreadPoolExecutor(args.jobs) as pool:
         if args.random:
             for seed in range(args.seed, args.seed + args.random):
-                (small / f"random{seed}.goose").write_text(program(seed))
+                brings = seed % 3 > 0
+                (small / f"{'brings' if brings else 'random'}{seed}.goose").write_text(program(seed, brings))
             args.files = [small]
         elif everything:
             for i, text in enumerate(dict.fromkeys(PROGRAMS)):
@@ -246,7 +250,7 @@ def main():
         print(f"in WRONG, but the compiler gets it right: {text}")
     for reason, n in reasons.most_common():
         print(f"{n:6} not covered: {reason}")
-    print(", ".join(f"{ways[w]} {w}" for w in ("same", "different", "too much", "without C", "not covered", "refused")))
+    print(", ".join(f"{ways[w]} {w}" for w in ("same", "different", "wrong", "too much", "without C", "not covered", "refused")))
     compared = ways["same"] + ways["different"] + ways["too much"]
     if not compared:
         print("nothing was compared")
@@ -256,7 +260,7 @@ def main():
         print(f"what failed is still in {small}")
     else:
         small.rmdir()
-    failed = failed or not compared
+    failed = failed or not compared or ways["wrong"] * 20 > compared
     print("FAILED" if failed else "passed")
     return 1 if failed else 0
 

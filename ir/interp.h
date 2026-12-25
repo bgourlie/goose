@@ -47,8 +47,9 @@ struct Interpreter {
 
     // A data stack: the cells of what has a place on it, one behind the other, and
     // behind those what is being built. The top is where that ends, in bytes as in C.
-    // The text of a `print` has one to itself.
-    struct Stack { Cells cells; int64_t top = 0; vector<Object *> on; bool text = false; };
+    // The text of a `print` has one to itself, and so has a result that was put aside: that is
+    // `other`. `waits`: a result that is on its way goes there, and nothing else until then.
+    struct Stack { Cells cells; int64_t top = 0; vector<Object *> on; const char *other = nullptr; bool waits = false; };
 
     // Storage. An array lies in it with all its elements' cells in a row, those
     // of arrays in arrays too.
@@ -103,11 +104,13 @@ struct Interpreter {
         bool raised = false;    // It has begun.
         size_t start = 0;       // Of a result and of what is appended: which cell of the stack is its first,
         int64_t base = 0;       // and which byte.
+        int64_t end = 0;        // Where the stack ended when it last wrote, or began.
         bool dropped = false;   // It has been given up.
     };
 
-    // What a return has built of one of its results.
-    struct Result { Cells cells; Stack *stack = nullptr; size_t start = 0; int64_t base = 0, end = 0; bool there = false; };
+    // What a return has built of one of its results, in `cells` or on a stack. `was`: where it
+    // lay last on the stack that it goes to.
+    struct Result { Cells cells; Stack *stack = nullptr; size_t start = 0; int64_t base = 0, end = 0; bool there = false; int64_t was = -1; };
 
     // Where each value lies in a frame.
     struct Layout { vector<int64_t> at; int64_t cells = -1; };
@@ -143,7 +146,8 @@ struct Interpreter {
         int64_t round;          // Of a loop.
         Building building;      // Of a region.
         vector<Result> results; // Of a return.
-        unique_ptr<Exit> pending;   // Of what is done when a call is left: the exit, which goes on after it.
+        unique_ptr<Exit> pending;   // Of a left block: the exit, which goes on after it.
+        vector<Stack *> aside;      // Those that have the results of a `return … from`, if it says so.
     };
 
     // Used up to the numbers given: what is behind them is kept, since each has
@@ -154,7 +158,7 @@ struct Interpreter {
     Frame *fr = nullptr;        // The last.
     deque<Stack> stacks;        // Those that MIR numbers.
     const Op *op = nullptr;     // The current.
-    int64_t copied = 0;         // How many elements `copy` and `move` have copied.
+    int64_t copied = 0;         // How many elements `copy` and `move` have copied, and results that were moved.
     int64_t held = 0;           // The cells of all active calls: their values and arrays of a fixed size.
 
     vector<int64_t> sizes;      // In cells, of each type,
@@ -433,7 +437,7 @@ struct Interpreter {
         while (stacks.size() <= at) stacks.emplace_back();
         auto &s = stacks[at];
         if (!s.on.empty()) Mistake(cat(s.on.back()->name, " has its place on this stack"));
-        if (s.text) Mistake("a line of text is on this stack");
+        if (s.other) Mistake(cat(s.other, " is on this stack"));
         return s;
     }
 
@@ -489,6 +493,7 @@ struct Interpreter {
 
     // Puts elements at the top.
     void Raise(Stack &s, TypeId elem, const Cells &cells) {
+        if (s.waits && !cells.empty()) Mistake("a result that is on its way waits on this stack");
         Extend(s.cells, cells.data(), cells.size());
         s.top += (int64_t)cells.size() / sizes[elem] * bytes[elem];
     }
@@ -691,6 +696,7 @@ struct Interpreter {
         a.building.begun = a.building.raised = a.building.dropped = false;
         a.results.clear();
         a.pending.reset();
+        a.aside.clear();
         if (b.sink >= 0) fr->sinks[b.sink] = &a.building;
         return a;
     }
@@ -768,32 +774,60 @@ struct Interpreter {
         if (b.stack && b.to && !exchange(b.raised, true)) {
             auto &s = Behind(*b.to, true);
             b.start = s.cells.size();
-            b.base = s.top;
+            b.base = b.end = s.top;
         }
         return b;
     }
+    // Nothing else may have changed the stack that a region writes to since it did so last.
+    void Undisturbed(const Building &b) {
+        if (b.stack && b.kind != OP_PRINT && (!b.to || b.raised) && b.stack->top != b.end) Mistake("its stack does not end any more where this region has written last");
+    }
     void Put(Building &b, TypeId elem, const Cells &cells) {
-        if (b.stack && b.to) Behind(*b.to, false);
-        if (b.stack) Raise(*b.stack, elem, cells);
-        else Extend(b.cells, cells.data(), cells.size());
+        Undisturbed(b);
+        if (!b.stack) { Extend(b.cells, cells.data(), cells.size()); return; }
+        Raise(*b.stack, elem, cells);
+        b.end = b.stack->top;
     }
 
-    // The return that a `build result` around this belongs to.
-    Active &Returning() {
-        auto i = nactive - 1;
-        while (!active[i].op || (active[i].op->kind != OP_RETURN && active[i].op->kind != OP_RETURN_FROM)) i--;
+    static bool Returns(const Op *o) { return o && (o->kind == OP_RETURN || o->kind == OP_RETURN_FROM); }
+
+    // The return that a `build result` in this block, or in one before it, belongs to.
+    Active &Returning(size_t i) {
+        while (!Returns(active[i].op)) i--;
         return active[i];
     }
+    Active &Returning() { return Returning(nactive - 1); }
 
-    // The data stack on which the caller wants a result. There is none if that is HIR.
+    // Which of its results that grow this is.
+    size_t Nth(const Function &f, int result) const {
+        return (size_t)count_if(f.results.begin(), f.results.begin() + result, [&](auto t) { return Ty(t).kind == T_GROW; });
+    }
+
+    // The data stack on which the caller of a frame wants a result. There is none if that is HIR.
+    Stack *Wanted(size_t frame, int result) {
+        auto call = frames[frame].call;
+        if (!call) return nullptr;
+        auto &f = *frames[frame].f;
+        return frames[frame - 1].sinks[get<SinkRef>(call->args[f.params.size() + f.with.size() + Nth(f, result)]).id]->stack;
+    }
+    // On the way there, an array of this function's own cannot be below it.
     Stack *Wanted(int result) {
-        if (!fr->call) return nullptr;
-        auto &f = *fr->f;
-        auto nth = f.params.size() + f.with.size();
-        for (auto i = 0; i < result; i++) nth += Ty(f.results[i]).kind == T_GROW;
-        auto s = frames[nframes - 2].sinks[get<SinkRef>(fr->call->args[nth]).id]->stack;
+        auto s = Wanted(nframes - 1, result);
         if (s && !s->on.empty() && s->on.back()->placed == nframes - 1) Mistake(cat(s->on.back()->name, " has its place on this stack"));
         return s;
+    }
+
+    // The frame of the function with this number that is called last.
+    size_t Last(int function) const {
+        auto i = nframes - 1;
+        while (frames[i].f != &m.functions[function]) i--;
+        return i;
+    }
+    // That which an exit goes to.
+    size_t Last(const Exit &exit) const {
+        auto i = nframes - 1;
+        while (frames[i].body != exit.to) i--;
+        return i;
     }
 
     // The return that a sink's region builds a result of, and which one.
@@ -819,8 +853,6 @@ struct Interpreter {
         s.top = base;
     }
 
-    static bool Returns(const Op *o) { return o && (o->kind == OP_RETURN || o->kind == OP_RETURN_FROM); }
-
     // Whether both build the same. Of a result, that is so if they are of the same return.
     static bool SameTarget(const Active &a, const Active &b) {
         return a.op && b.op && a.op->kind == b.op->kind && Info(a.op->kind).Has('R') && a.op->kind != OP_PRINT && a.op->num == b.op->num && a.building.to == b.building.to;
@@ -836,7 +868,9 @@ struct Interpreter {
             for (auto j = i + 1; j < nactive && !(b.kind == OP_BUILD_RESULT && Returns(active[j].op)); j++)
                 if (SameTarget(active[j], a) && !active[j].building.dropped) Mistake("a region in it has taken its place");
             if (b.to && Ty(b.to->type).kind == T_FIXED) Mistake("an array of a fixed size is not given up");
-            if (b.kind == OP_PRINT) b.stack->text = false;
+            // One of the others can have been replaced by one in it that has reached its end.
+            if (b.kind == OP_BUILD_APPEND || b.kind == OP_BUILD_RESULT) Undisturbed(b);
+            if (b.kind == OP_PRINT) b.stack->other = nullptr;
             else if (b.kind == OP_BUILD_APPEND) { if (b.raised) Lower(*b.stack, b.start, b.base); }
             else if (b.to) Lower(Behind(*b.to, false), b.to->start + Count(*b.to), EndOf(*b.to));
             else if (b.stack) Lower(*b.stack, b.start, b.base);
@@ -863,6 +897,9 @@ struct Interpreter {
     void Instead(Object &o) {
         if (!fr->f->mir || !o.open || Ty(o.type).kind != T_GROW) return;
         auto &s = Behind(o, false);
+        auto i = nactive;
+        while (i-- && !(active[i].building.to == &o && active[i].building.raised && !active[i].building.dropped)) {}
+        if (s.top != (i < nactive ? active[i].building.end : EndOf(o))) Mistake(cat("something else lies behind ", o.name));
         s.top = EndOf(o);
         s.cells.resize(o.start + Count(o));
     }
@@ -887,24 +924,33 @@ struct Interpreter {
         auto &b = Enter(o.blocks[0], &o).building;
         b.kind = o.kind;
         b.to = to;
-        if (o.kind == OP_PRINT && fr->f->mir) (b.stack = &Free((size_t)o.num))->text = true;
-        // That of a `return from` is not looked for yet.
-        if (o.kind == OP_BUILD_RESULT && fr->f->mir && Returning().op->kind == OP_RETURN && (b.stack = Wanted(o.num))) {
+        if (o.kind == OP_PRINT && fr->f->mir) (b.stack = &Free((size_t)o.num))->other = "a line of text";
+        if (o.kind == OP_BUILD_RESULT && fr->f->mir) {
+            auto &ret = Returning();
+            auto here = ret.op->kind == OP_RETURN;
+            if (here) b.stack = Wanted(o.num);
+            else if (ret.aside.empty()) b.stack = Wanted(Last(ret.op->callee), o.num);
+            else b.stack = ret.aside[Nth(m.functions[ret.op->callee], o.num)];
+            if (!b.stack) return;
             b.start = b.stack->cells.size();
             b.base = b.stack->top;
             // It takes the place of one around it here, too. But a return further out builds its
-            // own in the same place.
+            // own in the same place, while that of a `return … from` is behind all others.
             auto found = false, further = false;
             for (auto i = nactive - 1; i-- > fr->body;) {
                 auto &a = active[i];
-                if (Returns(a.op)) {
-                    if (further && a.op->kind == OP_RETURN && a.results[o.num].there) Mistake(cat("the return around it has not given up its result ", o.num));
-                    further = true;
-                } else if (a.op && a.op->kind == o.kind && a.op->num == o.num && a.building.stack == b.stack && !a.building.dropped) {
-                    if (further) Mistake(cat("the return around it has not given up its result ", o.num));
-                    if (!exchange(found, true)) Lower(*b.stack, b.start = a.building.start, b.base = a.building.base);
+                further |= &a == &ret;
+                auto same = a.op && a.op->kind == o.kind && a.op->num == o.num && !a.building.dropped;
+                if (!further) {
+                    if (same && !exchange(found, true)) {
+                        Undisturbed(a.building);
+                        Lower(*b.stack, b.start = a.building.start, b.base = a.building.base);
+                    }
+                } else if (here && &a != &ret && (same ? Returning(i).op->kind == OP_RETURN : a.op && a.op->kind == OP_RETURN && a.results[o.num].there)) {
+                    Mistake(cat("the return around it has not given up its result ", o.num));
                 }
             }
+            b.end = b.base;
         }
         if (!to) return;
         b.nth = ++to->open;
@@ -923,11 +969,62 @@ struct Interpreter {
         active[nactive - 1].leaving = make_unique<Exit>(Exit { kind, to, std::move(values), std::move(results) });
     }
 
-    void Return(const Op &o, Cells values, vector<Result> results = {}) {
-        auto i = nframes - 1;
-        if (o.kind == OP_RETURN_FROM) {
-            while (frames[i].f != &m.functions[o.callee]) i--;
+    // The results of a `return … from` are on their way, and something is done first. That may
+    // not need the room behind the tops of the stacks that they go to, unless they were put aside.
+    void Wait(const Exit &exit, bool waits) {
+        auto to = Last(exit);
+        for (size_t i = 0; i < exit.results.size(); i++)
+            if (exit.results[i].there) if (auto s = Wanted(to, (int)i)) s->waits = waits;
+    }
+    // Takes one off its stack.
+    void Off(Result &r) {
+        if (!r.stack) return;
+        if (r.end != r.stack->top) Mistake("something lies behind a result");
+        r.cells.assign(r.stack->cells.begin() + r.start, r.stack->cells.end());
+        Lower(*r.stack, r.start, r.base);
+        r.stack = nullptr;
+    }
+    // All that is to be done has been done. They are where their stacks end now.
+    void Leave(Active &a) {
+        if (!a.pending) Mistake("nothing is being left");
+        Wait(*a.pending, false);
+        auto to = Last(*a.pending);
+        for (size_t i = 0; i < a.pending->results.size(); i++) {
+            auto &r = a.pending->results[i];
+            if (!r.there) continue;
+            Off(r);
+            auto s = Wanted(to, (int)i);
+            if (s && r.was != s->top) copied += (int64_t)r.cells.size() / sizes[Ty(frames[to].f->results[i]).sub];
+            r.was = s ? s->top : -1;
         }
+        for (auto s : a.aside) s->other = nullptr;
+        a.aside.clear();
+        a.leaving = std::move(a.pending);
+    }
+    // Puts them there that a call has brought.
+    void PutAside(Active &a, size_t first) {
+        auto &f = a.pending ? *frames[Last(*a.pending)].f : m.functions[a.op->callee];
+        for (size_t i = 0; i < f.results.size(); i++) {
+            if (Ty(f.results[i]).kind != T_GROW) continue;
+            auto &s = Free(first++);
+            s.other = "a result that was put aside";
+            a.aside.push_back(&s);
+            if (!a.pending) continue;
+            auto &r = a.pending->results[i];
+            r.stack = &s;
+            r.start = s.cells.size();
+            r.base = s.top;
+            r.was = -1;
+            auto elem = Ty(f.results[i]).sub;
+            copied += (int64_t)r.cells.size() / sizes[elem];
+            Raise(s, elem, r.cells);
+            r.end = s.top;
+        }
+        if (a.pending) Wait(*a.pending, false);
+    }
+
+    void Return(const Op &o, Cells values, vector<Result> results = {}, vector<Stack *> aside = {}) {
+        auto i = o.kind == OP_RETURN_FROM ? Last(o.callee) : nframes - 1;
         auto &f = *frames[i].f;
         auto value = values.data();
         for (size_t j = 0; j < f.results.size(); j++) {
@@ -941,7 +1038,17 @@ struct Interpreter {
                 value += sizes[f.results[j]];
             }
         }
-        Leave(OP_RETURN, frames[i].body, std::move(values), std::move(results));
+        auto left = LeftBlock(o);
+        if (!left) return Leave(OP_RETURN, frames[i].body, std::move(values), std::move(results));
+        for (size_t j = 0; j < results.size() && aside.empty(); j++)
+            if (auto &r = results[j]; r.stack) {
+                r.was = r.base;
+                Off(r);
+            }
+        auto &a = Enter(*left, &o);
+        a.pending = make_unique<Exit>(Exit { OP_RETURN, frames[i].body, std::move(values), std::move(results) });
+        a.aside = std::move(aside);
+        if (a.aside.empty()) Wait(*a.pending, true);
     }
 
     Cells Given(const Op &o) {
@@ -993,10 +1100,11 @@ struct Interpreter {
     // A region has reached its end.
     virtual void Built(const Op &o, Building &b) {
         if (b.dropped) Mistake("its end is reached, though it has been given up");
+        Undisturbed(b);
         Close(o, b);
         if (o.kind == OP_PRINT) {
             print(b.text += '\n');
-            if (b.stack) b.stack->text = false;
+            if (b.stack) b.stack->other = nullptr;
             return;
         }
         if (o.kind == OP_BUILD_RESULT) {
@@ -1035,6 +1143,7 @@ struct Interpreter {
         op = a.op;
         if (through && op) {
             if (fr->f->mir) Left(*op, a);
+            for (auto s : a.aside) s->other = nullptr;
             Close(*op, a.building);
         }
         for (auto id : a.locals) { End(fr->storage[id]); fr->storage[id] = nullptr; }
@@ -1048,14 +1157,18 @@ struct Interpreter {
             if (!--nframes) return;
             fr = &frames[nframes - 1];
             if (!through) Returned(*exit);
-            else if (!op->blocks.empty()) { Enter(op->blocks[0], op).pending = std::move(exit); return; }
+            else if (!op->blocks.empty()) {
+                Wait(*exit, true);
+                Enter(op->blocks[0], op).pending = std::move(exit);
+                return;
+            }
         }
         if (through) active[nactive - 1].leaving = std::move(exit);
         if (through || !a.op) return;
         switch (op->kind) {
             case OP_RETURN:
             case OP_RETURN_FROM:
-                Return(*op, exit ? std::move(exit->values) : Cells {}, std::move(a.results));
+                Return(*op, exit ? std::move(exit->values) : Cells {}, std::move(a.results), std::move(a.aside));
                 break;
             case OP_BUILD_INIT:
             case OP_BUILD_ASSIGN:
@@ -1094,11 +1207,12 @@ struct Interpreter {
             if (!r.stack) {
                 // Both have the elements where the caller builds, so that it has nothing to copy.
                 // Of a function that is HIR, nobody can say where it has them.
-                if (f.mir && to.stack) copied += (int64_t)r.cells.size() / sizes[Ty(f.results[i]).sub];
+                if (f.mir && to.stack && r.was != top) copied += (int64_t)r.cells.size() / sizes[Ty(f.results[i]).sub];
                 Put(to, Ty(f.results[i]).sub, r.cells);
             }
             else if (r.stack != to.stack || r.end != r.stack->top) Mistake(cat("result ", i, " is not at the top of its stack"));
-            else if (r.base != top) Mistake(cat("something lies below result ", i, " on its stack"));
+            else if (r.base != top || top != to.end) Mistake(cat("something lies below result ", i, " on its stack"));
+            else to.end = r.end;
         }
     }
 
@@ -1133,12 +1247,14 @@ struct Interpreter {
             case OP_GIVE:
                 Give(*fr->storage[get<StorageRef>(o.args[0]).id]);
                 break;
+            case OP_ASIDE:
+                PutAside(a, (size_t)o.num);
+                break;
             case OP_DROP:
                 Drop(get<SinkRef>(o.args[0]).id);
                 break;
             case OP_LEAVE:
-                if (!a.pending) Mistake("nothing is being left");
-                a.leaving = std::move(a.pending);
+                Leave(a);
                 break;
             case OP_LOAD:
                 Set(o.results[0], Read(Find(o.args[0])));

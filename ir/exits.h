@@ -251,10 +251,9 @@ private:
                 break;
             }
             case OP_RETURN: case OP_RETURN_FROM:
-                if (o.kind == OP_RETURN_FROM)
-                    for (auto t : m.functions[o.callee].results) if (m.types[t].kind == T_GROW) throw NotLowered { "an array that a return from brings" };
-                if (o.blocks.empty()) Leave(to, 0, o.pos);
-                else if (o.kind == OP_RETURN) MakeRoom(to, o);
+                if (o.blocks.empty()) { Leave(to, 0, o.pos); break; }
+                for (auto &s : scopes) if (s.sink >= 0 && Writes(o, s.op->blocks[0].sink)) throw NotLowered { "a return that writes to what it leaves" };
+                if (o.kind == OP_RETURN) MakeRoom(to, o);
                 break;
             case OP_BUILD_INIT: case OP_BUILD_ASSIGN: case OP_BUILD_RESULT: Within(o); break;
             default: break;
@@ -273,10 +272,12 @@ private:
         }
         if (o.label >= 0) copy.label = o.blocks.empty() ? labels.now[o.label] : Define(labels, out.labels, o.label);
         Blocks(copy, o);
-        if (o.kind == OP_CALL && !from[o.callee].to.empty()) {
+        auto built = o.kind == OP_RETURN_FROM && !o.blocks.empty();
+        if (built || (o.kind == OP_CALL && !from[o.callee].to.empty())) {
             Block left { out.nextblock++, {}, -1, {} };
             Deeper();
-            Leave(left, 0, o.pos);
+            // The return need not come to its end.
+            if (!built || !Ends(o.blocks[0]) || o.blocks[0].ops.back().kind == OP_PRODUCE) Leave(left, 0, o.pos);
             depth--;
             left.ops.push_back(New(OP_LEAVE, o.pos));
             copy.blocks.push_back(std::move(left));
@@ -355,7 +356,6 @@ private:
             }
             if (Replaced(i)) s.sink = -1;
             if (s.sink < 0) continue;
-            if (Writes(ret, s.op->blocks[0].sink)) throw NotLowered { "a return that writes to what it leaves" };
             if (!back) GiveUp(to, s.sink, ret.pos);
             else if (s.op->kind == OP_BUILD_RESULT) throw NotLowered { "a return that can be left for the one around it" };
         }
@@ -363,8 +363,12 @@ private:
 
     // ---- Exits ----
 
-    // Before a block's own end. That of a return is the end of all.
-    void End(Block &to, int pos) { Leave(to, Returns(scopes.back().op) ? 0 : scopes.size() - 1, pos, true); }
+    // Before a block's own end. That of a return is the end of all. A `return … from` has a left
+    // block for what is around it.
+    void End(Block &to, int pos) {
+        auto op = scopes.back().op;
+        Leave(to, op && op->kind == OP_RETURN ? 0 : scopes.size() - 1, pos, true);
+    }
 
     // Before the way out of the blocks from the innermost to that of `scope`. `ends`: the
     // innermost has done all that it was to do.

@@ -17,10 +17,10 @@ test/codegen/continue_restores.goose main no_growth
 test/codegen/copy_slice_argument.goose pointee plus plus#2 churn
 test/codegen/copy_slot_layouts.goose mk ends
 test/codegen/cycle_scratch_locals.goose main in_block in_loop even outer through_block after_call outer.helper apply
-test/codegen/cycle_static_stacks.goose chain build digit walk through probe~ size
+test/codegen/cycle_static_stacks.goose chain build digit walk through probe size
 test/codegen/decayed_references.goose both twice back
 test/codegen/defer_exits.goose main fall_through early at_exit ran_past loops blocks value_first sums through_hof in_block order tiny restores each each#2
-test/codegen/defer_return_from.goose main outer top_text finally_demo mid_text exception.try#3 finally_demo.finally deep_landing~ main.run1 step1 step2 main.run2 step1#2 step2#2 finally_demo.body may_throw
+test/codegen/defer_return_from.goose main outer top_text finally_demo mid_text exception.try#3 finally_demo.finally deep_landing main.run1 step1 step2 main.run2 step1#2 step2#2 finally_demo.body may_throw
 test/codegen/discarded_resizable_results.goose text ranges twice twice#2 big filled
 test/codegen/dispatch_evaluation_order.goose first last
 test/codegen/dispatch_resizable.goose sum sum#2
@@ -33,7 +33,7 @@ test/codegen/export.goose hello_world add weigh
 test/codegen/field_array_views.goose append grow_ref
 test/codegen/fill_evaluation.goose first
 test/codegen/for_element_walks.goose walk_ref heap_push heap_pop sift_up sift_hole greater
-test/codegen/forward_adaptation.goose widened to_wide halves small growing shrinking to_shrinking~ three more ints grow caps
+test/codegen/forward_adaptation.goose widened to_wide halves small growing shrinking to_shrinking three more ints grow caps
 test/codegen/frame_object_prefix_exit.goose main poison read_header read_id read_arg
 test/codegen/frame_return_from.goose intermediate
 test/codegen/funval_array_adaptation.goose pass count mk pass#2 count#2 pass#3 pass#4 mkr summed total ints summed#2 pass#5 copied grown rzpass rzarg given#2
@@ -62,7 +62,7 @@ test/codegen/multi_value_pools.goose main runs
 test/codegen/multi_value_reference_results.goose both one outer swapped weigh arrays swapped#2 both#2
 test/codegen/named_fn_value_scope.goose main.h apply main.outer main.outer.inner twice
 test/codegen/named_init_order.goose pure identity count
-test/codegen/named_result_destinations.goose main grow leave~ two
+test/codegen/named_result_destinations.goose main grow leave two
 test/codegen/named_result_rvalues.goose evens pair reads
 test/codegen/named_result_sibling_read.goose main first middle earlier already_in_place
 test/codegen/narrow_resize_counts.goose main resize
@@ -463,9 +463,9 @@ test/storage/resizable_assign_defer_sees_empty.goose main make show
 test/storage/resizable_assign_named_break_empties.goose main build
 test/storage/resizable_assign_named_return_other.goose main build
 test/storage/resizable_assign_return_empties.goose main replace
-test/storage/resizable_assign_return_from_caught.goose main build fail~
+test/storage/resizable_assign_return_from_caught.goose main build fail
 test/storage/resizable_assign_return_from_empties.goose main outer fill stop
-test/storage/resizable_assign_return_from_result.goose main build fill fail~
+test/storage/resizable_assign_return_from_result.goose main build fill fail
 test/storage/root_local_borrowing.goose head clear
 test/storage/root_local_components.goose add
 test/storage/serialize.goose main format_uleb parse_uleb mutate
@@ -554,7 +554,7 @@ test/typing/for_end_global_names.goose tenths
 test/typing/for_end_local_names.goose tenths apply apply#2 main.upto
 test/typing/funval_reference_params.goose run add_one run#2 run#3 run#4 run_ref run_ref#2 run_copy add_one#2 run_copy#2 run_fixed show show#2
 test/typing/generic_ref_argument.goose main
-test/typing/generic_return_from.goose echo echo.leave pair pair.leave via_block invoke recursive_echo recursive_echo.leave choose relay finish choose#2 relay#2 finish#2 echo#2 echo.leave#2~ resizable
+test/typing/generic_return_from.goose echo echo.leave pair pair.leave via_block invoke recursive_echo recursive_echo.leave choose relay finish choose#2 relay#2 finish#2 echo#2 echo.leave#2 resizable
 test/typing/inferred_const_bindings.goose main trim trim_end trim_start is_space trim_twice bump_tail bump_tail#2 bump_buf split_halves halves rebind pick rebind#2 pick#2
 test/typing/inferred_integer_generics.goose duplicate duplicate#2
 test/typing/inferred_reference_bindings.goose viaparam untyped
@@ -679,8 +679,8 @@ bench/goose/words_dictionary.goose xs_next xs_mod hash hash_lanes hash_le64 hash
 ir/test/goose/arrays.goose main walk nested fixed arithmetic equality grow taken loops chosen dropped emptied inner several order made swap filled named squares total eaten seven pick zero three narrow passed wide sums growing inturn taking said between
 ir/test/goose/constants.goose main show
 ir/test/goose/control.goose main fib even odd params two three pass grade chain guards guarded kind unsigned nested never loops blocks conditions left stop say yes
-ir/test/goose/defers.goose main chain ordered adapted ways seen results named inside parse depth choose again find blocks chain.a ordered.leave narrow narrow#2 narrow#3 narrow#4 narrow#5 narrow#6 others large large#2 others#2 counted first2 given said parse.one depth.out choose.leave~ choose.both run each~ each#2 apply apply#2 direct direct#2 direct#3 around around#2 twice twice#2 twice#3 apply#3 onto all all#2 deep first direct#4 direct#5 each#3 direct#6 direct#7 apply#4 chain.b apply#5 apply#6 part2 three parse.fail~ again.pair less blocks.local each#4 each#5 each#6 chain.c
-ir/test/goose/forms.goose main late values arms arrays loops references captures leaving never late.set both pair grown next name captures.twice each~ captures.add leaving.out~
+ir/test/goose/defers.goose main chain ordered adapted ways seen results named inside parse depth choose again find blocks chain.a ordered.leave narrow narrow#2 narrow#3 narrow#4 narrow#5 narrow#6 others large large#2 others#2 counted first2 given said parse.one depth.out choose.leave choose.both run each each#2 apply apply#2 direct direct#2 direct#3 around around#2 twice twice#2 twice#3 apply#3 onto all all#2 deep first direct#4 direct#5 each#3 direct#6 direct#7 apply#4 chain.b apply#5 apply#6 part2 three parse.fail again.pair less blocks.local each#4 each#5 each#6 chain.c
+ir/test/goose/forms.goose main late values arms arrays loops references captures leaving never late.set both pair grown next name captures.twice each captures.add leaving.out
 ir/test/goose/integers.goose main constants adapting widening casts bits divisions compared updates id id#2 wide
 ir/test/goose/references.goose main once chain leading again handed follow arrays held views several temporaries texts order shorter operands loops captures across said once.get show owned once.same chain.d chain.first push2 push2#2 push2#3 push2#4 join join#2 down total total#2 through through#2 exchange exchange#2 leading.within shorter#2 again.get never view more views#2 add twice same same#2 pick either whole swap_at min max min#2 total#3 rest longer fill drop total#4 swap_at#2 position starts_with find last split made value name starts_with#2 order.other order.back order.other#2 order.slice order.back#2 order.slice#2 order.array order.back#3 order.array#2 length order.more pair order.moved shorter.array shorter.array#2 one some pick2 captures.set captures.count captures.add captures.grown captures.find captures.down across.right across.left both chain.c chain.second bigger pair#2 grown captures.count.deeper chain.b chain.third chain.a
 ir/test/goose/roots.goose main both pick after largest word main.nested main.nested#2 gather guessed deeper exchange apart either sum sum#2 ends filled filled#2 main.show main.show#2 grown

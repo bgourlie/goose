@@ -352,7 +352,7 @@ struct LeadsTo : FlowWalk<Places> {
 
     // Leaves this function, to where a call of `to` was made.
     void Exit(const Op &o, int to, const vector<Places> &results) {
-        auto left = o.kind == OP_CALL ? Leave(o) : Leave(0);
+        auto left = Leave(o);
         State there { left.reached, {} };
         auto Add = [&](int i) { there.has.push_back(i < 0 ? Places {} : left.has[i]); };
         for (auto l : f->with) Add(k->names[l + 1].in);

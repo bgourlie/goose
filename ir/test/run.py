@@ -53,6 +53,8 @@ LAYOUTS = [
      '    %c = add %a, -1:i64 !3\n    return %c, %b\n}\n'),
     ("a let without a value", HEAD + "fn f() with own @a: i64[>..], once @b: i64& in @c, @c: i64 { local once@d:i64 return }\n",
      HEAD + "\nfn f() with own @a: i64[>..], once @b: i64& in @c, @c: i64 {\n    local once @d: i64\n    return\n}\n"),
+    ("an empty left block, which is wrong", HEAD + "mir fn f()->i64[>..]{return from f{build result 0 as$r{}}left{}}",
+     HEAD + "\nmir fn f() -> i64[>..] {\n    return from f {\n        build result 0 as $r {\n        }\n    } left {\n    }\n}\n"),
     ("functions without a body, and what they may leave",
      HEAD.replace("debug", "debug lacks start functions") + "export declare fn a(%x:i64)->i64 return from{?,b,a.c}!2 declare fn b()return from{} declare fn a.c()with own@y:i64[>..]!3 export fn d(){return}\n",
      HEAD.replace("debug", "debug lacks start functions") + "\nexport declare fn a(%x: i64) -> i64 return from { ?, b, a.c } !2\n\ndeclare fn b() return from {}\n\n"
@@ -185,6 +187,8 @@ ERRORS = [
     (("module fast\n",), 1, "expected debug or release, found fast"),
     (("module debug lacks\n",), 1, "expected start or functions, found end of file"),
     (('module debug\nfile 1 "a"\n',), 2, "expected file 0"),
+    ("fn f() -> i64[>..] { exit 0:i64 } mir fn g() { return from f { build result 0 as $r { } } left { build result 0 as $s { } leave } }", 3, "build result is outside a return"),
+    ("mir fn f() -> i64[>..] { return { build result 0 as $r { } } left { leave } }", 3, "unknown operation left"),
 ]
 
 
@@ -450,9 +454,9 @@ def main():
         got = out + err + (f"exit code {code}\n" if code else "")
         return differ(path.with_suffix(".out").read_text(encoding="utf-8").splitlines(), got.splitlines())
 
-    def made(path):
+    def made(path, *how):
         # By its name alone, which is in the messages.
-        code, out, err = ir("run", *STDLIB, path.name, cwd=path.parent)
+        code, out, err = ir("run", *how, *STDLIB, path.name, cwd=path.parent)
         got = out + err + (f"exit code {code}\n" if code else "")
         return differ(path.with_suffix(".out").read_text(encoding="utf-8").splitlines(), got.splitlines())
 
@@ -463,7 +467,8 @@ def main():
         for how in ("--mir",), ("--some", "1"), ("--some", "2"), ("--some", "3"):
             code, out, err = ir("run", *how, "-", text=text)
             mir = code, out, re.sub(r" free \d+", "", err)     # Which it says of a call.
-            if hir != mir:
+            # What something else does to the stack that a region writes to shows there first.
+            if hir != mir and not (code == hir[0] == 2 and out == hir[1] and "its stack does not end any more" in err):
                 return code, out, f"{mir} with {' '.join(how)}, and not, as HIR, {hir}"
         return hir
 
@@ -524,7 +529,7 @@ def main():
         with tempfile.TemporaryDirectory() as folder:
             (Path(folder) / "a.hir").write_text(f"{HEAD}fn f() {{ {text} }} fn g() {{ return }}")
             code, out, err = ir("mir", "a.hir", cwd=folder)
-        got = "; ".join(re.findall(r"^ *((?:take|give|print|call)\b.*?)(?: as \$\S*)?(?: !\d+)?(?: \{)?$", out, re.M))
+        got = "; ".join(re.findall(r"^ *((?:take|give|print|call|aside)\b.*?)(?: as \$\S*)?(?: !\d+)?(?: \{)?$", out, re.M))
         return None if got == want else f"expected: {want}\n     got: {got or err}"
 
     def refused(*args):
@@ -553,7 +558,7 @@ def main():
     jobs += [(text, verify, (text, where, message)) for text, where, message in TYPES + FLOW + STACKS]
     jobs += [(text, verify, (text,)) for text in RIGHT]
     jobs += [(f"run {' '.join(how)}{p.name}", outputs, (p, *how)) for p in programs for how in ((), ("--mir",))]
-    jobs += [("translate and run " + p.name, made, (p,)) for p in sorted((HERE / "programs").glob("*.goose"))]
+    jobs += [(f"translate and run {' '.join(how)}{p.name}", made, (p, *how)) for p in sorted((HERE / "programs").glob("*.goose")) for how in ((), ("--mir",), ("--some", "1"))]
     jobs += [(text, ends, (text, out, end)) for text, out, end in runs.RESULTS]
     jobs += [(text, stops, (text, code, message)) for text, code, message in runs.ENDS]
     jobs += [(text, mistaken, (text, where, message)) for text, where, message in runs.MISTAKES + runs.FALSE]

@@ -316,6 +316,26 @@ fn g(%p: i64&) with @y: i64 {
     return
 }
 """),
+    ("what is done when a return from another function leaves", """
+fn main() {
+    local @x: i64 store @x, 1:i64
+    local @y: i64 store @y, 2:i64
+    local @r: i64& %x = ref @x store @r, %x
+    local @a: i64[>..]
+    build init @a as $a {
+        call f() with @r, @y into $a !1
+    }
+    %r = load @r //! @y
+    return
+}
+fn f() with @r: i64&, @y: i64 -> i64[>..] {
+    call g() with @r, @y !1
+    exit 0:i64
+}
+mir fn g() with @r: i64&, @y: i64 {
+    return from f { build result 0 as $s { } } left { %y = ref @y store @r, %y leave }
+}
+"""),
     ("an array that is handed over, with what is in it", """
 fn main() {
     local @x: i64 store @x, 1:i64

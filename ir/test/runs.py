@@ -69,7 +69,7 @@ RESULTS = [
      "[1, 4, 9][2, 3, 9]\n", None),
     # In MIR a return from has what it brings somewhere else until it is there, as HIR has.
     ("fn main() { local @a: i64[>..] build init @a as $a { write $a, 9:i64 call f() into $a !3 } " + show("@a") + "return }\nfn f() -> i64[>..] { call g() !4 unreachable }\n"
-     "mir fn g() { return from f { build result 0 as $r { write $r, 1:i64 } } }", "[9, 1]\n", None),
+     "mir fn g() { return from f { build result 0 as $r { write $r, 1:i64 } } left { leave } }", "[9, 1]\n", None),
     # What has been appended is given up, with something and with nothing there of it.
     ("mir fn main() { local @a: i64[>..] take 0, @a build init @a as $a { write $a, 1:i64 } count %i = 0:i64, 4:i64 :l { build append @a as $b { "
      "%z = eq %i, 0:i64 if %z { drop $b push @a, 7:i64 continue :l } write $b, %i %t = eq %i, 2:i64 if %t { drop $b push @a, 8:i64 continue :l } write $b, 5:i64 } } "
@@ -111,7 +111,7 @@ RESULTS = [
        "build append %r.* as $a { write $a, 5:i64 build append @b as $c { write $c, 6:i64 print 1 as $t { render $t, 7:i64 "
        "%n = call h(%c) free 2 left !5 { drop $t drop $c drop $a push @b, 8:i64 %l = len @b push %r.*, %l give @b leave } render $t, %n } write $c, 9:i64 } copy $a, @b } "
        "%m = len @b give @b return %m }\n"
-       "mir fn h(%c: bool) -> i64 { if %c { return from f { build result 0 as $s { write $s, 0:i64 } produce 2:i64 } } return 3:i64 }", out, None)
+       "mir fn h(%c: bool) -> i64 { if %c { return from f { build result 0 as $s { write $s, 0:i64 } produce 2:i64 } left { leave } } return 3:i64 }", out, None)
       for c, out in (("true", "[3, 2]\n[1, 0, 2]\n"), ("false", "73\n[1, 3, 5, 4, 6, 9, 3]\n"))),
     # An array that is declared before the return and gets its contents in it.
     ("fn main() { local @a: i64[>..] build init @a as $a { call f() into $a !3 } " + show("@a") + "return }\n"
@@ -131,7 +131,7 @@ RESULTS = [
     # In MIR, too, a return from gives what another function's caller wants.
     ("fn main() { local @c: i64[>..] build init @c as $c { %k = call f() into $c !3 write $c, %k } " + show("@c") + "return }\n"
      "mir fn f() -> i64[>..], i64 { return { %n = call g() free 0 left !4 { leave } build result 0 as $r { write $r, 1:i64 } produce %n } }\n"
-     "mir fn g() -> i64 { return from f { build result 0 as $s { write $s, 7:i64 } produce 2:i64 } }", "[7, 2]\n", None),
+     "mir fn g() -> i64 { return from f { build result 0 as $s { write $s, 7:i64 } produce 2:i64 } left { leave } }", "[7, 2]\n", None),
     # One is built from the function's own arrays, one of which another call has made.
     (f"fn main() {{ local @c: i64[>..] build init @c as $c {{ call own(2:i64) into $c !3 }} {show('@c')} return }}\n"
      f"fn own(%n: i64) -> i64[>..] {{ {A} local @b: i64[>..] build init @b as $b {{ call list(%n) into $b !3 }} push @a, %n return {{ build result 0 as $r {{ copy $r, @b copy $r, @a }} }} }}",
@@ -359,6 +359,10 @@ RESULTS = [
      "fn g(%p: i64& in @x of f) { store %p.*, 2:i64 return }", "0\n", None),
     ("fn main() { call f() !3 return }\nfn f() { local @r: i64& outlives @x defer { local @y: i64 store @y, 1:i64 %p = ref @y store @r, %p %v = load %p.* call say(%v) !3 } "
      "scope { local @x: i64 return } unreachable }", "1\n", None),
+    # What a return brings, while something is written to a region that it leaves.
+    ("fn main() { local @b: i64[>..] build init @b as $b { write $b, 3:i64 call f() into $b !3 } print as $t { render $t, @b } return }\n"
+     "fn f() -> i64[>..] { return { build result 0 as $z { call h() into $z !3 } } }\n"
+     "fn h() -> i64[>..] { return { build result 0 as $o { return from f { build result 0 as $r { write $r, 7:i64 write $o, 9:i64 write $r, 8:i64 } } } } }", "[3, 7, 8]\n", None),
     # An array that is passed by value can have references to it, too.
     ("fn main() { local @a: i64&[>..] build init @a as $a { } call f(true) with @a !3 local @b: i64&[>..] build init @b as $b { } call f(false) with @b !3 return }\n"
      "fn f(%c: bool) with own @a: i64&[>..] in @x given nowhere { defer { local @x: i64 store @x, 1:i64 %p = ref @x push @a, %p %v = load %p.* call say(%v) !3 } "
@@ -628,7 +632,27 @@ FALSE = [
      "fn g() with @b: i64[>..] { %b = ref @b[0:i64 < 1:i64] return from f, %b }", "return from f, %b", "result 0 leads into @b, which its roots do not say"),
 ]
 
+# An array that is the result of f, a reference to it in g, and a `return … from` in that.
+BRINGS = ("mir fn main() { local @b: i64[>..] take 0, @b build init @b as $b { call f() into $b free 1 !1 } give @b return } "
+          "mir fn f() -> i64[>..] { local @a: i64[>..] take result 0, @a build init @a as $a { write $a, 5:i64 } %%r = ref @a call g(%%r) free 0 left !1 { give @a leave } give @a exit 1:i64 } "
+          "mir fn g(%%r: i64[>..]&) { return from f { build result 0 as $r { write $r, 7:i64 } %s } left { %s } }")
 MISTAKES = [
+    # A result is on its way to the stack where an array gets longer, and nothing puts it aside.
+    *((BRINGS % (first, left), op, "a result that is on its way waits on this stack") for first, left, op in (
+        ("", "push %r.*, 1:i64 leave", "push %r.*, 1:i64"),
+        ("", "build append %r.* as $b { write $b, 1:i64 } leave", "write $b, 1:i64"),
+        ("", "build assign %r.* as $b { write $b, 1:i64 } leave", "write $b, 1:i64"),
+        ("", "call grow(%r) free 0 !1 leave", "push %r.*, 9:i64"))),
+    (BRINGS.replace("{ give @a leave }", "{ push @a, 1:i64 give @a leave }") % ("", "leave"), "push @a, 1:i64", "a result that is on its way waits on this stack"),
+    # And one is behind it that gets shorter, or longer.
+    (BRINGS % ("pop %r.*", "leave"), "pop %r.*", "elements are being built behind @a"),
+    (BRINGS % ("push %r.*, 1:i64", "leave"), "push %r.*, 1:i64", "elements are being built behind @a"),
+    # Or something is done to the array while a region writes behind it.
+    (BRINGS[:BRINGS.index("return from f")] % () + "build append %r.* as $x { return from f { build result 0 as $r { write $r, 7:i64 "
+     "build assign %r.* as $b { write $b, 1:i64 } write $r, 8:i64 } } left { drop $x leave } } unreachable }", "build assign %r.* as $b", "something else lies behind @a"),
+    (BRINGS[:BRINGS.index("return from f")] % () + "build assign %r.* as $x { write $x, 1:i64 return from f { build result 0 as $r { write $r, 7:i64 "
+     "write $x, 2:i64 write $r, 8:i64 } } left { drop $x leave } } unreachable }", "write $x, 2:i64", "its stack does not end any more where this region has written last"),
+    (BRINGS.replace("write $r, 7:i64", "%%v = pop %%r.*") % ("", "leave"), "build result 0 as $r", "its stack does not end any more where this region has written last"),
     # The interpreter may use what the ended storage was in again, here for @n.
     ("fn main() { " + ONE + "%s = slice @x, 0:i64, 1:i64, 1:i64 %r = call last(%s) !3 local @n: i64 store @n, 1:i64 store %r.*, %s return }\n"
      "fn last(%s: i64[:]) -> i64[:]& { local @s: i64[:] store @s, %s %r = ref @s return %r }", "store %r.*, %s", "the storage that it refers to has ended"),

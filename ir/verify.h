@@ -47,6 +47,19 @@ inline vector<Returning> ReturnsFrom(const Module &m) {
     return from;
 }
 
+// How many arrays a `return … from` brings, or at most one that can leave a call. -1: that
+// can go to a function that is not in the module.
+inline int Brings(const Module &m, const vector<Returning> &from, const Op &o) {
+    auto Grow = [&](int f) { return (int)count_if(m.functions[f].results.begin(), m.functions[f].results.end(), [&](auto t) { return m.types[t].kind == T_GROW; }); };
+    if (o.kind == OP_RETURN_FROM) return Grow(o.callee);
+    auto most = 0;
+    for (auto to : from[o.callee].to) {
+        if (to < 0) return -1;
+        most = max(most, Grow(to));
+    }
+    return most;
+}
+
 // Of each function, the number of those that it can call and that can call it, from 1. 0 if
 // it cannot call itself. Only what the module shows.
 inline vector<int> Cycles(const Module &m) {
@@ -409,14 +422,16 @@ struct Shape : Checks {
         if (!fine) Bad("not the operands that it takes");
     }
 
-    static size_t Blocks(const Op &o) {
+    size_t Blocks(const Op &o) const {
         switch (o.kind) {
             case OP_IF:
                 return 2;
             case OP_SCOPE: case OP_BLOCK: case OP_LOOP: case OP_FOR: case OP_FOR_REF: case OP_COUNT: case OP_DEFER:
                 return 1;
-            case OP_RETURN: case OP_RETURN_FROM: case OP_CALL:
+            case OP_RETURN: case OP_CALL:
                 return o.blocks.empty() ? 0 : 1;
+            case OP_RETURN_FROM:
+                return o.blocks.empty() ? 0 : f->mir ? 2 : 1;
             default:
                 return Info(o.kind).Has('R') ? 1 : 0;
         }
@@ -433,7 +448,8 @@ struct Shape : Checks {
         if (info.results == '0' ? n > 0 : info.results == '1' ? n != 1 : info.results == '?' && n > 1) Bad("not as many results as it gives");
         for (auto v : o.results) DefineValue(v);
 
-        if (o.blocks.size() != Blocks(o)) Bad("not as many blocks as it has");
+        if (o.kind == OP_RETURN_FROM && f->mir && o.blocks.size() == 1) Bad("it does not say what is done when the function is left");
+        else if (o.blocks.size() != Blocks(o)) Bad("not as many blocks as it has");
         auto loops = o.kind == OP_FOR || o.kind == OP_FOR_REF ? 2 : o.kind == OP_COUNT ? 1 : 0;
         for (auto &b : o.blocks) {
             if (loops ? b.binders.empty() || b.binders.size() > (size_t)loops : !b.binders.empty()) Bad("not as many binders as it has");
@@ -476,8 +492,10 @@ struct Shape : Checks {
 
 struct Types : Checks {
     const vector<Returning> &from;      // ReturnsFrom.
-    // The operations around this one, from the outside in.
+    // The operations around this one, from the outside in. LEFT stands for a `return … from` in
+    // its left block, so that this is like the one of a call.
     vector<const Op *> around;
+    inline static const Op LEFT { OP_CALL };
 
     const Type &Ty(TypeId t) const { return m.types[t]; }
     bool Is(TypeId t, TypeKind kind) const { return t >= 0 && Ty(t).kind == kind; }
@@ -591,7 +609,7 @@ struct Types : Checks {
     }
 
     // The construct around this that has the label, or nullptr. None is outside
-    // a defer, or of what is done when a call is left.
+    // a defer or a left block.
     const Op *Labelled(int label) const {
         for (auto i = around.size(); i-- > 0;) {
             if (around[i]->kind == OP_DEFER || around[i]->kind == OP_CALL) return nullptr;
@@ -631,15 +649,16 @@ struct Types : Checks {
             auto before = problems.size();
             Check(o);
             if (o.pos < 0 && problems.size() == before && (o.kind == OP_CALL || CanAbort(o))) Bad("it needs a position");
-            around.push_back(&o);
             for (auto &sub : o.blocks) {
+                auto left = &sub == LeftBlock(o);
+                around.push_back(left && o.kind != OP_CALL ? &LEFT : &o);
                 Walk(sub);
+                around.pop_back();
                 op = &o;
-                if (!Ends(sub) && (o.kind == OP_CALL || !Produced(o).empty()))
-                    Bad(cat(o.kind != OP_IF ? "its block" : &sub == &o.blocks[0] ? "its first block" : "its else block",
-                            " has to end in a ", o.kind == OP_CALL ? "leave" : "produce", ", or in what else ends a block"));
+                if (!Ends(sub) && (left || !Produced(o).empty()))
+                    Bad(cat(left ? "its left block" : o.kind != OP_IF ? "its block" : &sub == &o.blocks[0] ? "its first block" : "its else block",
+                            " has to end in a ", left ? "leave" : "produce", ", or in what else ends a block"));
             }
-            around.pop_back();
         }
     }
 
@@ -832,14 +851,14 @@ struct Types : Checks {
             }
             case OP_BREAK: case OP_CONTINUE: {
                 auto to = Labelled(o.label);
-                if (!to) Bad(cat(InDefer() ? "it would leave a defer, or " : In(OP_CALL) ? "it would leave the block of a call, or " : "", ":", f->labels[o.label], " is not around it"));
+                if (!to) Bad(cat(InDefer() ? "it would leave a defer, or " : In(OP_CALL) ? "it would leave a left block, or " : "", ":", f->labels[o.label], " is not around it"));
                 else if (o.kind == OP_CONTINUE && to->kind == OP_BLOCK) Bad(cat(":", f->labels[o.label], " is not a loop"));
                 else if (o.kind == OP_BREAK) Match(o, to->results.empty() ? vector<TypeId> {} : vector<TypeId> { f->values[to->results[0]].type });
                 break;
             }
             case OP_RETURN: case OP_RETURN_FROM: {
                 if (InDefer()) Bad("it would leave a defer");
-                if (In(OP_CALL)) Bad("it would leave the block of a call");
+                if (In(OP_CALL)) Bad("it would leave a left block");
                 if (o.kind == OP_RETURN_FROM) Running(o.callee);
                 auto want = GivenValues(Target(o));
                 auto builds = want.size() < Target(o).results.size();
@@ -876,8 +895,14 @@ struct Types : Checks {
             case OP_UNREACHABLE: case OP_DROP: case OP_COUNT_:
                 break;
             case OP_LEAVE:
-                if (around.empty() || around.back()->kind != OP_CALL) Bad("it is not the end of what is done when a call is left");
+                if (around.empty() || around.back()->kind != OP_CALL) Bad("it is not the end of a left block");
                 break;
+            case OP_ASIDE: {
+                auto of = around.empty() ? nullptr : around.back();
+                if (!of || of == &LEFT || (of->kind != OP_CALL && of->kind != OP_RETURN_FROM) || &o != of->blocks[0].ops.data()) Bad("it does not begin a return from, or the left block of a call");
+                else if (auto n = Brings(m, from, *of); n <= 0) Bad(n ? "nobody knows how many results there are" : "there are no results to be put aside");
+                break;
+            }
         }
     }
 
@@ -968,7 +993,11 @@ struct Scopes : Checks {
         // A defer's block runs when what is being built here may be finished.
         auto hidden = o.kind == OP_DEFER ? exchange(open, vector<char>(open.size(), 0)) : vector<char> {};
         auto before = o.kind == OP_RETURN || o.kind == OP_RETURN_FROM ? built : set<int> {};
-        for (auto &b : o.blocks) Walk(b, region);
+        for (auto &b : o.blocks) {
+            // What it has built is not its own any more then.
+            if (o.kind == OP_RETURN_FROM && &b == LeftBlock(o)) built = before;
+            Walk(b, region);
+        }
         if (o.kind == OP_RETURN || o.kind == OP_RETURN_FROM) built = std::move(before);
         if (o.kind == OP_BUILD_RESULT) built.insert(o.blocks[0].sink);
         if (o.kind == OP_DEFER) open = std::move(hidden);
@@ -1173,7 +1202,7 @@ struct Flow : FlowWalk<uint8_t> {
             case OP_RETURN:
             case OP_RETURN_FROM:
                 Return(o);
-                Leave(0);
+                Leave(o);
                 break;
             default:
                 Control(o);
@@ -1283,6 +1312,9 @@ struct Stacks : FlowWalk<uint8_t> {
     struct Result { int num; size_t known, scope; bool here; };
     vector<Result> results;
     map<int, size_t> built;             // Which one a sink is for.
+    struct Aside { int first, n; };     // The stacks that have the results of a return on its way.
+    vector<Aside> asides;
+    const Op *leaves = nullptr;         // Which operation those are of that begin now.
 
     Stacks(Module &_m, vector<Problem> &_problems, const vector<Returning> &_from)
         : FlowWalk(_m, _problems), from(_from), cycles(Cycles(_m)) {}
@@ -1304,6 +1336,7 @@ struct Stacks : FlowWalk<uint8_t> {
         stack.assign(fn.storage.size(), NONE);
         results.clear();
         built.clear();
+        asides.clear();
         auto Find = [&](auto &self, const Block &b) -> void {
             for (auto &o : b.ops) {
                 if (o.kind == OP_TAKE || o.kind == OP_TAKE_RESULT) stack[get<StorageRef>(o.args[0]).id] = Which(o);
@@ -1363,6 +1396,12 @@ struct Stacks : FlowWalk<uint8_t> {
             case OP_DROP:
                 Drop(get<SinkRef>(o.args[0]).id);
                 return;
+            case OP_ASIDE: {
+                Aside a { o.num, Brings(m, from, *leaves) };
+                for (auto i = 0; i < a.n; i++) Free(a.first + i);
+                asides.push_back(a);
+                return;
+            }
             default: break;
         }
         for (auto &a : o.args) {
@@ -1428,6 +1467,7 @@ struct Stacks : FlowWalk<uint8_t> {
     void Free(int place, int by = -1) {
         Each([&](int id) { if (stack[id] == place && id != by) Bad(cat(StorageName(id), " has its place ", Where(place))); });
         for (auto &r : regions) if (r.op->kind == OP_PRINT && r.op->num == place && Holds(r)) Bad(cat("the text of ", SinkName(r.op->blocks[0].sink), " is ", Where(place)));
+        for (auto &a : asides) if (place >= a.first && place - a.first < a.n) Bad(cat("a result that was put aside is ", Where(place)));
     }
 
     void Call(const Op &o) {
@@ -1435,13 +1475,17 @@ struct Stacks : FlowWalk<uint8_t> {
         for (auto &r : regions)
             if (r.op->kind == OP_PRINT && r.op->num >= o.num && Holds(r)) Bad(cat("the text of ", SinkName(r.op->blocks[0].sink), " is on stack ", r.op->num, ", which it leaves to ", callee.name));
         Each([&](int id) { if (stack[id] >= o.num) Bad(cat(StorageName(id), " has its place on stack ", stack[id], ", which it leaves to ", callee.name)); });
+        for (auto &a : asides) if (a.first > o.num - a.n) Bad(cat("a result that was put aside is on stack ", a.first + a.n - 1, ", which it leaves to ", callee.name));
         if (f->cycle && callee.cycle == f->cycle && o.num) Bad(cat(callee.name, " can call ", f->name, ", so it has to leave all stacks to it"));
         auto left = !from[o.callee].to.empty();
         if (left == o.blocks.empty()) Bad(cat(callee.name, left ? " can be left, and it does not say what is done then" : " cannot be left"));
         if (o.blocks.empty()) return;
         auto before = at;
+        auto aside = asides.size();
+        leaves = &o;
         Leave(o);
         op = &o;
+        asides.resize(aside);
         at = before;
     }
 
@@ -1493,12 +1537,19 @@ struct Stacks : FlowWalk<uint8_t> {
                 results.push_back({ (int)i, at.has.size(), scopes.size(), o.kind == OP_RETURN });
                 at.has.push_back(H_NO);
             }
+            auto aside = asides.size();
+            leaves = &o;
             Walk(o.blocks[0]);
             op = &o;
             for (auto i = around; i < results.size() && at.reached; i++)
                 if (at.has[results[i].known] & H_CALLED) Bad(cat("result ", results[i].num, " has been given up"));
             results.resize(around);
             at.has.resize(known);
+            // The rest is said of the `leave`.
+            auto left = LeftBlock(o);
+            if (left) Leave(o);
+            asides.resize(aside);
+            if (left) return;
         }
         op = &o;
         if (at.reached && (returns || o.kind == OP_BREAK || o.kind == OP_CONTINUE))

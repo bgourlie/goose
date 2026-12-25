@@ -357,6 +357,13 @@ F, FILL = "local @a: i64[600] take 0, @a ", "count %i = 0:i64, 600:i64 { write $
 # An array that is built as result 0, and a return that gives it.
 R = "local @a: i64[>..] take result 0, @a build init @a as $a { } "
 KEEP = "return { keep result 0, @a }"
+# A call that can be left with an array and an integer, or a `return … from` with them: what is
+# done then, and what is around it. In that of b, f is the one they go to.
+def called(left, before="", free=1, after=""):
+    return f"mir fn f() -> i64[>..], i64 {{ {before}%n = call g() free {free} left !3 {{ {left} }} {after}exit 1:i64 }} {LEFT}"
+def brings(block, left="leave", before="", after=""):
+    return f"fn f() -> i64[>..], i64 {{ call b(true) !2 exit 1:i64 }} mir fn b(%c: bool) {{ {before}return from f {{ {block} }} left {{ {left} }} {after}}}"
+BOTH = DONE + " produce 1:i64"
 # And a function that can return from the one that called it, whose result 0 is another one.
 FROM = ("fn f() -> i64[>..] { local @a: i64[>..] build init @a as $a { %n = call g(true) into $a !2 } exit 0:i64 } "
         "mir fn g(%c: bool) -> i64[>..], i64 { ")
@@ -483,24 +490,57 @@ STACKS = [
     (f"mir fn f(%c: bool) -> i64[>..], i64 {{ loop :l {{ return {{ if %c {{ {DONE} }} if %c {{ break :l }} exit 1:i64 }} }} exit 1:i64 }}", "break :l", "result 0 is not given up"),
     (f"mir fn f(%c: bool) -> i64[>..], i64 {{ return {{ loop :l {{ return {{ {AGAIN} if %c {{ break :l }} produce 1:i64 }} }} {DONE} produce 1:i64 }} }}", "break :l",
      "result 0 is not given up"),
-    (f"fn f() -> i64[>..], i64 {{ %n = call g() !2 exit 1:i64 }} mir fn g() -> i64 {{ return from f {{ {DONE} %n = call h() free 0 left !3 {{ leave }} produce %n }} }} {LEFT.replace('fn g', 'fn h')}",
+    (f"fn f() -> i64[>..], i64 {{ %n = call g() !2 exit 1:i64 }} mir fn g() -> i64 {{ return from f {{ {DONE} %n = call h() free 0 left !3 {{ leave }} produce %n }} left {{ leave }} }} {LEFT.replace('fn g', 'fn h')}",
      "leave", "result 0 is not given up"),
     # What a call says of its being left. Only one that can be left does.
     ("fn f() { leave }", "leave", "there is no leave in HIR"),
     ("fn f() { call g() left !1 { exit 0:i64 } return } fn g() { return from f }", "call g() left !1", "only in MIR it says what is done when it is left"),
     ("mir fn f() { call g() free 0 !1 return } fn g() { return from f }", "call g() free 0 !1", "g can be left, and it does not say what is done then"),
     ("mir fn f() { call never() free 0 left !1 { leave } unreachable }", "call never() free 0 left !1", "never cannot be left"),
-    ("mir fn f() { call g() free 0 left !1 { } return } fn g() { return from f }", "call g() free 0 left !1", "its block has to end in a leave, or in what else ends a block"),
-    ("mir fn f() { leave }", "leave", "it is not the end of what is done when a call is left"),
-    ("mir fn f() { call g() free 0 left !1 { scope { leave } exit 0:i64 } return } fn g() { return from f }", "leave", "it is not the end of what is done when a call is left"),
+    ("mir fn f() { call g() free 0 left !1 { } return } fn g() { return from f }", "call g() free 0 left !1", "its left block has to end in a leave, or in what else ends a block"),
+    ("mir fn f() { leave }", "leave", "it is not the end of a left block"),
+    ("mir fn f() { call g() free 0 left !1 { scope { leave } exit 0:i64 } return } fn g() { return from f }", "leave", "it is not the end of a left block"),
     # From there it goes nowhere else.
-    ("mir fn f() { loop :l { call g() free 0 left !1 { break :l } } return } fn g() { return from f }", "break :l", "it would leave the block of a call, or :l is not around it"),
-    ("mir fn f() { call g() free 0 left !1 { return } return } fn g() { return from f }", "return", "it would leave the block of a call"),
+    ("mir fn f() { loop :l { call g() free 0 left !1 { break :l } } return } fn g() { return from f }", "break :l", "it would leave a left block, or :l is not around it"),
+    ("mir fn f() { call g() free 0 left !1 { return } return } fn g() { return from f }", "return", "it would leave a left block"),
     ("mir fn f() { call g() free 0 left !1 { call h() free 0 left !1 { leave } leave } return } fn g() { return from f } fn h() { return from f }", "call h() free 0 left !1",
      "it calls h, in which there is a return from, while another is under way"),
     (f"mir fn f() -> i64[>..], i64 {{ return {{ %n = call g() free 0 left !3 {{ {DONE} leave }} {AGAIN} produce %n }} }} {LEFT}", "build result 0 as $r", "the return around it is being left"),
     (f"mir fn f() -> i64[>..], i64 {{ local @a: i64[>..] %n = call g() free 0 left !3 {{ take result 0, @a give @a leave }} exit 1:i64 }} {LEFT}", "take result 0, @a", "the function is being left"),
     (f"mir fn f() -> i64[>..], i64 {{ {R} return {{ %n = call g() free 0 left !3 {{ keep result 0, @a leave }} give @a {DONE} produce %n }} }} {LEFT}", "keep result 0, @a", "there is no return of f around it"),
+    # The same of a `return … from` with arrays.
+    (brings(BOTH).replace(" left { leave }", ""), "return from f", "it does not say what is done when the function is left"),
+    (brings(BOTH, "").replace("mir ", ""), "return from f", "not as many blocks as it has"),
+    (brings(BOTH, ""), "return from f", "its left block has to end in a leave, or in what else ends a block"),
+    (brings(BOTH, "return"), "return", "it would leave a left block"),
+    (brings(BOTH, "break :l", "loop :l { ", "} return "), "break :l", "it would leave a left block, or :l is not around it"),
+    (brings(BOTH, f"return from f {{ {AGAIN} produce 1:i64 }} left {{ leave }}"), "return from f", "it would leave a left block"),
+    (brings(BOTH, "call g() free 0 left !1 { leave } leave") + " fn g() { return from b }", "call g() free 0 left !1",
+     "it calls g, in which there is a return from, while another is under way"),
+    (brings(BOTH, before=A), "leave", "@a is not given back"),
+    (brings(BOTH, before="print 0 as $t { ", after="} return "), "leave", "what is being built in $t is not given up"),
+    (brings(BOTH, "drop $r leave"), "drop $r", "there is no $r here"),
+    (brings("%v = add 1:i64, 1:i64 !1 " + BOTH, "print 0 as $t { render $t, %v } leave"), "render $t, %v", "there is no %v here"),
+    (brings(DONE + " if %c { break :l } produce 1:i64", before="loop :l { ", after="} return "), "break :l", "result 0 is not given up"),
+    # Where results are put aside, and which stacks they have there.
+    ("fn f() { aside 0 return }", "aside 0", "there is no aside in HIR"),
+    ("mir fn f() { aside 0 return }", "aside 0", "it does not begin a return from, or the left block of a call"),
+    (called("scope { } aside 0 leave"), "aside 0", "it does not begin a return from, or the left block of a call"),
+    (called("scope { aside 0 } leave"), "aside 0", "it does not begin a return from, or the left block of a call"),
+    (brings(BOTH, "aside 0 leave"), "aside 0", "it does not begin a return from, or the left block of a call"),
+    ("mir fn f() { call g() free 0 left !1 { aside 0 leave } return } fn g() { return from f }", "aside 0", "there are no results to be put aside"),
+    ("mir fn f() { call g() free 0 left !1 { aside 0 leave } return } declare fn g() return from { ? }", "aside 0", "nobody knows how many results there are"),
+    (called("aside 0 give @a leave", A, after="give @a "), "aside 0", "@a has its place on stack 0"),
+    (called("aside 1 local @b: i64[>..] take 1, @b give @b leave"), "take 1, @b", "a result that was put aside is on stack 1"),
+    (called("aside 1 print 1 as $t { } leave"), "print 1 as $t", "a result that was put aside is on stack 1"),
+    (called("aside 1 call look2() free 1 !1 leave") + " declare fn look2()", "call look2() free 1 !1", "a result that was put aside is on stack 1, which it leaves to look2"),
+    # From its beginning to the end of the left block.
+    (brings("aside 1 build result 0 as $r { call look2() free 1 !1 } produce 1:i64") + " declare fn look2()", "call look2() free 1 !1",
+     "a result that was put aside is on stack 1, which it leaves to look2"),
+    (brings("aside 1 " + BOTH, "call look2() free 1 !1 leave") + " declare fn look2()", "call look2() free 1 !1", "a result that was put aside is on stack 1, which it leaves to look2"),
+    (brings("aside 1 " + BOTH, "print 1 as $t { } leave"), "print 1 as $t", "a result that was put aside is on stack 1"),
+    ("fn f() -> i64[>..], i64[>..] { call b() !2 exit 1:i64 } mir fn b() { return from f { aside 1 build result 0 as $r { } build result 1 as $s { } } left { print 2 as $t { } leave } }",
+     "print 2 as $t", "a result that was put aside is on stack 2"),
     # What a region builds is given up once, and then there is nothing of it.
     ("fn f() { print as $t { drop $t return } return }", "drop $t", "there is no drop in HIR"),
     ("mir fn f() { print 0 as $t { drop $t drop $t return } return }", "drop $t", "it has been given up already"),
@@ -549,11 +589,11 @@ STACKS = [
     # Where: not in a return that is begun, and to be a result only in that of the function itself.
     ("mir fn f() -> i64[>..] { return { " + R + "keep result 0, @a } }", "take result 0, @a", "there is a return around it already"),
     (f"mir fn f() -> i64[>..] {{ {R} keep result 0, @a exit 0:i64 }}", "keep result 0, @a", "there is no return of f around it"),
-    ("fn f() -> i64[>..] { local @a: i64[>..] build init @a as $a { %n = call g() into $a !2 } exit 0:i64 } mir fn g() -> i64[>..], i64 { " + R + "return from f { keep result 0, @a } }", "keep result 0, @a", "there is no return of g around it"),
-    (FROM + "return from f { " + R + "build result 0 as $r { } give @a } }", "take result 0, @a", "there is a return around it already"),
-    (FROM + R + "return { return from f { keep result 0, @a } } }", "keep result 0, @a", "there is no return of g around it"),
+    ("fn f() -> i64[>..] { local @a: i64[>..] build init @a as $a { %n = call g() into $a !2 } exit 0:i64 } mir fn g() -> i64[>..], i64 { " + R + "return from f { keep result 0, @a } left { leave } }", "keep result 0, @a", "there is no return of g around it"),
+    (FROM + "return from f { " + R + "build result 0 as $r { } give @a } left { leave } }", "take result 0, @a", "there is a return around it already"),
+    (FROM + R + "return { return from f { keep result 0, @a } left { leave } } }", "keep result 0, @a", "there is no return of g around it"),
     ("mir fn f() -> i64[>..] { local @a: i64[>..] loop { take result 0, @a } unreachable }", "take result 0, @a", "@a has a place already"),
-    (FROM + R + "return from f { if %c { return { build result 0 as $s { } give @a produce 1:i64 } } give @a build result 0 as $r { } } }", "build result 0 as $s", "@a has its place in result 0"),
+    (FROM + R + "return from f { if %c { return { build result 0 as $s { } give @a produce 1:i64 } } give @a build result 0 as $r { } } left { leave } }", "build result 0 as $s", "@a has its place in result 0"),
     # What was handed over does not come back with another place.
     (f"mir fn f() {{ local @a: i64[>..] count %i = 0:i64, 2:i64 {{ take 0, @a build init @a as $a {{ }} call g() with @a free 1 !1 give @a }} return }} fn g() with own @x: i64[>..] {{ return }}",
      "build init @a as $a", "@a was handed over on some of the ways here"),
@@ -582,6 +622,16 @@ STACKS = [
      "drop $b } push @a, 2:i64 exit 0:i64 } unreachable }", "push @a, 2:i64", "it may change the length of an array while elements are being built behind it"),
     ("mir fn f(%c: bool) { local @a: i64[>..] take 0, @a build init @a as $i { write $i, 9:i64 } build assign @a as $b { write $b, 1:i64 if %c { "
      "drop $b } push @a, 2:i64 exit 0:i64 } unreachable }", "push @a, 2:i64", "it uses the array that is being assigned to"),
+    # Each of two results that are put aside has a stack. A call that can be left for several functions needs room for the most.
+    ("fn f() -> i64[>..], i64[>..] { call b(true) !2 exit 1:i64 } mir fn b(%c: bool) { local @a: i64[>..] take 1, @a call g() free 2 left !3 { "
+     "aside 0 give @a leave } give @a return } fn g() { return from f { build result 0 as $r { } build result 1 as $s { } } }", "aside 0", "@a has its place on stack 1"),
+    ("fn f() -> i64[>..], i64[>..] { call b(true) !2 exit 1:i64 } mir fn b(%c: bool) { call g() free 3 left !3 { aside 1 call look2() free 2 !1 "
+     "leave } return } fn g() { return from f { build result 0 as $r { } build result 1 as $s { } } } declare fn look2()", "call look2() free 2 !1", "a result that was put aside is on stack 2, which it leaves to look2"),
+    ("fn f() -> i64[>..], i64[>..] { call b(true) !2 exit 1:i64 } fn h() -> i64[>..] { call b(true) !2 exit 1:i64 } mir fn b(%c: bool) { call "
+     "g(%c) free 0 left !3 { aside 0 print 1 as $t { } leave } return } fn g(%c: bool) { if %c { return from f { build result 0 as $r { } build "
+     "result 1 as $s { } } } return from h { build result 0 as $t { } } }", "print 1 as $t", "a result that was put aside is on stack 1"),
+    # The left block of a return from is looked at like all else.
+    (brings(BOTH, "%v = load @q leave", "local @q: i64 "), "%v = load @q", "@q has no contents yet"),
 ]
 
 RIGHT = [
@@ -594,9 +644,17 @@ RIGHT = [
     f"mir fn f() -> i64[>..], i64[>..] {{ {R} return {{ build result 1 as $r {{ copy $r, @a }} keep result 0, @a }} }}",
     f"mir fn f(%n: i64) -> i64[>..], i64 cycle 1 {{ {R} %k = call g(%n) free 0 !1 return {{ keep result 0, @a produce %k }} }} fn g(%n: i64) -> i64 cycle 1 {{ local @c: i64[>..] build init @c as $c {{ %k = call f(%n) into $c !1 }} return 1:i64 }}",
     # Those of another function go somewhere else, also with a return in one that is from there, and the other way round.
-    FROM + R + "return from f { build result 0 as $r { copy $r, @a } give @a } }",
-    FROM + R + "return from f { if %c { return { keep result 0, @a produce 1:i64 } } give @a build result 0 as $r { } } }",
-    FROM + R + "return { if %c { return from f { build result 0 as $s { copy $s, @a } give @a } } keep result 0, @a produce 1:i64 } }",
+    FROM + R + "return from f { build result 0 as $r { copy $r, @a } give @a } left { leave } }",
+    FROM + R + "return from f { if %c { return { keep result 0, @a produce 1:i64 } } give @a build result 0 as $r { } } left { leave } }",
+    FROM + R + "return { if %c { return from f { build result 0 as $s { copy $s, @a } give @a } left { leave } } keep result 0, @a produce 1:i64 } }",
+    # Those of one that were put aside, beside others, after it was given up, and in one that is in another.
+    brings(DONE + " give @a produce 1:i64", before=A),
+    brings(BOTH, "drop $a give @a leave", A + "build init @a as $a { ", "} give @a return "),
+    brings("exit 1:i64"),
+    brings("aside 1 " + BOTH, "print 2 as $t { } push @a, 1:i64 give @a leave", A + "build init @a as $a { } "),
+    called("aside 1 print 2 as $t { } give @a leave", A, after="give @a print 1 as $u { } "),
+    brings("aside 0 " + DONE + " if %c { drop $r break :l } produce 1:i64", before="loop :l { ", after="} " + A + "give @a print 0 as $t { } return "),
+    brings(f"aside 0 return from f {{ aside 1 {BOTH} }} left {{ print 2 as $t {{ }} leave }}", "print 1 as $u { } leave"),
     # Places on data stacks: one after the other, by turns, out of order, for a while, and for what is never filled.
     f"mir fn f() {{ {A} build init @a as $a {{ }} give @a local @b: i64[>..] take 0, @b give @b return }}",
     f"mir fn f() {{ {A} local @b: i64[>..] take 1, @b give @a give @b return }}",
@@ -751,7 +809,7 @@ RIGHT = [
     "".join("defer { " for _ in range(60)) + "}" * 60 + " return",
     # What a return from builds is its own, and the result of the return around it is still there after that.
     "mir fn f(%c: bool) -> i64[>..] { return { build result 0 as $r { write $r, 1:i64 } if %c { drop $r return from h { build result 0 as $s { "
-     "write $s, 1:i64 } } } drop $r exit 0:i64 } } fn h() -> i64[>..] { exit 0:i64 }",
+     "write $s, 1:i64 } } left { leave } } drop $r exit 0:i64 } } fn h() -> i64[>..] { exit 0:i64 }",
     # Where nothing was written, or it was given up, nothing is behind the array.
     "mir fn f(%a: i64[>..]&, %c: bool) { build append %a.* as $b { if %c { write $b, 1:i64 drop $b } push %a.*, 2:i64 exit 0:i64 } unreachable }",
     # Nobody knows there that it was given up, but it was.

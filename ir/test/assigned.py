@@ -378,6 +378,13 @@ TEXTS = [
     ("""fn main() { local @a: i64 call f() with @a !1 %v = load @a return }
         mir fn f() with @x: i64 { call g() free 0 left !1 { store @x, 1:i64 leave } store @x, 2:i64 return }
         fn g() { return from f }""", []),
+    ("""fn main() { local @a: i64 call f() with @a !1 %v = load @a return }
+        mir fn f() with @x: i64 { call g() free 0 left !1 { exit 1:i64 } store @x, 2:i64 return }
+        fn g() { return from f }""", []),
+    # And when a return from leaves with an array.
+    ("""fn main() { local @a: i64 local @c: i64[>..] build init @c as $c { call f() with @a into $c !1 } %v = load @a return }
+        fn f() with @x: i64 -> i64[>..] { call g() with @x !1 exit 0:i64 }
+        mir fn g() with @x: i64 { return from f { build result 0 as $r { } } left { store @x, 1:i64 leave } }""", []),
 ]
 
 

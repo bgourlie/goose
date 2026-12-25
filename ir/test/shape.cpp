@@ -380,6 +380,16 @@ static const struct { const char *message, *text; } unverified[] = {
     { "a line of text is on this stack", "print 0 as $t { local @a: i64[>..] take 0, @a give @a } return" },
     { "a line of text is on this stack", "print 0 as $t { print 0 as $u { } } return" },
     { "a line of text is on this stack", "print 1 as $t { call g() free 0 } return" },
+    // So does a result that was put aside, until it goes on.
+    { "a result that was put aside is on this stack", "local @a: i64[>..] take 0, @a build init @a as $a { call h() into $a free 1 } give @a return } mir fn h() -> i64[>..] { "
+      "call k() free 0 left { leave } exit 0:i64 } mir fn k() { return from h { aside 0 build result 0 as $r { write $r, 1:i64 } } left { print 0 as $t { } leave }" },
+    { "a result that was put aside is on this stack", "local @a: i64[>..] take 0, @a build init @a as $a { call h() into $a free 1 } give @a return } mir fn h() -> i64[>..] { "
+      "call k() free 0 left { aside 1 call g() free 0 leave } exit 0:i64 } mir fn k() { return from h { build result 0 as $r { write $r, 1:i64 } } left { leave }" },
+    // And a return in one that has a result already.
+    { "the return around it has not given up its result 0", "local @a: i64[>..] take 0, @a build init @a as $a { call h() into $a free 1 } give @a return } mir fn h() -> i64[>..] { "
+      "return { build result 0 as $r { write $r, 1:i64 } return { build result 0 as $s { write $s, 2:i64 } } }" },
+    { "the return around it has not given up its result 0", "local @a: i64[>..] take 0, @a build init @a as $a { call h() into $a free 1 } give @a return } mir fn h() -> i64[>..] { "
+      "return { build result 0 as $r { write $r, 1:i64 return { build result 0 as $s { write $s, 2:i64 } } } }" },
     { "@a has no contents yet", "local @a: i64[2] take 0, @a build init @a as $a { write $a, 1:i64 write $a, 1:i64 } give @a %x = load @a return" },
 };
 
@@ -571,7 +581,11 @@ int main(int argc, char **argv) {
                 Lower(lowered);
                 if (auto t = Said(lowered); !t.empty()) { printf("FAIL %s, seed %d, as MIR:\n%s", argv[i], n, t.c_str()); return 1; }
                 Outcome::How how[2];
-                auto Mask = [](string s) { for (size_t at; (at = s.find(" free ")) != string::npos;) s.erase(at, s.find_first_not_of("0123456789", at + 6) - at); return s; };
+                auto Mask = [](string s) {
+                    for (size_t at; (at = s.find(" free ")) != string::npos;) s.erase(at, s.find_first_not_of("0123456789", at + 6) - at);
+                    for (size_t at; (at = s.find(" left !")) != string::npos;) s.erase(at, 5);
+                    return s;
+                };
                 if (auto a = Ran(m, &how[0]), b = Ran(lowered, &how[1]); how[0] != Outcome::STOPPED && how[1] != Outcome::STOPPED && Mask(a) != Mask(b)) {
                     printf("FAIL %s, seed %d:\n%sand as MIR\n%s", argv[i], n, a.c_str(), b.c_str());
                     return 1;
