@@ -24,7 +24,10 @@
   - [5.3 Printing C](#53-printing-c)
 - [6. A worked example](#6-a-worked-example)
 - [7. The verifiers](#7-the-verifiers)
-- [8. What stays in the type checker](#8-what-stays-in-the-type-checker)
+- [8. Who checks the program](#8-who-checks-the-program)
+  - [8.1 For now: the type checker](#81-for-now-the-type-checker)
+  - [8.2 Ideally: lifetimes after type checking](#82-ideally-lifetimes-after-type-checking)
+  - [8.3 When to look at it again](#83-when-to-look-at-it-again)
 - [9. The first users](#9-the-first-users)
 - [10. Order of work](#10-order-of-work)
   - [10.1 Where the code lives](#101-where-the-code-lives)
@@ -60,12 +63,15 @@ checked and run by itself.
 
 The purpose is a foundation for several future uses, not any one of them. The
 generated C should not get noticeably slower, but making it faster is not the
-aim.
+aim. In the long run Goose should be able to produce optimized machine code
+without a C compiler. That is distant, and no step here is justified by it.
 
 Work starts with a narrow set of features: HIR with a text form, a verifier
-and an interpreter. C through MIR follows for the same features, one function
-at a time beside today's generator. Then one real optimization moves to HIR.
-Everything else waits until those three show that the foundation holds.
+and an interpreter. That much is built. Next comes a small trial of whether an
+analysis is easier on HIR than on the tree. C through MIR follows for the same
+features, one function at a time beside today's generator. Then one real
+optimization moves to HIR. Everything else waits until those show that the
+foundation holds.
 
 ## 1. The goal
 
@@ -84,14 +90,21 @@ Uses it should leave room for, none of them privileged:
 Each design choice below is judged by which of these it keeps open and which
 it makes expensive.
 
-Not goals:
+**The destination, far off, is optimized machine code without relying on a C
+compiler.** C is the target until then. So each stage has to be worth doing for
+what it gives by itself. All that machine code asks of this design is that
+nothing stands in its way: how functions are called and data is laid out can be
+described without the C that is printed, and a transformation keeps the
+identity of what it moves. Today's uses want both as well.
+
+Not goals for the stages planned here:
 
 * **Faster programs.** Speed is a limit to stay within.
-* **Moving the lifetime checks.** They stay where they are
-  ([section 8](#8-what-stays-in-the-type-checker)).
-* **Machine code.** A native backend would want a third level with registers
-  and basic blocks. It is out of scope, and nothing here should depend on it
-  or rule it out.
+* **Moving the lifetime checks.** They stay in the type checker for now.
+  Ideally they would come after it, and
+  [section 8](#8-who-checks-the-program) says when to look at that again.
+* **A third level.** Machine code would want one, with registers and basic
+  blocks. Nothing here should depend on it or rule it out.
 
 ## 2. The problem
 
@@ -188,14 +201,15 @@ optimizer nor BCE could ever work on HIR.
 
 Three consequences:
 
-* **The checker will have to hand over more, though not at first.** What it
+* **The checker may have to hand over more, though not at first.** What it
   knows about variables and parameters is kept on the tree (`VarDef::ref`,
   `FnSpec::roots`). What it knows about intermediate expressions is not:
   `TypeCheck::nodevals` is private to the checker and is gone when
   `TypeCheckProgram` returns. Codegen manages without it, and so can the first
-  HIR. When a pass needs roots on temporaries, keeping `nodevals` may be most
-  of the work, once it is known that entries from earlier checking rounds are
-  always replaced.
+  HIR. When a pass needs roots on temporaries, they may be worked out on HIR,
+  which [the analysis trial](#10-order-of-work) is to try. Failing that, keeping
+  `nodevals` may be most of the work, once it is known that entries from earlier
+  checking rounds are always replaced.
 * **It should be possible to build one function at a time, on request**, and
   the result should not point into the tree. The language server and any
   compile-time evaluation would want a single function, and cached or parallel
@@ -428,7 +442,8 @@ to those identities.
   specializations it stands for.
 
 A pass may always weaken a root to "unknown", and must when it cannot say
-what the root becomes. No verifier can work a root out again, but the
+what the root becomes. Nothing works a root out again so far, and
+[the analysis trial](#10-order-of-work) is to show how well that can be done. The
 interpreter can compare each claimed root with the storage a reference really
 reaches, under the spec's rules for that kind of storage
 ([section 9](#9-the-first-users)).
@@ -662,7 +677,9 @@ Today that placement is worked out by scanning this text for labels and
 ## 7. The verifiers
 
 A verifier runs after every pass and every lowering step in debug builds of
-the compiler, and on request otherwise.
+the compiler, and on request otherwise. What it finds is a mistake in the
+compiler, the type checker included. Telling users what is wrong with their
+programs is not its task ([section 8](#8-who-checks-the-program)).
 
 At every point in the chain:
 
@@ -698,10 +715,12 @@ One limit: two reference parameters may name the same array. A rule about "the
 array that is growing" can be strict for local arrays and globals, and must
 use roots, and be conservative, for parameters.
 
-## 8. What stays in the type checker
+## 8. Who checks the program
+
+### 8.1 For now: the type checker
 
 Typing, overload choice, specialization, roots, the outlives and shrink rules,
-and linear values all stay.
+and linear values all stay in the type checker.
 
 * Specializations are created during checking, and roots are part of what
   tells them apart.
@@ -715,13 +734,82 @@ and linear values all stay.
 The gain for analysis is elsewhere: in BCE and other passes that already run
 after checking, in the verifiers, and in testing the checker itself.
 
-`goose check` and the language server do not need MIR or C. They already run
-the optimizer and BCE to judge `checkfree` functions, so once BCE works on HIR
-they will build HIR on demand for programs that use them.
+`goose check` and the language server do not need C. They already run the
+optimizer and BCE to judge `checkfree` functions, so once BCE works on HIR they
+will build HIR on demand for programs that use them. For a program with outlined
+loops, `goose check` also has codegen plan the stacks, and will need MIR for that.
+
+### 8.2 Ideally: lifetimes after type checking
+
+Leaving aside what it takes to get there from today's code, lifetime analysis
+belongs on HIR: after type checking, and before any optimization.
+
+The test is whether the meaning of an expression depends on the answer. The type
+checker has to know that `r` is an `i64&`. It does not have to know whether what
+`r` refers to is still there. That depends on what runs before what. HIR spells
+this out, early exits and `defer` included, while a check on the tree has to work
+it out for each construct. And others need to know where a reference leads as
+well. Today the checker, BCE and codegen each find out in their own way
+([analysis_inventory.md, 5, item 4](analysis_inventory.md#4-one-storage-and-effect-model-for-checker-bce-and-codegen-medium-effort)).
+
+Each layer would then answer one question:
+
+| Layer | Question | What it settles |
+|---|---|---|
+| Type checker | What does this mean? | names, types, overloads, conversions, constants; what an optional is narrowed to; whether a linear value is moved or borrowed; which function a `return … from` leaves |
+| Analysis on HIR | Can a run of it break a rule? | use before assignment; references that outlive their storage; an array that shrinks while in use, or changes while a value is built in it; whether a linear value is used up once on every path; what a recursive cycle may hold |
+| Passes on HIR | What can be left out? | bounds checks, calls, branches |
+| MIR | Where is everything? | stacks, layout, hidden arguments, and that of coroutine frames, whose contents are fixed before any optimization |
+| C printer | How is it written? | spelling, folding temporaries into expressions, ways around C compilers |
+
+Errors in the user's program would come from the first two, with two exceptions
+that the language has today. `checkfree` is judged after BCE, in inlined copies
+as well ([spec §7.14](../goose_spec.md#714-checkfree-fn-no-bounds-check-left)).
+And whether the body of an outlined loop, such as a `par for`, needs a data stack
+is known only when stacks are assigned ([question 6](#15-open-questions)).
+
+What it would take:
+
+* **HIR for the whole language**, since `goose check` and the language server
+  would build it for every program.
+* **The same verdict at every optimization level**, so the analysis runs before
+  the first pass.
+* **Names and positions of the source** in HIR, for the messages.
+* **A rule for "still used".** Today it goes by names: any later mention counts,
+  even of another variable of the same name
+  ([spec §5.1](../goose_spec.md#51-grow-only-)). To keep that, the translation has
+  to record where the source mentions a variable, and where its statements and
+  scopes end. To go by whether this variable can be read again would suit HIR
+  better and accept more programs, but it changes the language, which is a
+  decision of its own ([question 10](#15-open-questions)).
+
+Whether functions need fewer bodies is a separate matter. The checker makes one
+for everything that changes what the body means: types, function values, literal
+arguments and more. It also makes some that differ only in facts about roots.
+Those facts could become conditions that each caller checks. The inventory
+(Status, item 5) measured that, and turned it down for saving about 2% of the
+bodies.
+
+### 8.3 When to look at it again
+
+At the decision point in [section 10](#10-order-of-work), if the experiments
+before it show a payoff:
+
+* the analysis on HIR finds where references lead without the checker's roots,
+  and precisely enough for the passes that would use it;
+* it still does so on the hard examples with a struct and a global;
+* it needs less code and fewer exceptions than what it would replace in the
+  checker, with the translation and the messages counted in;
+* something besides the checks uses its results.
+
+Moving the checks is then a decision of its own, because it changes the type
+checker. Without such a payoff they stay where they are. Nothing else in this
+design depends on it.
 
 ## 9. The first users
 
-Three users, chosen because they want different things:
+Three users, chosen because they want different things. The analysis trial
+([section 10](#10-order-of-work)) adds a fourth, which may be dropped again.
 
 **An interpreter.** It runs programs without C, so it checks the translation
 independently of code generation. It runs HIR first, and then the program
@@ -770,6 +858,40 @@ features, and so do 4 of the 32 in `bench/goose/`. That is enough to test the
 design, and not enough to judge speed. What is in the way of the others is a
 struct first (394 programs) or a global variable (251).
 
+**The analysis trial: is an analysis easier on HIR?** It comes before stage 2. All
+of it is in `ir/`, and `goose` does not change. There are two analyses, of the
+bodies that the checker has made, but without a look at the checker's roots:
+
+1. *Use before assignment*, also where a nested function assigns a captured
+   variable, or an exit leads to another function. The verifier has most of the
+   rest.
+2. *Where references may lead*, also for an operand held across a call, a
+   reference that a loop sets again, and what a `defer` sees.
+
+The budget is two commits, one for each, with what they need in the translation,
+the interpreter and the messages counted in. How large they may get is settled
+before starting. When the budget is used up, stage 2 starts.
+
+* The interpreter is the judge: each place that a reference really leads to has to
+  be among those that the analysis gives. This can refute the analysis, and
+  cannot prove it.
+* It has to look at intermediate results and at the variables of loops too. Today
+  it compares roots only where a reference goes into storage, a call or a result.
+  That comparison, with the checker's roots, stays as it is beside the new one.
+* An analysis that always says "anywhere" would pass all that. So there are also
+  examples with the expected answer written down, some with two arrays that have
+  to be told apart and some with two that may be the same. And the answers that
+  are unknown, or wider than they need to be, are counted.
+* The programs in `WRONG` for which the checker's roots are wrong have to come out
+  right.
+* For use before assignment, the verdicts are compared with the checker's. The
+  trial does not judge whether an array may shrink, where "still used" is a rule
+  about names ([8.2](#82-ideally-lifetimes-after-type-checking)).
+
+The trial has failed if the analysis needs much of the tree again, or as many
+exceptions as the checker has, with the translation and the messages counted in.
+Stages 2 and 3 do not wait for its success.
+
 **Stage 2: MIR and C for the same features**, function by function, with
 today's generator for the rest. The interpreter now runs after each lowering
 step as well. The two generators must share signature planning, hidden
@@ -785,18 +907,27 @@ Milestones for these two stages, all existing tests under `test/`:
 | 1 | `storage/resizable_assign_defer_sees_empty` | abandoning a value before a `defer` sees it |
 | 2 | `storage/resizable_assign_return_from_result` | a returned value on the same stack as an abandoned array, with and without a `defer` that reads the array |
 
-**Stage 3: one optimization on HIR**, as above.
+**Stage 3: one optimization on HIR**, as above. It has to do without roots that
+can be relied on: a case that needs one is left alone.
+
+**Hard examples for the analysis**, if the trial goes on. One is a struct that
+holds references, given to a function that reads and changes them through
+parameters that may be the same. The other is a global reference that a function
+checked later sets again. HIR takes in what these need. A struct of integers and
+a global counter would show nothing. Stage 3 does not wait for them.
 
 **Decision point.** Apply [section 11](#11-how-to-tell-whether-it-works) before
 going further, and weigh what keeping up with master has cost since stage 2
-([section 12](#12-costs-and-risks)).
+([section 12](#12-costs-and-risks)). This is also when to look again at where
+lifetimes are checked ([8.3](#83-when-to-look-at-it-again)).
 
 **Stage 4: widen.** Variable-size data first, since nearly every real program
 uses it, then relative references, pools, `par for`, `simd for` and coroutines.
 The optimizer and BCE move to HIR, and the old generator is removed once
 nothing uses it. This is by far the largest stage. BCE alone is about 5,500
 lines, and the `checkfree` errors it reports are part of the language, so the
-new one must reach the same verdict on every program.
+new one must reach the same verdict on every program. Whether to go on is decided
+again after each feature.
 
 ### 10.1 Where the code lives
 
@@ -816,11 +947,26 @@ as long as it can. In stage 1 that means entirely, apart from one line in
   compiler can point out a new one.
 * **The comparison runs from outside.** A script runs the ordinary `goose` and
   compares its output with the interpreter's.
+* **Programs that the checker rejects**, which an analysis needs as tests, get to
+  HIR by way of a patched copy. The checker stops at an error, so the build copies
+  `typecheck.h`, changes the copy to go on, and makes a test program of its own
+  from it. `src/` stays as it is, and a merge has nothing to conflict with. If the
+  text to change is no longer there, the build has to say so.
+
+  This was tried with a change in one place, where all errors are thrown. Of the
+  792 tests in `test/errors_tc` about lifetimes, shrinking, construction and
+  assignment, 211 got as far as HIR, and the verifier or the interpreter found a
+  fault in 187. Most of the others need a struct or a global. But the copy only
+  supplies programs, and its verdicts prove nothing. With an error, the checker
+  also skips what it would have noted afterwards. Most of the faults showed only
+  when the program ran, and 17 of them rest on the checker's roots. So the places
+  to change have to be chosen one by one.
 
 Later stages need more. This part is a guess, not yet tried:
 
 | Stage | Changes to existing files |
 |---|---|
+| Analysis trial | none |
 | 2 | a few hooks where codegen prints a function |
 | 3 | none beyond stage 2's |
 | 4 | large: the old generator, optimizer and BCE are replaced |
@@ -880,7 +1026,16 @@ Stage 2 has these to add or to settle first:
   two parameters lead to different arrays when both lead to the same one. Four
   programs in `WRONG` show that. A pass that relies on them, to keep the length of
   an array in a register for example, gets such programs wrong as today's
-  generator does. The checker should be put right first.
+  generator does. Until the checker is put right, a pass needs other evidence than
+  a root. The analysis trial may supply it. Where there is none, the pass leaves the
+  case alone.
+* **What the translation drops.** A `T[>..]` and a `T[>..<]` are one type in HIR,
+  though the language has different rules for them. Which variable of the source a
+  name stands for is lost, and so is a statement that does nothing. The trial
+  brings back what its analyses turn out to need. When the building of a value
+  starts and ends is lost as well, where it is built in a temporary first, and that
+  hides a change to the array it is for. Stage 2 settles that, along with the
+  copies above.
 * **When a temporary takes its place on a data stack.** HIR declares a
   statement's temporaries at its start. If their room were taken there, a
   recursive call in the statement would seem to hold a stack that it does not
@@ -938,6 +1093,9 @@ whether the IR is worth having.
 * The first inliner on HIR gets roots wrong in ways only a wrong program
   reveals. That would be the coroutine experience again in a new place.
 
+A failed analysis trial is not among these. It would speak against
+[8.2](#82-ideally-lifetimes-after-type-checking), and the IR has other uses.
+
 ## 12. Costs and risks
 
 * **Stage 1 is narrow, not small.** Codegen works out evaluation order, when an
@@ -959,10 +1117,14 @@ whether the IR is worth having.
   From stage 2 on this is not enough: a change to today's generator for a
   covered feature has to be carried over by hand. That cost belongs in the
   decision after stage 3.
-* **The checker changes too**, once roots on temporaries are needed. Recording
-  final facts touches code that is hard to change safely.
+* **The checker may have to change too**, once roots on temporaries are needed, if
+  they cannot be worked out on HIR. Recording final facts touches code that is hard
+  to change safely.
 * **Memory and time.** The tree and HIR exist together until the old path is
   gone. The compiler is fast today, and `goose run` depends on that.
+* **The lifetime rules, stated once more.** The trial's analysis says again what
+  the spec and the checker say. If it serves no pass and does not replace the
+  checks, it is one more thing to keep up to date, and should go.
 * **C quality.** The generator contains many shapes chosen by measurement
   ([implementation §6](../implementation.md#6-code-generation-representation)).
   Each has to be carried over or shown not to matter.
@@ -1005,7 +1167,7 @@ Goose's rules for itself.
 | Compiler | What carries over | What does not |
 |---|---|---|
 | [Zig](https://codeberg.org/ziglang/zig/raw/branch/master/src/Air.zig) | A typed IR per function with structured blocks and loops, and checked arithmetic as separate operations | Its untyped, per-file first IR |
-| [Rust](https://doc.rust-lang.org/nightly/nightly-rustc/rustc_middle/mir/enum.MirPhase.html) | One IR in phases that mostly add restrictions, and unwinding made explicit | Borrow checking on the IR. Goose specializes while it checks |
+| [Rust](https://doc.rust-lang.org/nightly/nightly-rustc/rustc_middle/mir/enum.MirPhase.html) | One IR in phases that mostly add restrictions, and unwinding made explicit | Borrow checking on the IR, for now ([8.2](#82-ideally-lifetimes-after-type-checking)). Goose specializes while it checks |
 | [Swift](https://github.com/swiftlang/swift/blob/main/docs/SIL/SIL.md) | Types that only ever live in memory, and a verifier for ownership | Reference counting |
 | [Carbon](https://github.com/carbon-language/carbon-lang/blob/trunk/toolchain/docs/check/README.md) | "Initialize into this storage" as part of the IR, the closest precedent for destinations | No equivalent of growing or variable-size destinations was found |
 | [Roc](https://github.com/roc-lang/roc/blob/main/reunify.md) | Several backends and an interpreter over one low-level IR, tested for byte-identical results | |
@@ -1053,6 +1215,10 @@ generation.
    features keeps new work from breaking it. `compare.py` has a list of
    the programs that are covered, and fails if one no longer is. But new features
    stay uncovered without a word, and nothing runs these tests by itself yet.
+10. **Should "still used" go by names or by reads?** Going by names needs records
+    of the source in HIR, and going by reads needs another rule in the spec
+    ([8.2](#82-ideally-lifetimes-after-type-checking)). It matters only if the
+    checks move.
 
 ## Appendix A: draft operations
 
