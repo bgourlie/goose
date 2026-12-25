@@ -1,6 +1,10 @@
 // The compiler, as `goose` has it, but for its main.
 #define main goose_original_main
-#include "../src/main.cpp"
+#ifdef GOOSE_IR_PAST
+    #include <past/main.cpp>    // test/past.cmake
+#else
+    #include "../src/main.cpp"
+#endif
 #undef main
 
 #include "hir.h"

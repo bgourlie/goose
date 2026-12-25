@@ -817,7 +817,10 @@ struct Interpreter {
                 auto p = Find(o.args[0], true);
                 if (p.o->text) Mistake("text is never changed");
                 auto value = Read(o.args[1]);
-                if (!p.o->filled && get<Place>(o.args[0]).steps.empty()) {
+                auto &place = get<Place>(o.args[0]);
+                if (p.o->filled && !place.onvalue && place.steps.empty() && fr->f->storage[place.base].once)
+                    Mistake(cat(p.o->name, " has a value already"));
+                if (!p.o->filled && place.steps.empty()) {
                     p.o->filled = true;
                     p.o->cells.resize(value.size());
                 }

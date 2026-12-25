@@ -15,55 +15,6 @@
 
 namespace goose::hir {
 
-struct Problem {
-    string function;
-    int op = -1, pos = -1;
-    string where, message;      // The operation's text, and what is wrong.
-};
-
-// `in main, a.goose:3: load @x: @x has no contents yet`
-inline string ProblemText(const Module &m, const Problem &p) {
-    string s;
-    if (!p.function.empty()) Append(s, "in ", p.function);
-    if (p.pos >= 0 && (size_t)p.pos < m.positions.size()) {
-        auto &pos = m.positions[p.pos];
-        Append(s, ", ", pos.file >= 0 && (size_t)pos.file < m.files.size() ? m.files[pos.file].name : "?", ":", pos.line);
-    }
-    if (!s.empty()) s += ": ";
-    if (!p.where.empty()) Append(s, p.where, ": ");
-    return s + p.message;
-}
-
-// What the parts share: where they are, and what they found.
-struct Checks {
-    Module &m;
-    vector<Problem> &problems;
-    const Function *f = nullptr;
-    const Op *op = nullptr;
-
-    Problem Here(const string &message) {
-        Problem p { f ? f->name : "" };
-        p.message = message;
-        if (op) {
-            p.op = op->id;
-            p.pos = op->pos;
-            p.where = OpText(m, *f, *op);
-        } else if (f) {
-            p.pos = f->pos;
-        }
-        return p;
-    }
-    void Bad(const string &message) { problems.push_back(Here(message)); }
-
-    string ValueName(const Val &v) const { Printer p { m, f }; p.Print(v); return std::move(p.s); }
-    string StorageName(int id) const { return "@" + f->storage[id].name; }
-    string SinkName(int id) const { return "$" + f->sinks[id].name; }
-    string An(TypeId t) const {
-        auto text = TypeText(m, t);
-        return cat(text[0] == 'i' ? "an " : "a ", text);
-    }
-};
-
 // Of each function, those that a call of it may go back to by a `return from`,
 // itself not counted. If there are any, the caller's blocks are left as well.
 inline vector<set<int>> ReturnsFrom(const Module &m) {
@@ -219,6 +170,7 @@ struct Shape : Checks {
             if (!storage[i].defs) continue;
             auto &s = f->storage[i];
             Check(s.roots, s.type, "@" + s.name, s.kind == L_CAPTURED);
+            if (s.once && m.types[s.type].kind == T_GROW) Bad(cat("@", s.name, " is a T[>..], which is no let without a value"));
             if (s.kind == L_OWNED) Check(s.given, s.type, "@" + s.name, true);
             else if (!s.given.empty()) Bad(cat("@", s.name, " says what it was given, but is not handed over"));
         }
@@ -817,6 +769,7 @@ struct Types : Checks {
             auto &has = f->storage[get<StorageRef>(o.args[i++]).id];
             if (has.type != want.type) Bad(cat("@", has.name, " is ", An(has.type), ", not ", An(want.type)));
             if (want.kind == L_OWNED && has.kind == L_CAPTURED) Bad(cat("@", has.name, " belongs to another function, and cannot be handed over"));
+            if (has.once != want.once) Bad(cat("@", has.name, " is ", has.once ? "" : "not ", "given a value only once, but ", callee.name, " says otherwise"));
         }
         for (auto elem : built) {
             if (auto id = get<SinkRef>(o.args[i]).id; !sinks.insert(id).second) Bad(cat(SinkName(id), " is for two of its results"));
@@ -909,131 +862,23 @@ enum Has : uint8_t {
     H_GONE = 8,                 // It was handed over to a function as its own.
 };
 
-// Goes through a function the way it runs, and through the block of a defer
-// wherever the defer runs.
-struct Flow : Checks {
+// What is known is, behind the storage, whether each result was built, and of each
+// region: of an append, whether it has begun, and of an assignment, whether one
+// further in has taken its place.
+struct Flow : FlowWalk<uint8_t> {
     const vector<set<int>> &from;       // ReturnsFrom.
-
-    // The Has of each storage, and behind those that of each result and region
-    // open there. A state further in only has more at its end.
-    struct State {
-        bool reached = false;
-        vector<uint8_t> has;
-        auto operator<=>(const State &) const = default;
-    };
-
-    // Brings in another way to a point where `n` things are known.
-    static void Join(State &to, const State &from, size_t n) {
-        if (!from.reached) return;
-        if (!to.reached) {
-            to = { true, { from.has.begin(), from.has.begin() + n } };
-            return;
-        }
-        for (size_t i = 0; i < n; i++) to.has[i] |= from.has[i];
-    }
-
-    State at;
-
-    // The regions around this that build an array. What is known is, for an
-    // append, whether it has begun, and for an assignment, whether one further
-    // in has taken its place. Storage and results have that themselves.
-    struct Region { const Op *op; size_t known, ret; };
-    vector<Region> regions;
+    // Whether storage has to have contents, but for a T[>..], which always has to.
+    bool contents;
     vector<vector<int>> returns;        // For each return around this, where its results are known.
 
-    // The blocks around this, and the defers they have come past.
-    struct Scope { size_t known, regions; vector<const Op *> defers; };
-    vector<Scope> scopes;
-
-    // Where a break or continue to each label leads: out of which block, and
-    // what is known there.
-    struct Target { size_t scope; State broken, continued; };
-    vector<Target> targets;
-
-    // What is known where an iteration of each loop begins. It is kept while
-    // the loops around that one are gone through again, and only ever gets
-    // less, so nested loops do not multiply the work.
-    map<pair<int, int>, State> heads;
-
-    // A defer runs at each exit, and does the same wherever the same is known.
-    // So each has to be gone through once for that, and the loops in it are
-    // others each time (`run`, 0 outside of defers).
-    struct Ran { State after; vector<Problem> problems; };
-    map<pair<int, State>, Ran> ran;
-    int run = 0, runs = 0;
+    Flow(Module &_m, vector<Problem> &_problems, const vector<set<int>> &_from, bool _contents)
+        : FlowWalk(_m, _problems), from(_from), contents(_contents) {}
 
     void Run(const Function &fn) {
-        f = &fn;
-        op = nullptr;
-        targets.assign(fn.labels.size(), {});
-        regions.clear();
+        vector<uint8_t> has(fn.storage.size(), H_NO);
+        for (auto l : fn.with) has[l] = m.types[fn.storage[l].type].kind == T_GROW ? H_YES : H_CALLED;
         returns.clear();
-        scopes.clear();
-        heads.clear();
-        ran.clear();
-        run = runs = 0;
-        at = { true, vector<uint8_t>(fn.storage.size(), H_NO) };
-        for (auto l : fn.with) at.has[l] = m.types[fn.storage[l].type].kind == T_GROW ? H_YES : H_CALLED;
-        Walk(fn.body);
-    }
-
-    // The same mistake can be found more than once: at each exit that runs a
-    // defer, or before and after a region.
-    void Found(const Problem &p) {
-        auto Same = [&](auto &q) { return p.function == q.function && p.op == q.op && p.message == q.message; };
-        if (none_of(problems.begin(), problems.end(), Same)) problems.push_back(p);
-    }
-    void Bad(const string &message) { Found(Here(message)); }
-
-    void Walk(const Block &b) {
-        scopes.push_back({ at.has.size(), regions.size(), {} });
-        const Op *before = nullptr;
-        for (auto &o : b.ops) {
-            op = &o;
-            // Whether a call returns is not known here.
-            if (o.kind == OP_UNREACHABLE && at.reached && !(before && before->kind == OP_CALL)) Bad("it can be reached");
-            Step(o);
-            before = &o;
-        }
-        Defers(scopes.back().defers);
-        scopes.pop_back();
-    }
-
-    void Defers(vector<const Op *> defers) {
-        auto cur = op;
-        for (; !defers.empty() && at.reached; defers.pop_back()) {
-            pair key { defers.back()->id, at };
-            auto known = ran.find(key);
-            if (known == ran.end()) {
-                vector<Problem> others;
-                swap(problems, others);
-                auto outer = exchange(run, ++runs);
-                Walk(defers.back()->blocks[0]);
-                run = outer;
-                swap(problems, others);
-                known = ran.insert({ key, { at, others } }).first;
-            }
-            at = known->second.after;
-            for (auto &p : known->second.problems) Found(p);
-        }
-        op = cur;
-    }
-
-    // An exit that leaves the blocks from the innermost to that of the scope
-    // given. Gives what is known then. Nothing goes on after it here.
-    State Leave(size_t scope) {
-        auto within = regions;
-        auto known = at.has.size();
-        for (auto i = scopes.size(); i-- > scope;) {
-            regions.resize(scopes[i].regions);
-            at.has.resize(scopes[i].known);
-            Defers(scopes[i].defers);
-        }
-        regions = within;
-        auto left = at;
-        at.has.resize(known);
-        at.reached = false;
-        return left;
+        FlowWalk::Run(fn, std::move(has));
     }
 
     // ---- Uses ----
@@ -1041,15 +886,9 @@ struct Flow : Checks {
     // Its contents are read, changed or referred to.
     void Contents(int id) {
         if (!at.reached || Gone(id)) return;
+        if (!contents && m.types[f->storage[id].type].kind != T_GROW) return;
         if (at.has[id] == H_NO) Bad(cat(StorageName(id), " has no contents yet"));
         else if (at.has[id] & H_NO) Bad(cat(StorageName(id), " has contents only on some of the ways here"));
-    }
-
-    // An array of a fixed size can be filled an element at a time, so its parts
-    // are for the interpreter to look after.
-    bool InParts(const Op &o, const Place &p) {
-        if (m.types[f->storage[p.base].type].kind != T_FIXED) return false;
-        return !p.steps.empty() || o.kind == OP_SLICE;
     }
 
     // What was handed over is not touched again.
@@ -1115,13 +954,13 @@ struct Flow : Checks {
     }
     void Forget(size_t n) { at.has.resize(n); }
 
-    void Step(const Op &o) {
+    void Does(const Op &o) override {
         for (auto &a : o.args) {
             auto p = get_if<Place>(&a);
             if (!p) continue;
             if (!p->onvalue) {
                 if (o.kind == OP_STORE && p->steps.empty()) at.has[p->base] = H_YES;
-                else if (!InParts(o, *p)) Contents(p->base);
+                else if (!InParts(o, *p)) Contents(p->base);     // Its parts are for the interpreter to look after.
             }
             Untouched(*p);
         }
@@ -1164,46 +1003,13 @@ struct Flow : Checks {
                 Forget(known);
                 break;
             }
-            case OP_PRINT:
-            case OP_SCOPE:
-                Walk(o.blocks[0]);
-                break;
-            case OP_IF: {
-                auto other = at;
-                Walk(o.blocks[0]);
-                swap(at, other);
-                Walk(o.blocks[1]);
-                Join(at, other, other.has.size());
-                break;
-            }
-            case OP_BLOCK:
-            case OP_LOOP:
-            case OP_FOR:
-            case OP_FOR_REF:
-            case OP_COUNT:
-                Repeated(o);
-                break;
-            case OP_DEFER:
-                scopes.back().defers.push_back(&o);
-                break;
-            case OP_BREAK:
-            case OP_CONTINUE: {
-                auto left = Leave(targets[o.label].scope);
-                auto &to = targets[o.label];
-                Join(o.kind == OP_BREAK ? to.broken : to.continued, left, left.has.size());
-                break;
-            }
             case OP_RETURN:
             case OP_RETURN_FROM:
                 Return(o);
                 Leave(0);
                 break;
-            case OP_ABORT:
-            case OP_EXIT:
-            case OP_UNREACHABLE:
-                at.reached = false;
-                break;
             default:
+                Control(o);
                 break;
         }
     }
@@ -1292,42 +1098,12 @@ struct Flow : Checks {
         returns.pop_back();
         Forget(known);
     }
-
-    void Repeated(const Op &o) {
-        auto known = at.has.size(), found = problems.size();
-        Target none, &to = o.label >= 0 ? targets[o.label] : none;
-        auto Body = [&]() {
-            to = { scopes.size(), {}, {} };
-            Walk(o.blocks[0]);
-            op = &o;
-        };
-        if (o.kind == OP_BLOCK) {
-            Body();
-            Join(at, to.broken, known);
-            return;
-        }
-        auto &head = heads[{ run, o.id }];
-        Join(head, at, known);
-        if (!head.reached) head = at;
-        for (;;) {
-            at = head;
-            Body();
-            // Around again, if what comes round is not what went in.
-            auto again = head;
-            Join(again, at, known);
-            Join(again, to.continued, known);
-            if (again == head) break;
-            head = again;
-            problems.resize(found);
-        }
-        at = head;
-        if (o.kind == OP_LOOP) at.reached = false;
-        Join(at, to.broken, known);
-    }
 };
 
-// Everything that is wrong with the module, or nothing.
-inline vector<Problem> Verify(Module &m) {
+// Everything that is wrong with the module, or nothing. Without `contents`, that
+// storage may be used before it has contents is not said, unless it is a T[>..]. For
+// that is a rule of Goose's as well, which assigned.h looks after.
+inline vector<Problem> Verify(Module &m, bool contents = true) {
     vector<Problem> problems;
     Shape shape { { m, problems } };
     shape.Tables();
@@ -1340,7 +1116,7 @@ inline vector<Problem> Verify(Module &m) {
     for (auto &fn : m.functions) shape.Claims(fn);
     if (!problems.empty()) return problems;
     auto from = ReturnsFrom(m);
-    if (Part(Types { { m, problems }, from }) && Part(Scopes { { m, problems } })) Part(Flow { { m, problems }, from });
+    if (Part(Types { { m, problems }, from }) && Part(Scopes { { m, problems } })) Part(Flow { m, problems, from, contents });
     return problems;
 }
 

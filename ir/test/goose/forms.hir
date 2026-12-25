@@ -1,59 +1,78 @@
 module debug
 file 0 "forms.goose"
 
-fn main() !106 {
-    scope !107 {
-        local @tmp: i64[>..] !107
-        local @tmp#2: i64[>..] !107
-        print as $l !107 {
-            %v = call values(3:i32, 4:i64) !107
-            render $l, %v !107
-            %v#2 = call arms(7:i64) !107
-            render $l, %v#2 !107
-            build init @tmp as $tmp !107 {
-                build init @tmp#2 as $tmp_2 !107 {
-                    write $tmp_2, 8:i64 !107
-                    write $tmp_2, 9:i64 !107
+fn main() !114 {
+    print as $l !115 {
+        %v = call late(false) !115
+        render $l, %v !115
+    }
+    scope !116 {
+        local @tmp: i64[>..] !116
+        local @tmp#2: i64[>..] !116
+        print as $l#2 !116 {
+            %v#2 = call values(3:i32, 4:i64) !116
+            render $l#2, %v#2 !116
+            %v#3 = call arms(7:i64) !116
+            render $l#2, %v#3 !116
+            build init @tmp as $tmp !116 {
+                build init @tmp#2 as $tmp_2 !116 {
+                    write $tmp_2, 8:i64 !116
+                    write $tmp_2, 9:i64 !116
                 }
-                call arrays(1:i64) with @tmp#2 into $tmp !107
+                call arrays(1:i64) with @tmp#2 into $tmp !116
             }
-            render $l, @tmp !107
+            render $l#2, @tmp !116
         }
     }
-    call loops(2:i64) !108
-    local @x: i64 !109
-    store @x, 1:i64 !109
-    local @xs: i64[>..] !109
-    build init @xs as $xs !109 {
-        write $xs, 2:i64 !109
-        write $xs, 3:i64 !109
+    call loops(2:i64) !117
+    local @x: i64 !118
+    store @x, 1:i64 !118
+    local @xs: i64[>..] !118
+    build init @xs as $xs !118 {
+        write $xs, 2:i64 !118
+        write $xs, 3:i64 !118
     }
-    scope !110 {
-        local @tmp#3: i64[3] !110
-        %v#3 = ref @x !110
-        %v#4 = ref @xs !110
-        build init @tmp#3 as $tmp_3 !110 {
-            write $tmp_3, 4:i64 !110
-            write $tmp_3, 5:i64 !110
-            write $tmp_3, 6:i64 !110
+    scope !119 {
+        local @tmp#3: i64[3] !119
+        %v#4 = ref @x !119
+        %v#5 = ref @xs !119
+        build init @tmp#3 as $tmp_3 !119 {
+            write $tmp_3, 4:i64 !119
+            write $tmp_3, 5:i64 !119
+            write $tmp_3, 6:i64 !119
         }
-        %v#5 = slice @tmp#3, 0:i64, 3:i64, 3:i64 !110
-        call references(%v#3, %v#4, %v#5) !110
+        %v#6 = slice @tmp#3, 0:i64, 3:i64, 3:i64 !119
+        call references(%v#4, %v#5, %v#6) !119
     }
-    print as $l#2 !111 {
-        %v#6 = load @x !111
-        %v#7 = call captures(%v#6) !111
-        render $l#2, %v#7 !111
+    print as $l#3 !120 {
+        %v#7 = load @x !120
+        %v#8 = call captures(%v#7) !120
+        render $l#3, %v#8 !120
     }
-    local @ys: i64[>..] !112
-    build init @ys as $ys !112 {
-        %v#8 = ref @xs !112
-        %v#9 = call leaving(%v#8) into $ys !112
+    local @ys: i64[>..] !121
+    build init @ys as $ys !121 {
+        %v#9 = ref @xs !121
+        %v#10 = call leaving(%v#9) into $ys !121
     }
-    local @k: i64 !112
-    store @k, %v#9 !112
-    call never() !113
-    unreachable !113
+    local @k: i64 !121
+    store @k, %v#10 !121
+    call never() !122
+    unreachable !122
+}
+
+fn late(%c: bool) -> i64 !106 {
+    local once @a: i64 !107
+    local @b: i64 !108
+    if %c !110 {
+        call late.set() with @a, @b !110
+    } else {
+        store @a, 3:i64 !110
+        store @b, 4:i64 !110
+    }
+    %v = load @a !111
+    %v#2 = load @b !111
+    %v#3 = add %v, %v#2 !111
+    return %v#3 !111
 }
 
 fn values(%a: i32, %b: i64) -> i64 !6 {
@@ -657,6 +676,12 @@ fn leaving(%xs: i64[>..]& in #1 distinct) -> i64[>..], i64 !92 {
 
 fn never() !4 {
     abort "no" !4
+}
+
+fn late.set() with once @a: i64, @b: i64 !109 {
+    store @a, 1:i64 !109
+    store @b, 2:i64 !109
+    return !109
 }
 
 fn both() -> i64, bool !3 {

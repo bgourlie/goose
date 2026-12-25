@@ -205,8 +205,9 @@ struct Printer {
         s += Info(op.kind).name;
         switch (op.kind) {
             case OP_LOCAL: {
-                Operands(op);
                 auto l = op.args.empty() ? nullptr : get_if<StorageRef>(&op.args[0]);
+                if (l && Has(f->storage, l->id) && f->storage[l->id].once) s += " once";
+                Operands(op);
                 s += ": ";
                 Stored(l ? l->id : -1);
                 break;
@@ -291,6 +292,7 @@ struct Printer {
             auto l = fn.with[i];
             s += i ? ", " : " with ";
             if (Has(fn.storage, l) && fn.storage[l].kind == L_OWNED) s += "own ";
+            if (Has(fn.storage, l) && fn.storage[l].once) s += "once ";
             Name('@', l);
             s += ": ";
             Stored(l);
@@ -657,6 +659,7 @@ struct Reader {
     }
 
     int DefineStorage(StorageKind kind) {
+        auto once = Take("once");
         auto &name = Cur();
         if (name.kind != K_STORAGE) Expected("storage");
         at++;
@@ -664,7 +667,7 @@ struct Reader {
         auto t = ReadType();
         auto roots = ReadRoots(Named::STORAGE, f->storage.size());
         auto given = kind == L_OWNED && Take("given") ? ReadRoots(Named::GIVEN, f->storage.size()) : Roots {};
-        return Define(storage, f->storage, "@", Storage { name.s, t, kind, std::move(roots), std::move(given) }, name.line);
+        return Define(storage, f->storage, "@", Storage { name.s, t, kind, std::move(roots), std::move(given), once }, name.line);
     }
 
     // ---- Operations ----

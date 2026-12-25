@@ -103,7 +103,16 @@ fn leaving(xs: i64[>..]&) -> i64[>..], i64 {
     return view, { defer k = 2; k };
 }
 
+fn late(c: bool) -> i64 {
+    let a: i64;
+    var b: i64;
+    fn set() { a = 1; b = 2; }
+    if c { set(); } else { a = 3; b = 4; }
+    return a + b;
+}
+
 fn main() {
+    print(late(false));
     print(values(3, 4), arms(7), arrays(1, [8, 9]));
     loops(2);
     var x = 1; var xs: i64[>..] = [2, 3];

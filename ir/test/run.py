@@ -50,6 +50,8 @@ LAYOUTS = [
      'fn f(%a: i64, %b: bool) with own @xs: u8[>..], @r: i64& -> i64, bool !1:7 {\n'
      '    print as $t {\n        render $t, "A\\t\\"\\xff\\r\\n"\n    }\n'
      '    %c = add %a, -1:i64 !3\n    return %c, %b\n}\n'),
+    ("a let without a value", HEAD + "fn f() with own @a: i64[>..], once @b: i64& in @c, @c: i64 { local once@d:i64 return }\n",
+     HEAD + "\nfn f() with own @a: i64[>..], once @b: i64& in @c, @c: i64 {\n    local once @d: i64\n    return\n}\n"),
     ("types",
      HEAD + "fn f(%a: i8, %b: u64[:][3], %c: i64[2]&[>..]&, %d: bool[:]) with @e: i16[4][>..]&[:] { return }\n",
      HEAD + "\nfn f(%a: i8, %b: u64[:][3], %c: i64[2]&[>..]&, %d: bool[:]) with @e: i16[4][>..]&[:] {\n    return\n}\n"),

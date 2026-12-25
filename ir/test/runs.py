@@ -207,6 +207,8 @@ REFS = "local @h: i64&[>..] build init @h as $h { "    # And what is in it.
 
 # Claims about where a reference or slice leads that are right.
 CLAIMS = [
+    # A `let` has another value in each iteration, and one that is given through a reference.
+    "count %i = 0:i64, 2:i64 { local once @x: i64 store @x, %i %r = ref @x store %r.*, 5:i64 } return",
     # Several roots, a bound, text, and storage of which only a part is meant.
     AB + "local @r: i64& in @a | in @b %x = ref @a[0:i64 < 1:i64] store @r, %x %y = ref @b[0:i64 < 1:i64] store @r, %y return",
     AB + "local @r: i64& outlives @b %x = ref @a[0:i64 < 1:i64] store @r, %x return",
@@ -332,6 +334,9 @@ FALSE = [
 ]
 
 MISTAKES = [
+    ("local once @x: i64 store @x, 1:i64 store @x, 1:i64 return", "store @x, 1:i64", "@x has a value already"),
+    ("fn main() { local once @x: i64 call set() with @x !1 call set() with @x !1 return } fn set() with once @y: i64 { store @y, 2:i64 return }",
+     "store @y, 2:i64", "@x has a value already"),
     (A + "%v = load @a[3:i64 < 3:i64] return", "%v = load @a[3:i64 < 3:i64]", "it claims that 3 is an index below 3"),
     (A + "%v = load @a[-1:i64 < 3:i64] return", "%v = load @a[-1:i64 < 3:i64]", "it claims that -1 is an index below 3"),
     (A + "%v = load @a[3:i64 < 4:i64] return", "%v = load @a[3:i64 < 4:i64]", "there is no element 3: the length is 3"),

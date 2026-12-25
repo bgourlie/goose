@@ -251,7 +251,17 @@ enum StorageKind : uint8_t { L_LOCAL, L_CAPTURED, L_OWNED };
 
 // `given`: only of an owned one. The roots of what is in it when the function
 // begins, while `roots` are those of all that is ever in it.
-struct Storage { string name; TypeId type = NOTYPE; StorageKind kind = L_LOCAL; Roots roots, given; };
+//
+// `once`: it is a `let` that was declared without a value. It gets one by name only
+// once each time its `local` runs, also where it is captured. What is stored through
+// a reference to it does not count.
+struct Storage {
+    string name;
+    TypeId type = NOTYPE;
+    StorageKind kind = L_LOCAL;
+    Roots roots, given;
+    bool once = false;
+};
 
 // What a region writes to: the elements of an array of the type given, or text.
 struct Sink { string name; TypeId type = NOTYPE; };

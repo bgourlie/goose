@@ -6,11 +6,19 @@
 //       numbers of its operations and blocks, as comments.
 //   goose-ir verify FILE
 //       Says what is wrong with it, a line each. Nothing, if it is right.
-//   goose-ir run FILE
+//   goose-ir check FILE
+//       Says where a variable may be used before it has a value, and where a `let`
+//       may get a second one, a line each, with exit code 1. Nothing, if there is
+//       no such place. If there may be others, it says why after `not covered: `,
+//       with exit code 4. The code is 1 as well if `goose` refuses the program, and
+//       2 if the HIR is wrong; both say so on standard error.
+//   goose-ir run [--unchecked] FILE
 //       Runs it, as the program it was made from would run. If something is
 //       wrong with it, it says so on standard error: after `mistake: `, with
 //       exit code 2, whether that shows before it runs or only then. If it has
-//       to give up, it says why after `stopped: `, with exit code 3.
+//       to give up, it says why after `stopped: `, with exit code 3. With
+//       --unchecked, a use of a variable without a value is only a mistake if it
+//       happens.
 //   goose-ir ops
 //       The name of every operation, one a line.
 //
@@ -23,9 +31,14 @@
 #include "../src/utils.h"
 #include "hir.h"
 #include "hir_text.h"
+#include "flow.h"
 #include "verify.h"
+#include "assigned.h"
 #include "interp.h"
 #include "from_goose.h"
+#ifdef GOOSE_IR_PAST
+    #include "test/as_checker.h"
+#endif
 
 #ifdef _WIN32
     #include <fcntl.h>
@@ -35,7 +48,7 @@
 using namespace goose;
 
 static int Usage() {
-    fputs("usage: goose-ir print [--types] FILE\n       goose-ir verify FILE\n       goose-ir run FILE\n       goose-ir ops\n"
+    fputs("usage: goose-ir print [--types] FILE\n       goose-ir verify FILE\n       goose-ir check FILE\n       goose-ir run [--unchecked] FILE\n       goose-ir ops\n"
           "FILE is HIR, or a .goose program, which takes [--debug] [--stdlib DIR]\n", stderr);
     return 2;
 }
@@ -56,10 +69,15 @@ static bool WriteOut(const string &text) {
     return false;
 }
 
-static int Run(hir::Module &m) {
-    auto wrong = hir::Verify(m);
+// Whether something is wrong with it, which this says.
+static bool Wrong(hir::Module &m, bool contents) {
+    auto wrong = hir::Verify(m, contents);
     for (auto &p : wrong) fprintf(stderr, "mistake: %s\n", hir::ProblemText(m, p).c_str());
-    if (!wrong.empty()) return 2;
+    return !wrong.empty();
+}
+
+static int Run(hir::Module &m, bool contents) {
+    if (Wrong(m, contents)) return 2;
     auto written = true;
     auto end = hir::Interpreter { m, [&](const string &s) { written = written && WriteOut(s); } }.Run();
     if (!written) return 1;
@@ -72,29 +90,41 @@ static int Run(hir::Module &m) {
     return end.how == hir::Outcome::MISTAKE ? 2 : end.how == hir::Outcome::STOPPED ? 3 : (int)end.code;
 }
 
+// Prints a line for each, and gives the exit code.
+static int Tell(const hir::Module &m, const vector<hir::Problem> &problems) {
+    string found;
+    for (auto &p : problems) Append(found, hir::ProblemText(m, p), "\n");
+    return WriteOut(found) && found.empty() ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
     #ifdef _WIN32
         for (auto f : { stdin, stdout, stderr }) _setmode(_fileno(f), _O_BINARY);
     #endif
     string command, path, stdlib;
-    auto types = false, debug = false;
+    auto types = false, debug = false, unchecked = false;
+    [[maybe_unused]] auto checkers = false;
     for (int i = 1; i < argc; i++) {
         string arg = argv[i];
+        #ifdef GOOSE_IR_PAST
+            if (arg == "--as-checker") { checkers = true; continue; }
+        #endif
         if (arg == "--types") types = true;
         else if (arg == "--debug") debug = true;
+        else if (arg == "--unchecked") unchecked = true;
         else if (arg == "--stdlib" && i + 1 < argc) stdlib = argv[++i];
         else if (command.empty()) command = arg;
         else if (path.empty()) path = arg;
         else return Usage();
     }
     auto goose = path.ends_with(".goose");
-    if ((types && command != "print") || (!goose && (debug || !stdlib.empty()))) return Usage();
+    if ((types && command != "print") || (unchecked && command != "run") || (!goose && (debug || !stdlib.empty()))) return Usage();
     if (command == "ops" && path.empty()) {
         string names;
         for (int i = 0; i < hir::OP_COUNT_; i++) Append(names, hir::Info((hir::OpKind)i).name, "\n");
         return WriteOut(names) ? 0 : 1;
     }
-    if (path.empty() || (command != "print" && command != "verify" && command != "run")) return Usage();
+    if (path.empty() || (command != "print" && command != "verify" && command != "check" && command != "run")) return Usage();
     hir::Module m;
     if (goose) {
         auto made = hir::TranslateFile(path, stdlib, argv[0], debug);
@@ -117,9 +147,19 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
-    if (command == "run") return Run(m);
+    if (command == "run") return Run(m, !unchecked);
     if (command == "print") return WriteOut(hir::PrintModule(m, types)) ? 0 : 1;
-    string found;
-    for (auto &p : hir::Verify(m)) Append(found, hir::ProblemText(m, p), "\n");
-    return WriteOut(found) && found.empty() ? 0 : 1;
+    if (command == "verify") return Tell(m, hir::Verify(m));
+    if (Wrong(m, false)) return 2;
+    string unclear;
+    vector<hir::Problem> found;
+    #ifdef GOOSE_IR_PAST
+        if (checkers) found = hir::AsChecker { m, found }.Check(unclear);
+        else
+    #endif
+    found = hir::Assignments { m, found }.Check(unclear);
+    auto code = Tell(m, found);
+    if (unclear.empty()) return code;
+    fprintf(stderr, "not covered: %s\n", unclear.c_str());
+    return 4;
 }

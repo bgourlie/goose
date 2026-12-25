@@ -127,6 +127,11 @@ TYPES = [
     ("fn f() with @xs: i64[>..] { call keep() with @xs !1 return }", "call keep() with @xs !1",
      "@xs belongs to another function, and cannot be handed over"),
     ("fn f() { return } fn g() with own @x: i64 { return }", "", "it is handed @x as its own, which is an i64 and no T[>..]"),
+    # A `let` without a value is one in every function that has it.
+    ("fn f() { local once @a: i64 call hold() with @a !1 return }", "call hold() with @a !1", "@a is given a value only once, but hold says otherwise"),
+    ("fn f() { local @a: i64 call g() with @a !1 return } fn g() with once @x: i64 { return }", "call g() with @a !1",
+     "@a is not given a value only once, but g says otherwise"),
+    ("local once @xs: i64[>..] return", "", "@xs is a T[>..], which is no let without a value"),
     ("fn f() { local @a: i64[>..] build init @a as $a { call g() into $a, $a !1 } return } "
      "fn g() -> i64[>..], i64[>..] { unreachable }", "call g() into $a, $a !1", "$a is for two of its results"),
     # Control.

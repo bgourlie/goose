@@ -892,6 +892,49 @@ The trial has failed if the analysis needs much of the tree again, or as many
 exceptions as the checker has, with the translation and the messages counted in.
 Stages 2 and 3 do not wait for its success.
 
+*What use before assignment took.* The analysis is `ir/assigned.h`, 260 lines. The way
+through a function, with its loops, exits and defers, was in the verifier already
+(270 lines), and is now shared (`ir/flow.h`). In the checker, about 90 lines in eight files deal
+with whether a variable is assigned, on top of what follows branches, loops, exits
+and reused bodies for all its facts.
+
+* One fact had to be brought back from the source: which storage is a `let` that was
+  declared without a value (`once`). That took about 25 lines in the translation, the
+  text form, the verifier and the interpreter.
+* There is no exception for a construct of the language, since HIR has only a few of
+  them left. Three rules of Goose's needed code of their own: that a `defer` also has to
+  be right where it is written, that no call of a recursive cycle may assign a `let`
+  outside of it, and what the checker allows for arrays of numbers. The last is not in
+  the spec.
+* The result of a function is worked out once, for whatever its callers know. But the
+  checker has already made a copy of the function for each thing they may know, so
+  Goose programs do not show what that saves. HIR written by hand does.
+* HIR has lost some uses that the checker refuses ([the list](../../ir/README.md#variables-without-a-value)):
+  `a.len` and `a;` leave nothing, and in `a[0] = f()` what `f` assigns comes first. They
+  are harmless when the program runs. But to refuse all that the checker does, the
+  translation would have to keep them.
+
+To compare it with the checker, the analysis was also made to leave out what the checker
+leaves out (`ir/test/as_checker.h`, 80 lines): what a `defer` does where it runs, and what
+a call back into a function does that is still being checked.
+
+* 32 of the 56 tests in `test/errors_tc` about assignment get to HIR. In each, this finds
+  the same as the checker with its errors let pass. The others need a global, a struct, an
+  enum, or are about another kind of `let`.
+* So it does in 40,000 random programs, with 157,000 places, but for 11. These are about
+  variables of a recursive function that never returns to where it is called. The checker
+  first goes on after such a call, and HIR does not have that code.
+* By the rules, that is without leaving anything out, there are 2,000 places more, and
+  1,500 less. The first are a `let` that gets a second value from a `defer`, which the
+  checker accepts (`defer x = 1; x = 2;`). The others are uses that it refuses though the
+  variable has a value.
+* 21,200 of these programs came to a use without a value, or to a second value of a
+  `let`, when they were run. The analysis had said so for every one, at that place; or
+  for 4,200 that used a part of an array, for that array.
+* One more difference turned up in a test written by hand. In `x += f()`, where `f`
+  assigns `x`, the checker misses that `x` is read first, and the program prints
+  whatever was there.
+
 **Stage 2: MIR and C for the same features**, function by function, with
 today's generator for the rest. The interpreter now runs after each lowering
 step as well. The two generators must share signature planning, hidden
@@ -949,18 +992,19 @@ as long as it can. In stage 1 that means entirely, apart from one line in
   compares its output with the interpreter's.
 * **Programs that the checker rejects**, which an analysis needs as tests, get to
   HIR by way of a patched copy. The checker stops at an error, so the build copies
-  `typecheck.h`, changes the copy to go on, and makes a test program of its own
-  from it. `src/` stays as it is, and a merge has nothing to conflict with. If the
+  the files of the checker that have to go on, changes the copies, and makes a test
+  program of its own from them (`ir/test/past.cmake`). `src/` stays as it is, and a merge has nothing to conflict with. If the
   text to change is no longer there, the build has to say so.
 
-  This was tried with a change in one place, where all errors are thrown. Of the
+  This was first tried with a change in one place, where all errors are thrown. Of the
   792 tests in `test/errors_tc` about lifetimes, shrinking, construction and
   assignment, 211 got as far as HIR, and the verifier or the interpreter found a
   fault in 187. Most of the others need a struct or a global. But the copy only
   supplies programs, and its verdicts prove nothing. With an error, the checker
   also skips what it would have noted afterwards. Most of the faults showed only
   when the program ran, and 17 of them rest on the checker's roots. So the places
-  to change have to be chosen one by one.
+  to change have to be chosen one by one. For use before assignment there are seven, in
+  two files.
 
 Later stages need more. This part is a guess, not yet tried:
 

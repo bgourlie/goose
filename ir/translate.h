@@ -94,6 +94,7 @@ private:
     map<string, int> functionnames;
     unordered_map<const FnSpec *, vector<VarDef *>> captured;
     unordered_set<const VarDef *> located;      // That a function captures, or that there is a reference made to.
+    unordered_set<const VarDef *> late;         // Each `let` that is declared without a value.
     unordered_map<int, int> files;  // Index in Ast::sources to that in Module::files.
     unordered_map<const VarDef *, Val> constants;
     unordered_map<const VarDef *, Root> owners;     // The storage of each variable that has any, and each class of parameters.
@@ -330,6 +331,7 @@ private:
         }
         for (auto vd : captured[sp]) {
             fn.with.push_back(NewStorage(vd->name, TypeOf(vd->type, vd->line), L_CAPTURED));
+            fn.storage.back().once = late.count(vd);
             homes[vd] = { fn.with.back(), {} };
         }
         fn.body = In([&] {
@@ -432,6 +434,8 @@ private:
                 auto u = Is<Unary>(n);
                 auto id = u && u->op == T_BITAND ? Is<Ident>(u->child) : nullptr;
                 if (id && id->vdef->type->kind != TY_REF) located.insert(id->vdef);
+                auto d = Is<VarDecl>(n);
+                if (d && d->inits.empty()) for (auto vd : d->defs) if (!vd->isvar) late.insert(vd);
                 auto c = Is<Call>(n);
                 if (c && c->spec) {
                     calls[sp].push_back(c->spec);
@@ -471,6 +475,7 @@ private:
     int Declared(VarDef *vd, TypeId t, Line l) {
         if (vd->reusable) throw NotCovered { "a reusable array", l };
         auto id = Local(vd->name, t, l);
+        fn.storage[id].once = late.count(vd);
         homes[vd] = { id, {} };
         return id;
     }

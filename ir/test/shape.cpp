@@ -10,6 +10,7 @@
 #include "../../src/utils.h"
 #include "../hir.h"
 #include "../hir_text.h"
+#include "../flow.h"
 #include "../verify.h"
 #include "../interp.h"
 

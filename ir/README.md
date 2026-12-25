@@ -8,7 +8,9 @@ what it consists of and what each operation means.
 |---|---|
 | [hir.h](hir.h) | the data structures, and the table of operations |
 | [hir_text.h](hir_text.h) | the text form: printer and reader |
+| [flow.h](flow.h) | goes through a function the way it runs, for the next two |
 | [verify.h](verify.h) | the verifier: whether a module is what this file says |
+| [assigned.h](assigned.h) | whether [every variable has a value](#variables-without-a-value) when it is used |
 | [interp.h](interp.h) | the interpreter: runs a module, and checks what the verifier cannot |
 | [translate.h](translate.h) | the translator: makes HIR of a program that the type checker has accepted |
 | [from_goose.cpp](from_goose.cpp) | from a file to HIR: the compiler's parser and checker, then the translator |
@@ -16,12 +18,14 @@ what it consists of and what each operation means.
 | [test/](test) | programs written in HIR by hand and in Goose, and the test scripts |
 
 ```sh
-cmake --build build --target goose goose-ir goose-ir-shape
+cmake --build build --target goose goose-ir goose-ir-shape goose-ir-past
 build/ir/goose-ir print ir/test/programs/receiver_push.hir     # --types adds types
 build/ir/goose-ir verify ir/test/programs/receiver_push.hir    # says what is wrong
 build/ir/goose-ir run ir/test/programs/receiver_push.hir       # does what the program does
+build/ir/goose-ir check ir/test/programs/receiver_push.hir     # which variables may have no value
 build/ir/goose-ir print --debug ir/test/goose/forms.goose      # the same with a Goose program
 python ir/test/run.py --goose-ir build/ir/goose-ir
+python ir/test/assigned.py --goose-ir build/ir/goose-ir-past
 python ir/test/compare.py --goose-ir build/ir/goose-ir --goose build/goose    # every test, both ways
 python ir/test/compare.py --goose-ir build/ir/goose-ir --goose build/goose --random 2000 --seed 1
 ```
@@ -41,6 +45,7 @@ A test goes where it fits first:
 | `WRONG` in [run.py](test/run.py) | programs that the compiler itself gets wrong, with what is right |
 | [runs.py](test/runs.py) | small HIR programs, with what they do |
 | [wrong.py](test/wrong.py) | HIR that the verifier has to refuse, or to accept |
+| [assigned.py](test/assigned.py) | programs that use variables without a value, with what the checker and [the analysis](#variables-without-a-value) have to say. It also takes the compiler's own tests of that, those in [unassigned.txt](test/unassigned.txt) at least, and random programs from [unassigned.py](test/unassigned.py) |
 | `programs/*.hir` | longer HIR programs written by hand, with what they print in `.out`, and most as a `.goose` that does the same. Every operation that `goose-ir ops` lists has to occur in them |
 | [types.hir](test/types.hir) | what `goose-ir print --types` has to give |
 | [shape.cpp](test/shape.cpp) | modules that cannot be written as text, and random ones |
@@ -153,6 +158,11 @@ function builds that. And an array of a fixed size can be filled in parts:
 before it has contents its elements may be stored, referred to and sliced, and
 each may be read once it was stored. That never makes them the contents of the
 array. To use it whole, it has to be built, or stored whole.
+
+Storage that is `once`, as in `local once @x: i64` or `with once @x: i64`, is a `let`
+that was declared without a value. It is stored whole, or built, only once after each
+time its `local` runs, whichever function does that. A store through a reference to it,
+or to one of its elements, does not count.
 
 Storage handed over as `own` is the function's from then on, and ends with it.
 References that were made before may not be used any more.
@@ -520,6 +530,58 @@ compares its own count with the length of what it finds. (The loops at the end
 of [loops.hir](test/programs/loops.hir) leave out the first check, since nothing
 can happen between it and the second.)
 
+## Variables without a value
+
+A program that the type checker has accepted uses no storage before it has contents,
+apart from the elements of arrays of a fixed size, and what the checker misses.
+`goose-ir check` looks for that by itself, by Goose's rules
+([spec §4.4](../docs/goose_spec.md#44-assignability), [§6.6](../docs/goose_spec.md#66-defer),
+[§7.5](../docs/goose_spec.md#75-nested-functions-and-free-variables)),
+through all the functions that `main` leads to. It gives a line for each place where a
+rule may be broken:
+
+| `x may be used …` | |
+|---|---|
+| `… before it is assigned` | |
+| `… in part before it is assigned` | An element of an array of a fixed size is stored, read or referred to, or a slice is taken. The spec says that such an array has to be complete before that. With `, which the checker allows` after it, the type checker does not object: it lets a `var` be filled in parts if its elements are numbers. |
+
+| `let x …` | |
+|---|---|
+| `… may be assigned already` | It is `once`, and may get a second value. |
+| `… is assigned in a recursive cycle, whose calls share it` | No function of a cycle, and none that it calls, may assign a `let` declared outside of it, even if only one call ever does. |
+
+The block of a `defer` runs at the exits, and what it assigns has a value from there on.
+Besides, it has to be right where it is written, as if it ran there. What is only wrong
+because of that has `, where the defer is written` after it.
+
+The type checker stops at the first such error, so a program with one has no HIR.
+goose-ir-past has a type checker that goes on. It is only there for the tests: it is
+goose-ir with a few places in copies of the checker's files changed
+([past.cmake](test/past.cmake)), and says on standard error what it lets pass. Its
+`check --as-checker` does the analysis the way the checker does
+([as_checker.h](test/as_checker.h)), and has to find what the checker finds. So where
+that differs from `check`, it is the checker that does not go by the rules:
+
+* A `defer` does nothing where it runs. So in `defer x = 1; x = 2;`, a `let` gets two
+  values, and after `{ defer x = 1; }`, a use of `x` is refused.
+* A call back into a function that is still being checked does nothing. So what a
+  recursive function has assigned on every way out may not count as assigned.
+
+`run --unchecked` runs a program that breaks the rules, until it uses what has no value.
+
+HIR shows some uses otherwise than the source:
+
+* The length of an array of a fixed size is a constant, so `a.len` and `a[0].len` use
+  nothing. Neither does an array as a statement, `a;`. To the checker, all of these use
+  `a`.
+* `a == b`, `a + b` and the like work on elements, and `let s: i64[:] = a` is the same
+  slice as `a[..]`. So these use `a` in part, where the checker sees all of it used.
+* In `a[0] = f()` the element is stored after the call, which may be what assigns `a`.
+  In `a[f()]` and `a[0..f()]`, too, `a` is only used after the call. The checker looks
+  at `a` first.
+* `x += f()` reads `x` before the call. The checker looks at `x` after it, and misses
+  that `x` has no value if `f` assigns it.
+
 ## Written out
 
 What Goose has and HIR does not, in the terms above.
@@ -531,7 +593,7 @@ where references may lead.
 
 | Goose | HIR |
 |---|---|
-| a local variable | Storage, also for a `let`. A parameter or the binder of a loop is a value, unless it is a `var`, has elements itself, is captured or is referred to: then its value is stored in a local first. |
+| a local variable | Storage, also for a `let`, which is `once` if it is declared without a value. A parameter or the binder of a loop is a value, unless it is a `var`, has elements itself, is captured or is referred to: then its value is stored in a local first. |
 | where a variable, parameter or result may lead | Its roots as the checker has them (`VarDef::ref` or `contents`, `FnSpec::roots`, `record.retroots`). There are none if one of them has no name here: a temporary, or what a slice shows that a parameter refers to. Nor are there if the checker does not know them all, or only that they last as long as the program does. A place that is too small for what the type refers to is left out. It is there when the checker took all that it could be. `distinct` is only for references to a `T[>..]`, since the checker works it out for no others. |
 | a captured variable | Storage that the function has after `with`: what it names, and what the functions that it calls need, apart from its own variables. |
 | `r`, a reference, where its value is wanted | The reference, if it is in storage, is loaded, and then what it leads to. |
