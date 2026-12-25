@@ -115,3 +115,34 @@ PROGRAMS += [
     # A message that looks like the compiler's.
     "fn main() { abort(\"a.goose:1: error: no\"); }\n",
 ]
+
+# The compiler's own generator gives something else for these: it has a result where the
+# caller wants it, and lets what the same `return` does after that change it.
+OTHERWISE = ["""fn changed(n: i64) -> i64[>..], i64 { var out: i64[>..] = [n, 1]; return out, { out.push(5); out[0] = 7; out.len }; }
+fn less(n: i64) -> i64[>..], i64 { var out: i64[>..] = [n, 1, 2]; return out, { out.clear(); out.push(8); out.len }; }
+fn through(n: i64) -> i64[>..], i64 {
+    var out: i64[>..] = [];
+    let r .= out.push(n);
+    return out, { r = 9; r + out[0] };
+}
+fn between(n: i64) -> i64[>..], i64, i64[>..] { var a: i64[>..] = [n, 3]; return a, { a.push(6); a.len }, a; }
+fn called(n: i64) -> i64[>..], i64 {
+    var out: i64[>..] = [n];
+    fn more() -> i64 { out.append([4, 5]); return out.len; }
+    return out, more();
+}
+fn handed(n: i64) -> i64[>..], i64 { var out: i64[>..] = [n]; return out, pushed(out) + pushed(out); }
+fn pushed(xs: i64[>..]&) -> i64 { xs.push(xs.len); return xs.len; }
+fn main() {
+    var all: i64[>..] = [];
+    for n in 4 {
+        { let a, b = changed(n); print(a, b); all.append(a); }
+        { let a, b = less(n); print(a, b); all.append(a); }
+        { let a, b = through(n); print(a, b); all.append(a); }
+        { let a, b, c = between(n); print(a, b, c); all.append(c); }
+        { let a, b = called(n); print(a, b); a.push(all.len); print(a); }
+        { let a, b = handed(n); print(a, b); a.push(all.len); print(a); }
+    }
+    print(all);
+}
+"""]

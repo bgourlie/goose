@@ -97,7 +97,9 @@ using Operand = variant<Val, Place, StorageRef, SinkRef, Text>;
     /* Storage and memory. */ \
     X(LOCAL,         "local",          "@",     '0', "S") \
     X(TAKE,          "take",           "N@",    '0', "M") \
+    X(TAKE_RESULT,   "take result",    "N@",    '0', "M") \
     X(GIVE,          "give",           "@",     '0', "M") \
+    X(KEEP_RESULT,   "keep result",    "N@",    '0', "M") \
     X(LOAD,          "load",           "p",     '1', "") \
     X(STORE,         "store",          "pv",    '0', "") \
     X(REF,           "ref",            "p",     '1', "") \
@@ -211,7 +213,7 @@ struct Op {
     vector<Operand> args;       // A call's: values, then storage, then sinks.
     vector<Block> blocks;
     TypeId type = NOTYPE;       // conv and wrap: the type to convert to.
-    int num = -1;               // build result: which one, from 0. take: the stack.
+    int num = -1;               // build, take and keep result: which one, from 0. take: the stack.
                                 // print, in MIR: the stack that its text is on.
                                 // call, in MIR: the first of the function's stacks that the callee may use.
     int label = -1;             // block and loops: its name, or -1. break, continue: its target.

@@ -86,7 +86,7 @@ struct ToC {
         for (auto &o : b.ops) {
             switch (o.kind) {
                 case OP_LOCAL: case OP_LOAD: case OP_STORE: case OP_REF: case OP_LEN: case OP_SLICE: case OP_TEXT:
-                case OP_TAKE: case OP_GIVE: case OP_PUSH: case OP_POP: case OP_TRUNCATE:
+                case OP_TAKE: case OP_TAKE_RESULT: case OP_GIVE: case OP_KEEP_RESULT: case OP_PUSH: case OP_POP: case OP_TRUNCATE:
                 case OP_BUILD_INIT: case OP_BUILD_ASSIGN: case OP_BUILD_APPEND: case OP_BUILD_RESULT: case OP_WRITE: case OP_COPY:
                 case OP_PRINT: case OP_RENDER:
                 case OP_CHECK_BOUNDS: case OP_CHECK_SLICE: case OP_CHECK_POP: case OP_CHECK_POP_N: case OP_CHECK_RESIZE: case OP_CHECK_SHRINK:
@@ -422,6 +422,14 @@ struct ToC {
                 else cg.L(vars[id], " = (", CType(f.storage[id].type), " *)", s, "->top; ", s, "->top += sizeof *", vars[id], ";");
                 break;
             }
+            case OP_TAKE_RESULT: {
+                auto id = get<StorageRef>(o.args[0]).id;
+                auto &s = stacks[id] = cat("gs_dst", o.num);
+                cg.L(vars[id], ".base = ", s, "->top;");
+                break;
+            }
+            // Its elements are there already.
+            case OP_KEEP_RESULT: cg.L(counts[o.num], " = ", vars[get<StorageRef>(o.args[0]).id], ".len;"); break;
             case OP_GIVE: {
                 auto id = get<StorageRef>(o.args[0]).id;
                 cg.L(stacks[id], "->top = ", m.types[f.storage[id].type].kind == T_GROW ? vars[id] + ".base" : "(uint8_t *)" + vars[id], ";");
@@ -627,15 +635,17 @@ struct ToC {
             case OP_BREAK: Given(*Named()->op); cg.L(Goto(Named()->out)); break;
             case OP_CONTINUE: cg.L(Goto(Named()->again)); break;
 
-            case OP_RETURN:
+            case OP_RETURN: {
                 if (o.blocks.empty()) { Return(o); break; }
+                auto outer = pair { std::move(counts), tail };
                 tail = Tail(o);
                 counts.assign(f.results.size(), "");
                 for (size_t i = 0; i < counts.size(); i++) if (!tail && m.types[f.results[i]].kind == T_GROW) counts[i] = Temp("int64_t");
                 Walk(o.blocks[0], &o);
                 if (auto &ops = o.blocks[0].ops; !Info(ops.back().kind).Has('E')) Return({});
-                tail = nullptr;
+                tie(counts, tail) = std::move(outer);
                 break;
+            }
             case OP_ABORT: {
                 if (auto text = get_if<Text>(&o.args[0])) cg.L("gs_abort_msg((const uint8_t *)", CodeGen::CStr(text->s), ", ", text->s.size(), ", ", Loc(), ");");
                 else cg.L("gs_abort_msg(", A(0), ".data, ", A(0), ".len, ", Loc(), ");");
@@ -719,30 +729,39 @@ struct ToC {
     // C compilers make one memset of a loop that does nothing but fill an array, for which the
     // size is computed: more than there can be would not get as far as the guard page.
     void Fills(const Op &loop) {
+        vector<const Op *> before;
         const Op *fills = nullptr;
-        set<int> inside { loop.blocks[0].binders[0] };
-        for (auto &o : loop.blocks[0].ops) {
-            if (o.kind == OP_LOAD) { inside.insert(o.results[0]); continue; }
-            if (fills || (o.kind != OP_PUSH && o.kind != OP_WRITE)) return;
-            fills = &o;
-        }
-        if (!fills) return;
-        string stack;
-        TypeId elem;
-        if (fills->kind == OP_WRITE) {
-            auto &to = sinks[get<SinkRef>(fills->args[0]).id];
-            stack = to.stack;
-            elem = to.elem;
-        } else {
-            auto &p = get<Place>(fills->args[0]);
-            if ((p.onvalue && inside.count(p.base)) || any_of(p.steps.begin(), p.steps.end(), [](auto &s) { return s.kind == S_INDEX; })) return;
-            auto a = At(p);
-            stack = a.stack;
-            elem = m.types[a.type].sub;
-        }
-        if (stack.empty()) return;
+        if (!Fills(loop.blocks[0], before, fills) || !fills) return;
+        for (auto o : before) for (auto v : o->results) Define(v);
+        auto place = fills->kind == OP_PUSH ? &get<Place>(fills->args[0]) : nullptr;
+        auto elem = place ? m.types[At(*place).type].sub : sinks[get<SinkRef>(fills->args[0]).id].elem;
+        auto &i = values[loop.blocks[0].binders[0]];
         auto lo = Of(loop.args[0]), hi = Of(loop.args[1]);
-        cg.L("if (", hi, " > ", lo, " && (uint64_t)", hi, " - (uint64_t)", lo, " > GS_STACK_RESERVE / ", SizeOf(elem), ") gs_stack_overflow(", stack, "->top);");
+        auto much = cat("if (", hi, " > ", lo, " && (uint64_t)", hi, " - (uint64_t)", lo, " > GS_STACK_RESERVE / ", SizeOf(elem), ") ");
+        if (!place) {
+            if (auto &to = sinks[get<SinkRef>(fills->args[0]).id]; to.at.empty()) cg.L(much, "gs_stack_overflow(", to.stack, "->top);");
+            return;
+        }
+        // It may be the loop itself that finds the array.
+        if (!place->onvalue && place->steps.empty()) { cg.L(much, "gs_stack_overflow(", At(*place).stack, "->top);"); return; }
+        cg.L(much, "{");
+        cg.ind++;
+        cg.L(i, " = ", lo, ";");
+        for (auto o : before) Do(*o, nullptr);
+        cg.L("gs_stack_overflow(", At(*place).stack, "->top);");
+        cg.ind--;
+        cg.L("}");
+    }
+    // Whether all it does is one push or write. `before`: what it reads for that.
+    static bool Fills(const Block &b, vector<const Op *> &before, const Op *&fills) {
+        for (auto &o : b.ops) {
+            if (o.kind == OP_SCOPE) { if (!Fills(o.blocks[0], before, fills)) return false; continue; }
+            if (fills) return false;
+            if (o.kind == OP_PUSH || o.kind == OP_WRITE) fills = &o;
+            else if (o.kind == OP_LOAD || o.kind == OP_REF) before.push_back(&o);
+            else return false;
+        }
+        return true;
     }
 
     // The function's own data stack with this number.

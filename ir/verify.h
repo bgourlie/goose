@@ -454,7 +454,7 @@ struct Shape : Checks {
         else if (o.kind == OP_PRINT && !stack) Bad(f->mir ? "it does not say which stack its text is on" : "only in MIR its text is on a stack");
         else if (strchr(info.args, 'N') ? o.num < 0 : o.kind != OP_CALL && o.kind != OP_PRINT && o.num != -1) Bad("not the number that it takes");
         if (info.Has(f->mir ? 'H' : 'M')) Bad(cat("there is no ", info.name, " in ", f->mir ? "MIR" : "HIR"));
-        if (o.kind == OP_TAKE && !o.args.empty())
+        if ((o.kind == OP_TAKE || o.kind == OP_TAKE_RESULT) && !o.args.empty())
             if (auto l = get_if<StorageRef>(&o.args[0]); l && !taken.insert(l->id).second) Bad("what it names has another take");
         if (o.kind == OP_CALL || o.kind == OP_RETURN_FROM ? !InRange(m.functions, o.callee) : o.callee != -1) Bad("not the function that it takes");
 
@@ -853,6 +853,18 @@ struct Types : Checks {
                 else if (!Array(f->storage[id].type)) Bad(cat(An(f->storage[id].type), " has no place on a data stack"));
                 break;
             }
+            case OP_TAKE_RESULT: case OP_KEEP_RESULT: {
+                auto id = get<StorageRef>(o.args[0]).id;
+                auto Returns = [](const Op *a) { return a->kind == OP_RETURN || a->kind == OP_RETURN_FROM; };
+                auto in = find_if(around.rbegin(), around.rend(), Returns);
+                if (f->storage[id].kind != L_LOCAL) Bad(cat(StorageName(id), " is not a local of ", f->name));
+                else if (!InRange(f->results, o.num)) Bad(cat(f->name, " has no result ", o.num));
+                else if (!Is(f->results[o.num], T_GROW)) Bad(cat("result ", o.num, " of ", f->name, " is a value, which is not built"));
+                else if (f->storage[id].type != f->results[o.num]) Bad(cat(An(f->storage[id].type), " is not result ", o.num, " of ", f->name));
+                else if (o.kind == OP_TAKE_RESULT && in != around.rend()) Bad("there is a return around it already");
+                else if (o.kind == OP_KEEP_RESULT && (in == around.rend() || (*in)->kind != OP_RETURN)) Bad(cat("there is no return of ", f->name, " around it"));
+                break;
+            }
             case OP_LOCAL: case OP_LOAD: case OP_REF: case OP_TEXT: case OP_SCOPE: case OP_BLOCK: case OP_LOOP: case OP_DEFER:
             case OP_UNREACHABLE: case OP_COUNT_:
                 break;
@@ -1085,9 +1097,20 @@ struct Flow : FlowWalk<uint8_t> {
             case OP_LOCAL:
                 at.has[get<StorageRef>(o.args[0]).id] = H_NO;
                 break;
-            case OP_GIVE:
-                at.has[get<StorageRef>(o.args[0]).id] = H_NO;
+            case OP_GIVE: {
+                auto &has = at.has[get<StorageRef>(o.args[0]).id];
+                has = H_NO | (has & H_GONE);
                 break;
+            }
+            case OP_KEEP_RESULT: {
+                auto id = get<StorageRef>(o.args[0]).id;
+                auto known = returns.back()[o.num];
+                Contents(id);
+                First(known, cat("result ", o.num, " has been built already"));
+                at.has[known] = H_YES;
+                at.has[id] = H_NO;
+                break;
+            }
             case OP_PUSH:
             case OP_POP:
             case OP_TRUNCATE:
@@ -1224,10 +1247,11 @@ struct Flow : FlowWalk<uint8_t> {
 struct Stacks : FlowWalk<uint8_t> {
     const vector<Returning> &from;      // ReturnsFrom.
     vector<int> cycles;                 // Cycles.
-    vector<int> stack;                  // Of each storage that has a take, which one.
+    static constexpr int NONE = -1, RESULT = -2;
+    vector<int> stack;                  // Of each storage that has a take, which one. RESULT - n: where result n goes.
     // Each result that the returns around this build on a stack: whether that is done, which
     // is known behind the storage, and which scope the return's block is.
-    struct Result { int num; size_t known, scope; };
+    struct Result { int num; size_t known, scope; bool here; };
     vector<Result> results;
 
     Stacks(Module &_m, vector<Problem> &_problems, const vector<Returning> &_from)
@@ -1247,11 +1271,11 @@ struct Stacks : FlowWalk<uint8_t> {
             break;
         }
         if (!fn.mir) return;
-        stack.assign(fn.storage.size(), -1);
+        stack.assign(fn.storage.size(), NONE);
         results.clear();
         auto Find = [&](auto &self, const Block &b) -> void {
             for (auto &o : b.ops) {
-                if (o.kind == OP_TAKE) stack[get<StorageRef>(o.args[0]).id] = o.num;
+                if (o.kind == OP_TAKE || o.kind == OP_TAKE_RESULT) stack[get<StorageRef>(o.args[0]).id] = Which(o);
                 for (auto &sub : o.blocks) self(self, sub);
             }
         };
@@ -1259,7 +1283,10 @@ struct Stacks : FlowWalk<uint8_t> {
         FlowWalk::Run(fn, vector<uint8_t>(fn.storage.size(), H_NO));
     }
 
-    bool Needs(int id) const { return f->storage[id].kind == L_LOCAL && (stack[id] >= 0 || m.types[f->storage[id].type].kind == T_GROW); }
+    static int Which(const Op &o) { return o.kind == OP_TAKE || o.kind == OP_PRINT ? o.num : RESULT - o.num; }
+    static string Where(int place) { return place > NONE ? cat("on stack ", place) : cat("in result ", RESULT - place); }
+
+    bool Needs(int id) const { return f->storage[id].kind == L_LOCAL && (stack[id] != NONE || m.types[f->storage[id].type].kind == T_GROW); }
     void Used(int id) {
         if (!at.reached || !Needs(id) || at.has[id] == H_YES) return;
         // Once is enough. But what was found in a loop is forgotten when it is gone through again.
@@ -1283,20 +1310,24 @@ struct Stacks : FlowWalk<uint8_t> {
                 at.has[id] = H_NO;
                 return;
             case OP_TAKE:
+            case OP_TAKE_RESULT:
                 Each([&](int other) {
                     if (other == id) Bad(cat(StorageName(id), " has a place already"));
                 });
-                Free(o.num, id);
+                Free(Which(o), id);
                 at.has[id] = H_YES;
                 return;
             case OP_GIVE:
-                if (stack[id] < 0) Bad(cat(StorageName(id), " never has a place on a data stack"));
+            case OP_KEEP_RESULT:
+                if (stack[id] == NONE) Bad(cat(StorageName(id), " never has a place on a data stack"));
+                else if (o.kind == OP_KEEP_RESULT && stack[id] != Which(o)) Bad(cat(StorageName(id), " has its place ", Where(stack[id])));
                 else Used(id);
                 // An array of a fixed size only counts what it has so far. If the way leads out
                 // of the region from here, nothing has to be given up first.
                 for (auto &r : regions)
                     if (Builds(*r.op, id) && Open(*r.op)) Bad(cat(StorageName(id), " is being built in ", SinkName(r.op->blocks[0].sink)));
                 at.has[id] = H_NO;
+                if (o.kind == OP_KEEP_RESULT) Built(o.num);
                 return;
             default: break;
         }
@@ -1310,10 +1341,14 @@ struct Stacks : FlowWalk<uint8_t> {
         Inside(o);
     }
 
+    void Built(int result) {
+        for (auto r = results.rbegin(); r != results.rend(); r++) if (r->num == result) { at.has[r->known] = H_YES; break; }
+    }
+
     // Nothing is on a stack that something takes.
-    void Free(int num, int by = -1) {
-        Each([&](int id) { if (stack[id] == num && id != by) Bad(cat(StorageName(id), " has its place on stack ", num)); });
-        for (auto &r : regions) if (r.op->kind == OP_PRINT && r.op->num == num) Bad(cat("the text of ", SinkName(r.op->blocks[0].sink), " is on stack ", num));
+    void Free(int place, int by = -1) {
+        Each([&](int id) { if (stack[id] == place && id != by) Bad(cat(StorageName(id), " has its place ", Where(place))); });
+        for (auto &r : regions) if (r.op->kind == OP_PRINT && r.op->num == place) Bad(cat("the text of ", SinkName(r.op->blocks[0].sink), " is ", Where(place)));
     }
 
     void Call(const Op &o) {
@@ -1348,13 +1383,14 @@ struct Stacks : FlowWalk<uint8_t> {
 
     void Inside(const Op &o) {
         if (Info(o.kind).Has('R')) {
-            if (o.kind == OP_PRINT && at.reached) Free(o.num);
+            // The result of another function goes somewhere else.
+            if (at.reached && (o.kind == OP_PRINT || (o.kind == OP_BUILD_RESULT && results.back().here))) Free(Which(o));
             regions.push_back({ &o, 0, 0 });
             Walk(o.blocks[0]);
             op = &o;
             regions.pop_back();
             if (o.kind != OP_BUILD_RESULT) BuildsIn(o);
-            else for (auto r = results.rbegin(); r != results.rend(); r++) if (r->num == o.num) { at.has[r->known] = H_YES; break; }
+            else Built(o.num);
             return;
         }
         auto returns = o.kind == OP_RETURN || o.kind == OP_RETURN_FROM;
@@ -1364,7 +1400,7 @@ struct Stacks : FlowWalk<uint8_t> {
             auto &target = o.kind == OP_RETURN ? *f : m.functions[o.callee];
             for (size_t i = 0; i < target.results.size(); i++) {
                 if (m.types[target.results[i]].kind != T_GROW) continue;
-                results.push_back({ (int)i, at.has.size(), scopes.size() });
+                results.push_back({ (int)i, at.has.size(), scopes.size(), o.kind == OP_RETURN });
                 at.has.push_back(H_NO);
             }
             Walk(o.blocks[0]);

@@ -678,7 +678,7 @@ def main():
         return f"expected: {code} {out}{message}\n     got: {got}"
 
     def whole(text):
-        return runs.HEAD + (text if text.startswith(("fn ", "declare ")) else f"fn main() {{ {text} }}") + runs.OTHERS
+        return runs.HEAD + (text if text.startswith(("fn ", "declare ", "mir ")) else f"fn main() {{ {text} }}") + runs.OTHERS
 
     def false(text):
         """What has false roots. There is nothing wrong with where it leads."""

@@ -70,6 +70,7 @@ struct Interpreter {
         int assigned = 0;       // How often a `build assign` of it has ended.
         const Roots *roots = nullptr;   // Those of what it holds,
         size_t frame = 0;       // in the frame with this index.
+        size_t placed = 0;      // The frame that has given it its place on a stack.
         size_t depth = 0;       // How many blocks were active when it began, that which it ends with included. 0: it never ends.
     };
 
@@ -120,6 +121,7 @@ struct Interpreter {
         vector<Building *> sinks;
         vector<pair<int, Object *>> classes;    // What the parameters of each class lead into.
         size_t stack;           // The first in `stacks` that it may use.
+        vector<int64_t> tops;   // Of the stack of each result, where the top was. In HIR there is none.
     };
 
     // An exit on its way: what it gives, and the block that it leaves last.
@@ -150,6 +152,7 @@ struct Interpreter {
     Frame *fr = nullptr;        // The last.
     deque<Stack> stacks;        // Those that MIR numbers.
     const Op *op = nullptr;     // The current.
+    int64_t copied = 0;         // How many elements `copy` and `move` have copied.
     int64_t held = 0;           // The cells of all active calls: their values and arrays of a fixed size.
 
     vector<int64_t> sizes;      // In cells, of each type,
@@ -404,7 +407,7 @@ struct Interpreter {
         return o;
     }
     void End(Object *o) {
-        if (o->stack && o->stack != &o->alone) Mistake(cat(o->name, " still has its place on a stack"));
+        if (o->stack && (o->stack != &o->alone || fr->f->mir)) Mistake(cat(o->name, " still has its place on a stack"));
         if (Ty(o->type).kind == T_FIXED) held -= sizes[o->type];
         o->there = o->filled = false;
         o->cells.clear();
@@ -432,11 +435,11 @@ struct Interpreter {
         return s;
     }
 
-    void Take(Object &o, size_t number) {
+    void Take(Object &o, Stack &s) {
         if (o.stack) Mistake(cat(o.name, " has its place already"));
-        auto &s = Free(number);
         if (s.top % m.RoomOf(o.type).align) Mistake(cat(o.name, " would not be aligned"));
         o.stack = &s;
+        o.placed = nframes - 1;
         o.start = s.cells.size();
         o.base = s.top;
         s.on.push_back(&o);
@@ -445,12 +448,15 @@ struct Interpreter {
         s.cells.resize(o.start + sizes[o.type], { 0, 0, &never, 0 });
         s.top += bytes[o.type];
     }
-    void Give(Object &o) {
-        if (!o.stack || o.stack == &o.alone) Mistake(cat(o.name, " has no place on a stack"));
+    // `keep`: what is in it stays where it is.
+    void Give(Object &o, bool keep = false) {
+        if (!o.stack) Mistake(cat(o.name, " has no place on a stack"));
         if (o.open && Ty(o.type).kind != T_FIXED) Mistake(cat(o.name, " is still being built"));
         auto &s = Behind(o, true);
-        s.cells.resize(o.start);
-        s.top = o.base;
+        if (!keep) {
+            s.cells.resize(o.start);
+            s.top = o.base;
+        }
         s.on.pop_back();
         o.stack = nullptr;
         o.born = ++now;             // What refers to it was made for what has ended.
@@ -732,7 +738,10 @@ struct Interpreter {
             s.frame = nframes;
             s.depth = nactive + 1;
         }
+        vector<int64_t> tops;
+        for (auto &a : o.args) if (auto s = get_if<SinkRef>(&a)) tops.push_back(fr->sinks[s->id]->stack ? fr->sinks[s->id]->stack->top : 0);
         Push(f, &o);
+        fr->tops = std::move(tops);
         for (size_t i = 0; i < values.size(); i++) copy(values[i].begin(), values[i].end(), Slot(f.params[i]));
         for (size_t i = 0; i < storage.size(); i++) fr->storage[f.with[i]] = storage[i];
         Classes();
@@ -768,14 +777,15 @@ struct Interpreter {
         return active[i];
     }
 
-    // The data stack on which the caller wants a result. There is none if that is HIR. That of
-    // a `return from` is not looked for yet.
+    // The data stack on which the caller wants a result. There is none if that is HIR.
     Stack *Wanted(int result) {
-        if (!fr->call || Returning().op->kind == OP_RETURN_FROM) return nullptr;
+        if (!fr->call) return nullptr;
         auto &f = *fr->f;
         auto nth = f.params.size() + f.with.size();
         for (auto i = 0; i < result; i++) nth += Ty(f.results[i]).kind == T_GROW;
-        return frames[nframes - 2].sinks[get<SinkRef>(fr->call->args[nth]).id]->stack;
+        auto s = frames[nframes - 2].sinks[get<SinkRef>(fr->call->args[nth]).id]->stack;
+        if (s && !s->on.empty() && s->on.back()->placed == nframes - 1) Mistake(cat(s->on.back()->name, " has its place on this stack"));
+        return s;
     }
 
     // What a region begins that takes the place of the ones around it, what these have built
@@ -809,7 +819,8 @@ struct Interpreter {
         b.kind = o.kind;
         b.to = to;
         if (o.kind == OP_PRINT && fr->f->mir) (b.stack = &Free((size_t)o.num))->text = true;
-        if (o.kind == OP_BUILD_RESULT && fr->f->mir && (b.stack = Wanted(o.num))) {
+        // That of a `return from` is not looked for yet.
+        if (o.kind == OP_BUILD_RESULT && fr->f->mir && Returning().op->kind == OP_RETURN && (b.stack = Wanted(o.num))) {
             b.start = b.stack->cells.size();
             b.base = b.stack->top;
         }
@@ -972,13 +983,21 @@ struct Interpreter {
     virtual void Returned(const Exit &exit) {
         Give(op->results, exit.values);
         auto &f = m.functions[op->callee];
-        auto into = f.params.size() + f.with.size();
+        auto into = f.params.size() + f.with.size(), first = into;
         for (size_t i = 0; i < f.results.size(); i++) {
             if (Ty(f.results[i]).kind != T_GROW) continue;
             auto &r = exit.results[i];
+            auto top = frames[nframes].tops[into - first];
             auto &to = Writes(get<SinkRef>(op->args[into++]));
-            if (!r.stack) Put(to, Ty(f.results[i]).sub, r.cells);
+            if (to.stack && !r.stack && to.stack->top != top) Mistake(cat("something lies below result ", i, " on its stack"));
+            if (!r.stack) {
+                // Both have the elements where the caller builds, so that it has nothing to copy.
+                // Of a function that is HIR, nobody can say where it has them.
+                if (f.mir && to.stack) copied += (int64_t)r.cells.size() / sizes[Ty(f.results[i]).sub];
+                Put(to, Ty(f.results[i]).sub, r.cells);
+            }
             else if (r.stack != to.stack || r.end != r.stack->top) Mistake(cat("result ", i, " is not at the top of its stack"));
+            else if (r.base != top) Mistake(cat("something lies below result ", i, " on its stack"));
         }
     }
 
@@ -992,8 +1011,24 @@ struct Interpreter {
                 break;
             }
             case OP_TAKE:
-                Take(*fr->storage[get<StorageRef>(o.args[0]).id], (size_t)o.num);
+                Take(*fr->storage[get<StorageRef>(o.args[0]).id], Free((size_t)o.num));
                 break;
+            case OP_TAKE_RESULT: {
+                // If there is no stack to build it on, it has one to itself.
+                auto &to = *fr->storage[get<StorageRef>(o.args[0]).id];
+                auto stack = Wanted(o.num);
+                Take(to, stack ? *stack : to.alone);
+                break;
+            }
+            case OP_KEEP_RESULT: {
+                auto &from = *fr->storage[get<StorageRef>(o.args[0]).id];
+                if (!from.stack || !from.filled) Mistake(cat(from.name, " has no contents"));
+                auto &to = Returning().results[o.num];
+                to = { {}, from.stack, from.start, from.base, from.stack->top };
+                Give(from, true);
+                if (to.stack == &from.alone) to = { std::move(from.alone.cells) };
+                break;
+            }
             case OP_GIVE:
                 Give(*fr->storage[get<StorageRef>(o.args[0]).id]);
                 break;
@@ -1114,6 +1149,7 @@ struct Interpreter {
             case OP_MOVE: {
                 auto &to = Writes(get<SinkRef>(o.args[0]));
                 auto v = Elements(o.args[1]);
+                copied += v.len;
                 // It can be of the same stack.
                 for (int64_t i = 0; i < v.len; i++) {
                     auto c = Read(Element(v, i));

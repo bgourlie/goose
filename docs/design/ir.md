@@ -1290,7 +1290,8 @@ generation.
    matters once a result can refer to itself: by relative references inside it, or in
    `return a[..], a`, which [§9.2](../goose_spec.md#92-roots-and-the-depth-check)
    allows and the compiler refuses today. HIR will then need to say "this local becomes the
-   result", for those locals where that is known to hold.
+   result", for those locals where that is known to hold. *Stage 2* answers this for MIR, from
+   the text of one function: [take result and keep result](../../ir/README.md#mir).
 9. **Who keeps the translation up to date** as the language changes, and should
    the interpreter comparison block a merge? Skipping programs with unknown
    features keeps new work from breaking it. `compare.py` has a list of

@@ -14,14 +14,15 @@
 //       2 if the HIR is wrong; both say so on standard error.
 //   goose-ir leads FILE
 //       Says where each reference and slice may lead, a line each (leads.h).
-//   goose-ir run [--unchecked] [--leads] [--mir] FILE
+//   goose-ir run [--unchecked] [--leads] [--copied] [--mir] FILE
 //       Runs it, as the program it was made from would run. If something is
 //       wrong with it, it says so on standard error: after `mistake: `, with
 //       exit code 2, whether that shows before it runs or only then. If it has
 //       to give up, it says why after `stopped: `, with exit code 3. With
 //       --unchecked, a use of a variable without a value is only a mistake if it
 //       happens. With --leads, where references lead is compared with what `leads`
-//       says, and not with the roots.
+//       says, and not with the roots. With --copied, the last line on standard error
+//       says how many elements `copy` and `move` have copied.
 //   goose-ir mir [--types] FILE
 //       Prints it with each function made into MIR that can be (lower.h), and before the
 //       others why not, as a comment. With --mir, `verify` and `run` take it like that.
@@ -62,7 +63,7 @@
 using namespace goose;
 
 static int Usage() {
-    fputs("usage: goose-ir print [--types] FILE\n       goose-ir mir [--types] FILE\n       goose-ir verify [--mir] FILE\n       goose-ir check FILE\n       goose-ir leads FILE\n       goose-ir run [--unchecked] [--leads] [--mir | --some N] FILE\n       goose-ir functions FILE\n       goose-ir ops\n"
+    fputs("usage: goose-ir print [--types] FILE\n       goose-ir mir [--types] FILE\n       goose-ir verify [--mir] FILE\n       goose-ir check FILE\n       goose-ir leads FILE\n       goose-ir run [--unchecked] [--leads] [--copied] [--mir | --some N] FILE\n       goose-ir functions FILE\n       goose-ir ops\n"
           "FILE is HIR, or a .goose program, which takes [--debug] [--functions] [--stdlib DIR]\n", stderr);
     return 2;
 }
@@ -103,7 +104,7 @@ static string Beyond(const hir::Module &m, bool exported) {
     return "";
 }
 
-static int Run(hir::Module &m, bool contents, bool leads) {
+static int Run(hir::Module &m, bool contents, bool leads, bool counts) {
     if (Wrong(m, contents)) return 2;
     if (auto unclear = leads ? Beyond(m, true) : ""; !unclear.empty()) {
         fprintf(stderr, "stopped: %s\n", unclear.c_str());
@@ -112,14 +113,19 @@ static int Run(hir::Module &m, bool contents, bool leads) {
     auto written = true;
     auto Print = [&](const string &s) { written = written && WriteOut(s); };
     hir::Outcome end;
+    int64_t copied = 0;
     if (leads) {
         vector<hir::Problem> none;
         hir::LeadsTo to { m, none };
         to.keeps = true;
         to.Find();
-        end = hir::Watcher { m, Print, to }.Run();
+        hir::Watcher runs { m, Print, to };
+        end = runs.Run();
+        copied = runs.copied;
     } else {
-        end = hir::Interpreter { m, Print }.Run();
+        hir::Interpreter runs { m, Print };
+        end = runs.Run();
+        copied = runs.copied;
     }
     if (!written) return 1;
     auto kind = end.how == hir::Outcome::MISTAKE ? "mistake: " : end.how == hir::Outcome::STOPPED ? "stopped: " : "";
@@ -128,6 +134,7 @@ static int Run(hir::Module &m, bool contents, bool leads) {
         auto s = cat(kind, end.message, "\n");
         fwrite(s.data(), 1, s.size(), stderr);
     }
+    if (counts) fprintf(stderr, "copied: %lld\n", (long long)copied);
     return end.how == hir::Outcome::MISTAKE ? 2 : end.how == hir::Outcome::STOPPED ? 3 : (int)end.code;
 }
 
@@ -143,7 +150,7 @@ int main(int argc, char **argv) {
         for (auto f : { stdin, stdout, stderr }) _setmode(_fileno(f), _O_BINARY);
     #endif
     string command, path, stdlib;
-    auto types = false, debug = false, unchecked = false, leads = false, functions = false, mir = false;
+    auto types = false, debug = false, unchecked = false, leads = false, copied = false, functions = false, mir = false;
     [[maybe_unused]] auto checkers = false;
     uint32_t some = 0;
     for (int i = 1; i < argc; i++) {
@@ -155,6 +162,7 @@ int main(int argc, char **argv) {
         else if (arg == "--debug") debug = true;
         else if (arg == "--unchecked") unchecked = true;
         else if (arg == "--leads") leads = true;
+        else if (arg == "--copied") copied = true;
         else if (arg == "--mir") mir = true;
         else if (arg == "--some" && i + 1 < argc) mir = (some = (uint32_t)atoi(argv[++i])) != 0;
         else if (arg == "--functions") functions = true;
@@ -164,7 +172,7 @@ int main(int argc, char **argv) {
         else return Usage();
     }
     auto goose = path.ends_with(".goose");
-    if ((types && command != "print" && command != "mir") || ((unchecked || leads) && command != "run") || (mir && (leads || (command != "run" && command != "verify"))) || (!goose && (debug || functions || !stdlib.empty() || command == "functions"))) return Usage();
+    if ((types && command != "print" && command != "mir") || ((unchecked || leads || copied) && command != "run") || (mir && (leads || (command != "run" && command != "verify"))) || (!goose && (debug || functions || !stdlib.empty() || command == "functions"))) return Usage();
     if (command == "ops" && path.empty()) {
         string names;
         for (int i = 0; i < hir::OP_COUNT_; i++) Append(names, hir::Info((hir::OpKind)i).name, "\n");
@@ -209,7 +217,7 @@ int main(int argc, char **argv) {
         p.Print();
         return WriteOut(p.s) ? 0 : 1;
     }
-    if (command == "run") return Run(m, !unchecked, leads);
+    if (command == "run") return Run(m, !unchecked, leads, copied);
     if (command == "print") return WriteOut(hir::PrintModule(m, types)) ? 0 : 1;
     if (command == "verify") return Tell(m, hir::Verify(m));
     if (Wrong(m, false)) return 2;

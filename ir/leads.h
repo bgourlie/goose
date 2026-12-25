@@ -279,6 +279,9 @@ struct LeadsTo : FlowWalk<Places> {
                 if (Depth(f->sinks[o.blocks[0].sink].type)) Holds(o);
                 break;
             }
+            case OP_KEEP_RESULT:
+                at.has[returns.back() + o.num] = In({ { get<StorageRef>(o.args[0]).id + 1 } });
+                break;
             case OP_CALL:
                 Call(o);
                 break;

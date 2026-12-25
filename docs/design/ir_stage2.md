@@ -5,7 +5,7 @@ the work goes, what each has to show, and when to stop. Each step still gets a s
 of its own before it is built. If one finds that this plan has to change, it is changed
 here in the same commit.
 
-**Where it is:** steps 1 to 6 are done, and 7 is next.
+**Where it is:** steps 1 to 7 are done, and 8 is next.
 
 ## 1. What it is for
 
@@ -50,7 +50,7 @@ functions in them, 2,469 are covered. About that many come within reach step by 
 | `defer`, `return … from`, and exits while something is built | 2,468 | 647 | 8 |
 
 Step 2 came to 770, in 362 programs, step 3 to 1,578, in 506, step 4 to 1,844, in 555,
-step 5 to 1,884, in 558, and step 6 to 2,260, in 634.
+step 5 to 1,884, in 558, step 6 to 2,260, in 634, and step 7 to 2,346, in 640.
 
 In `bench/goose` it is 31 of 170 functions, and 4 of 32 programs as a whole. That is
 still too little to judge speed.
@@ -275,11 +275,23 @@ leave waits for step 8. From here on some whole programs consist only of functio
 IR: 104 of the tests and samples, and 4 of the 32 benchmarks.
 
 **7. Named results.**
-A local that every `return` gives back is built in the result from its declaration
+A local that a `return` gives by its name is built in the result from its declaration
 ([§7.3](../goose_spec.md#73-return-values-and-result-placement)). Only where the text of
-the function settles it: nothing after the local is taken, in the same return or in a
-defer, can change it, and other returns, as in `return []`, neither read nor change it.
-The interpreter counts the elements that are copied and moved.
+the function settles it: nothing after the local is taken, in the same return, can change it,
+and other returns, as in `return []`, neither read nor change it once they build theirs.
+Otherwise it is copied. MIR says which it is, with an operation for where the local gets its
+place and one that makes the result of it. A result of another return is built at the start
+of the place, once the local has been given back. The spec has it built behind the local and
+moved down, which does the same, as long as no exit takes that result back.
+
+A copy that the program did not ask for is right here, but for some of them the spec
+guarantees that there is none. Those are for step 9: where a call is handed the array, and
+only reads it.
+
+Today's generator does not look at what comes after the local in the same return. In
+`return v, v.pop()`, the caller gets an array that lacks its last element, or has a stack with
+the top elsewhere. The C from the IR is right there. For such programs, the tests compare it
+with HIR, and not with today's C.
 *Done when* examples with the expected place and number of copies pass.
 
 **8. Exits.**
@@ -289,6 +301,16 @@ description of what an exit does. The case above is proved first, and built only
 shows that the array and the value really were on the same stack. Also variants with two
 defers in different functions, a push that the next one reads, a destination on another
 stack, and recursive functions in between.
+
+What the steps before leave to this one:
+
+* An exit can leave a `return` whose result is built already. If a named local was given back
+  to make room for that, it is gone, and another `return` can no longer give it.
+* The value of an exit can be built on the stack of what it gives up. It has to go behind
+  that, and be moved down.
+* A defer runs after the results are built, and can change a local that is one of them.
+* If the function that catches a `return … from` has today's C, that decides where the
+  result goes, and also when its count is stored.
 
 **8b. Arrays of a fixed size in calls.**
 This was part of step 5, but it is about copies, and not about data stacks. It waits until

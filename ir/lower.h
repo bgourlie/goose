@@ -3,6 +3,8 @@
 // them a call may use. What it does not cover yet stays HIR, and a module can have both.
 #pragma once
 
+#include "named.h"
+
 namespace goose::hir {
 
 // Up to this size C has an array of a fixed size in a variable of the function's own.
@@ -15,6 +17,8 @@ struct Lowering {
     Function out;
     vector<int> number;                 // The stack of each local that has its place on one.
     int regions = 0;                    // How many of those around build a T[>..], or are a return with one.
+    vector<int> as;                     // The result that each local is built as, or -1.
+    set<int> kept, given;               // Those that are one now, or are not needed for the return that is being made.
 
     struct NotLowered { string why; };
 
@@ -33,6 +37,9 @@ struct Lowering {
         number.assign(f->storage.size(), -1);
         regions = 0;
         scopes.clear();
+        kept.clear();
+        given.clear();
+        as = Named(m, *f).as;
         try {
             if (f->declared) throw NotLowered { "it has no body here" };
             out.body = Lower(f->body, nullptr);
@@ -64,7 +71,29 @@ private:
     // Before an exit out of the blocks from `scope` on.
     void Give(Block &b, size_t scope, int pos) {
         for (auto i = scopes.size(); i-- > scope;)
-            for (auto j = scopes[i].on.size(); j--;) Do(b, OP_GIVE, scopes[i].on[j], pos);
+            for (auto j = scopes[i].on.size(); j--;) {
+                auto id = scopes[i].on[j];
+                if (kept.count(id)) Do(b, OP_KEEP_RESULT, id, pos, as[id]);
+                else if (!given.count(id)) Do(b, OP_GIVE, id, pos);
+            }
+    }
+
+    // In the block of a return, before the operation that builds results: an array that has
+    // its place there is one of them already, or makes room. Whether nothing is left to do.
+    bool Results(Block &to, const Op &ret, const Op &o) {
+        auto done = false;
+        for (auto &s : scopes)
+            for (auto id : s.on) {
+                if (as[id] < 0 || Named::At(ret, as[id]) != &o - ret.blocks[0].ops.data()) continue;
+                if (Named::Gives(o) == id) {
+                    kept.insert(id);
+                    done = true;
+                } else {
+                    given.insert(id);
+                    Do(to, OP_GIVE, id, o.pos);
+                }
+            }
+        return done;
     }
 
     // Whether an operation has to do with this storage, itself or in its blocks.
@@ -121,14 +150,17 @@ private:
         Block to { b.id, b.binders, b.sink };
         scopes.push_back({ of, text, last, {}, {} });
         for (auto &o : b.ops) {
+            if (of && of->kind == OP_RETURN && Results(to, *of, o)) continue;
             last = &o == &b.ops.back();
             for (auto &s : scopes) {
                 // The text of a line gives its stack back. An array that stayed on the next one
                 // would leave a gap there, which no call can use.
                 auto waits = Once(o) && (o.kind != OP_PRINT || (last && all_of(&s + 1, scopes.data() + scopes.size(), [](auto &inner) { return inner.last; })));
                 erase_if(s.later, [&](int id) {
-                    if (!(waits ? Names(o, id) : Uses(o, id))) return false;
-                    Do(to, OP_TAKE, id, o.pos, number[id] = First());
+                    // What a return builds in the place of a result, it has built before that.
+                    if (!(waits && (as[id] < 0 || o.kind != OP_RETURN) ? Names(o, id) : Uses(o, id))) return false;
+                    if (as[id] >= 0) Do(to, OP_TAKE_RESULT, id, o.pos, as[id]);
+                    else Do(to, OP_TAKE, id, o.pos, number[id] = First());
                     s.on.push_back(id);
                     return true;
                 });
@@ -136,7 +168,6 @@ private:
             switch (o.kind) {
                 case OP_DEFER: throw NotLowered { "a defer" };
                 case OP_RETURN_FROM: throw NotLowered { "a return from" };
-                case OP_MOVE: throw NotLowered { "a result that is a variable" };
                 case OP_RETURN: case OP_PRODUCE: case OP_BREAK: case OP_CONTINUE: {
                     auto scope = Target(o);
                     if (o.kind != OP_PRODUCE)
@@ -149,6 +180,7 @@ private:
             to.ops.push_back(o);
             auto &made = to.ops.back();
             if (o.kind == OP_CALL) made.num = Free(o);
+            if (o.kind == OP_MOVE) made.kind = OP_COPY;
             auto text = o.kind == OP_PRINT ? made.num = First() : -1;
             auto open = Open(&o);
             regions += open;
@@ -157,6 +189,7 @@ private:
                 to.ops.back().blocks[i] = std::move(inner);
             }
             regions -= open;
+            if (o.kind == OP_RETURN) { kept.clear(); given.clear(); }
             if (o.kind == OP_LOCAL)
                 if (auto id = get<StorageRef>(o.args[0]).id; OnStack(f->storage[id].type)) scopes.back().later.push_back(id);
         }
@@ -170,8 +203,9 @@ private:
     int Free(const Op &o) {
         auto &callee = m.functions[o.callee];
         auto taken = First();
+        auto held = any_of(scopes.begin(), scopes.end(), [](auto &s) { return !s.on.empty(); });
         if (taken && f->cycle && callee.cycle == f->cycle) throw NotLowered { "an array on a data stack while the function calls itself" };
-        if ((taken || regions) && !from[o.callee].to.empty()) throw NotLowered { "an array on a data stack while a call can be left" };
+        if ((held || regions) && !from[o.callee].to.empty()) throw NotLowered { "an array on a data stack while a call can be left" };
         return taken;
     }
 };

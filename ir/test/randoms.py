@@ -368,9 +368,17 @@ class Program:
         if self.plain and "[>" in t:
             # The compiler does not give up a result that is built when another exit takes its place.
             around, self.returns, self.breaks = (self.returns, self.breaks), [], []
-            text = self.given(t, d)
+            values = []
+            for u in t.split(", "):
+                known = [n for n, _ in self.variables(self.of(u))] if "[>" in u else []
+                if known and self.chance(0.5):
+                    # The compiler does not see that what comes after it could change it.
+                    values.append(self.one(known))
+                    d = 0
+                else:
+                    values.append(self.given(u, d))
             self.returns, self.breaks = around
-            return text
+            return ", ".join(values)
         known = [n for n, _ in self.variables(self.of(t))] if t in GROWING else []
         return self.one(known) if known and self.chance(0.4) else self.given(t, d)
 

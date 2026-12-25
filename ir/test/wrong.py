@@ -352,6 +352,12 @@ A = "local @a: i64[>..] take 0, @a "
 DONE, AGAIN = ("build result 0 as $%s { write $%s, 1:i64 }" % (s, s) for s in "rs")
 LEFT = "fn g() -> i64 { return from f { build result 0 as $r { } produce 1:i64 } }"
 F, FILL = "local @a: i64[600] take 0, @a ", "count %i = 0:i64, 600:i64 { write $a, %i }"
+# An array that is built as result 0, and a return that gives it.
+R = "local @a: i64[>..] take result 0, @a build init @a as $a { } "
+KEEP = "return { keep result 0, @a }"
+# And a function that can return from the one that called it, whose result 0 is another one.
+FROM = ("fn f() -> i64[>..] { local @a: i64[>..] build init @a as $a { %n = call g(true) into $a !2 } exit 0:i64 } "
+        "mir fn g(%c: bool) -> i64[>..], i64 { ")
 STACKS = [
     ("fn f() { call never() free 0 !1 unreachable }", "call never() free 0 !1", "only in MIR it says which stacks are free"),
     ("mir fn f() { call never() !1 unreachable }", "call never() !1", "it does not say which stacks are free"),
@@ -480,11 +486,68 @@ STACKS = [
     # An exit out of the region itself.
     ("mir fn f(%c: bool) -> i64[>..] { loop :l { return { build result 0 as $r { if %c { break :l } } } } exit 1:i64 }", "break :l", "what is being built in $r is not given up"),
     ("mir fn f(%c: bool) -> i64[>..] { return { build result 0 as $r { if %c { return { build result 0 as $s { } } } } } }", "return", "what is being built in $r is not given up"),
+    # An array that is a result: only a local of its type can be, in a function of its own return.
+    ("fn f() -> i64[>..] { local @a: i64[>..] take result 0, @a exit 0:i64 }", "take result 0, @a", "there is no take result in HIR"),
+    ("fn f() -> i64[>..] { local @a: i64[>..] return { keep result 0, @a } }", "keep result 0, @a", "there is no keep result in HIR"),
+    ("mir fn f() with own @a: i64[>..] -> i64[>..] { take result 0, @a exit 0:i64 }", "take result 0, @a", "@a is not a local of f"),
+    (f"mir fn f() -> i64[>..] {{ {R.replace('result 0', 'result 1')} exit 0:i64 }}", "take result 1, @a", "f has no result 1"),
+    (f"mir fn f() -> i64, i64[>..] {{ {R} exit 0:i64 }}", "take result 0, @a", "result 0 of f is a value, which is not built"),
+    (f"mir fn f() -> i32[>..] {{ {R} exit 0:i64 }}", "take result 0, @a", "an i64[>..] is not result 0 of f"),
+    ("mir fn f() -> i64[>..] { local @a: i64[2] take result 0, @a exit 0:i64 }", "take result 0, @a", "an i64[2] is not result 0 of f"),
+    (f"mir fn f() -> i64[>..] {{ {R} give @a take 0, @a give @a return {{ {DONE} }} }}", "take 0, @a", "what it names has another take"),
+    # It has to be there, and as that result.
+    (f"mir fn f() -> i64[>..] {{ {A} build init @a as $a {{ }} return {{ keep result 0, @a }} }}", "keep result 0, @a", "@a has its place on stack 0"),
+    ("mir fn f() -> i64[>..], i64[>..] { " + R + "return { build result 0 as $r { } give @a build result 1 as $s { } } }", "build result 0 as $r", "@a has its place in result 0"),
+    ("mir fn f() -> i64[>..], i64[>..] { " + R + "return { keep result 1, @a build result 0 as $r { } } }", "keep result 1, @a", "@a has its place in result 0"),
+    ("mir fn f() -> i64[>..] { local @a: i64[>..] return { keep result 0, @a } }", "keep result 0, @a", "@a never has a place on a data stack"),
+    (f"mir fn f() -> i64[>..] {{ {R} give @a return {{ keep result 0, @a }} }}", "keep result 0, @a", "@a has no place on a data stack"),
+    ("mir fn f(%c: bool) -> i64[>..] { local @a: i64[>..] if %c { take result 0, @a build init @a as $a { } } else { build init @a as $b { } } return { keep result 0, @a } }",
+     "build init @a as $b", "@a has no place on a data stack"),
+    ("mir fn f() -> i64[>..] { local @a: i64[>..] take result 0, @a return { keep result 0, @a } }", "keep result 0, @a", "@a has no contents yet"),
+    (f"mir fn f() -> i64[>..] {{ {R} return {{ build append @a as $b {{ keep result 0, @a }} }} }}", "keep result 0, @a", "@a is being built in $b"),
+    # Once kept, it is not there any more.
+    (f"mir fn f() -> i64[>..], i64 {{ {R} return {{ keep result 0, @a %n = len @a produce %n }} }}", "%n = len @a", "@a has no place on a data stack"),
+    (f"mir fn f() -> i64[>..] {{ {R} return {{ keep result 0, @a give @a }} }}", "give @a", "@a has no place on a data stack"),
+    # Where: not in a return that is begun, and to be a result only in that of the function itself.
+    ("mir fn f() -> i64[>..] { return { " + R + "keep result 0, @a } }", "take result 0, @a", "there is a return around it already"),
+    (f"mir fn f() -> i64[>..] {{ {R} keep result 0, @a exit 0:i64 }}", "keep result 0, @a", "there is no return of f around it"),
+    ("fn f() -> i64[>..] { local @a: i64[>..] build init @a as $a { %n = call g() into $a !2 } exit 0:i64 } mir fn g() -> i64[>..], i64 { " + R + "return from f { keep result 0, @a } }", "keep result 0, @a", "there is no return of g around it"),
+    (FROM + "return from f { " + R + "build result 0 as $r { } give @a } }", "take result 0, @a", "there is a return around it already"),
+    (FROM + R + "return { return from f { keep result 0, @a } } }", "keep result 0, @a", "there is no return of g around it"),
+    ("mir fn f() -> i64[>..] { local @a: i64[>..] loop { take result 0, @a } unreachable }", "take result 0, @a", "@a has a place already"),
+    (FROM + R + "return from f { if %c { return { build result 0 as $s { } give @a produce 1:i64 } } give @a build result 0 as $r { } } }", "build result 0 as $s", "@a has its place in result 0"),
+    # What was handed over does not come back with another place.
+    (f"mir fn f() {{ local @a: i64[>..] count %i = 0:i64, 2:i64 {{ take 0, @a build init @a as $a {{ }} call g() with @a free 1 !1 give @a }} return }} fn g() with own @x: i64[>..] {{ return }}",
+     "build init @a as $a", "@a was handed over on some of the ways here"),
+    # One place has one array.
+    (f"mir fn f() -> i64[>..] {{ {R} local @b: i64[>..] take result 0, @b exit 0:i64 }}", "take result 0, @b", "@a has its place in result 0"),
+    (f"mir fn f() -> i64[>..] {{ {R} return {{ {DONE} give @a }} }}", "build result 0 as $r", "@a has its place in result 0"),
+    (f"mir fn f() -> i64[>..] {{ {R} return {{ keep result 0, @a {DONE} }} }}", "build result 0 as $r", "result 0 has been built already"),
+    (f"mir fn f() -> i64[>..], i64[>..] {{ {R} return {{ keep result 0, @a }} }}", "return", "result 1 of f is not built"),
+    # It is given back on all other ways, and so is one that is a result, if the return is not done.
+    (f"mir fn f(%c: bool) -> i64[>..] {{ {R} if %c {{ return {{ {DONE} give @a }} }} {KEEP} }}", "build result 0 as $r", "@a has its place in result 0"),
+    (f"mir fn f() -> i64[>..] {{ scope {{ {R} }} exit 0:i64 }}", "build init @a as $a", "@a is not given back"),
+    (f"mir fn f(%c: bool) -> i64[>..] {{ loop :l {{ {R} if %c {{ break :l }} return {{ keep result 0, @a }} }} exit 0:i64 }}", "break :l", "@a is not given back"),
+    ("mir fn f(%c: bool) -> i64[>..], i64 { loop :l { " + R + "return { keep result 0, @a if %c { break :l } produce 1:i64 } } exit 0:i64 }", "break :l", "result 0 is not given up"),
+    (f"mir fn f() -> i64[>..], i64 {{ {R} return {{ keep result 0, @a %n = call g() free 0 !3 produce %n }} }} {LEFT}", "%n = call g() free 0 !3", "g can be left, and result 0 would not be given up"),
+    (f"mir fn f() -> i64[>..], i64 {{ {R} %n = call g() free 0 !3 return {{ keep result 0, @a produce %n }} }} {LEFT}", "%n = call g() free 0 !3", "g can be left, and @a would not be given back"),
     # What the block of the return is made of is given back in it.
     (f"mir fn f() -> i64[>..] {{ {A} build init @a as $a {{ }} return {{ build result 0 as $r {{ copy $r, @a }} }} }}", "return", "@a is not given back"),
 ]
 
 RIGHT = [
+    # Arrays that are results: at the end, before others, both by turns, given back for another way, and while the function calls itself.
+    f"mir fn f() -> i64[>..] {{ {R} {KEEP} }}",
+    "mir fn f() -> i64[>..], i64, i64[>..] { " + R + "local @b: i64[>..] take result 2, @b build init @b as $b { } return { %n = len @b keep result 2, @b keep result 0, @a produce %n } }",
+    f"mir fn f(%c: bool) -> i64[>..] {{ {R} if %c {{ return {{ give @a {DONE} }} }} {KEEP} }}",
+    f"mir fn f(%c: bool) -> i64[>..] {{ {R} if %c {{ give @a {R.replace('@a', '@b').replace('$a', '$b')} {KEEP.replace('@a', '@b')} }} {KEEP} }}",
+    f"mir fn f(%c: bool) -> i64[>..] {{ loop :l {{ {R} if %c {{ give @a continue :l }} {KEEP} }} unreachable }}",
+    f"mir fn f() -> i64[>..], i64[>..] {{ {R} return {{ build result 1 as $r {{ copy $r, @a }} keep result 0, @a }} }}",
+    f"mir fn f(%n: i64) -> i64[>..], i64 cycle 1 {{ {R} %k = call g(%n) free 0 !1 return {{ keep result 0, @a produce %k }} }} fn g(%n: i64) -> i64 cycle 1 {{ local @c: i64[>..] build init @c as $c {{ %k = call f(%n) into $c !1 }} return 1:i64 }}",
+    # Those of another function go somewhere else, also with a return in one that is from there, and the other way round.
+    FROM + R + "return from f { build result 0 as $r { copy $r, @a } give @a } }",
+    FROM + R + "return from f { if %c { return { keep result 0, @a produce 1:i64 } } give @a build result 0 as $r { } } }",
+    FROM + R + "return { if %c { return from f { build result 0 as $s { copy $s, @a } give @a } } keep result 0, @a produce 1:i64 } }",
     # Places on data stacks: one after the other, by turns, out of order, for a while, and for what is never filled.
     f"mir fn f() {{ {A} build init @a as $a {{ }} give @a local @b: i64[>..] take 0, @b give @b return }}",
     f"mir fn f() {{ {A} local @b: i64[>..] take 1, @b give @a give @b return }}",

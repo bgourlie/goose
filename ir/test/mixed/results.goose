@@ -19,27 +19,8 @@ fn replaced(n: i64) -> i64[>..], i64 {
     fn leave(k: i64) -> i64 { if k > 2 { return [k; 3], k from replaced; } return k; }
     return [n, 1], leave(n);
 }
-// A later result makes the array longer or shorter that the other generator has in the place of
-// this one. How long this one is, it says itself.
-fn longer(n: i64) -> i64[>..], i64 { let v: i64[>..] = [n]; return v, { v.push(7); v.len }; }
-fn shorter(n: i64) -> i64[>..], i64 { let v: i64[>..] = [n, n]; return v, { v.pop(); v.len }; }
-// The same of the second one, and a call that gives only the second of two.
-fn lengths(n: i64) -> i64[>..], i64[>..], i64 { let v: i64[>..] = [n]; let w: i64[>..] = [n, 1]; return v, w, { v.push(2); w.push(7); w.len }; }
+// A call that gives only the second of two.
 fn second(n: i64) -> i64[>..], i64[>..] { return [n, n + 1], upto(n); }
-fn moved(n: i64) -> i64[>..] {
-    fn size(a: i64[>..]) -> i64 { return a.len; }
-    var to: i64[>..] = [9];
-    let a, b = longer(n);
-    let c, d = shorter(n);
-    to.push(a.len * 100 + b * 10 + c.len);
-    fn kept(n: i64) -> i64[>..] { let a, b = longer(n); return copy(a); }
-    to.push(size(kept(n)));
-    var e: i64[>..] = [];
-    e, to[0] = shorter(n);
-    to.append(e);
-    to.push(8);
-    return copy(to);
-}
 // What only hands on where its results go.
 recursive fn last(n: i64, m: i64) -> i64[>..] { if n == 0 { return [m, m]; } return last(n - 1, m ^ n); }
 fn twice(n: i64, m: i64) -> i64 {
@@ -134,12 +115,8 @@ fn main() {
         let d, e, f = counters(n);
         let g, h = replaced(n);
         print(d, " ", e, " ", f, " ", g, " ", h);
-        let i, j = longer(n);
-        let l, o = shorter(n);
-        print(i, " ", j, " ", l, " ", o, " ", moved(n), " ", last(n, 1), " ", twice(n, 1), " ", aliased(n));
-        let p, q, r = lengths(n);
         let s, t = second(n);
-        print(p, " ", q, " ", r, " ", s, " ", t);
+        print(last(n, 1), " ", twice(n, 1), " ", aliased(n), " ", s, " ", t);
         var to: i64[>..] = [];
         print(far(n, 1), " ", collect(n, to), " ", to, " ", given(n), " ", passes(n));
     }

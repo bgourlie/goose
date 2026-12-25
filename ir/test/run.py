@@ -32,6 +32,7 @@ from concurrent.futures import ThreadPoolExecutor
 from itertools import zip_longest
 from pathlib import Path
 
+import places
 import runs
 from wrong import FLOW, OTHERS, RIGHT, STACKS, TYPES
 
@@ -110,6 +111,8 @@ ERRORS = [
     ("mir declare fn f()", 3, "expected 'fn', found declare"),
     ("mir fn f() { call f() free }", 3, "expected a stack's number, found }"),
     ("mir fn f() { local @a: i64[>..] take @a }", 3, "expected a stack's number, found @a"),
+    ("mir fn f() -> i64[>..] { local @a: i64[>..] take result @a }", 3, "expected a result's number, found @a"),
+    ("mir fn f() -> i64[>..] { local @a: i64[>..] return { keep result -1, @a } }", 3, "-1 is out of range for a result's number"),
     ("mir fn f() { local @a: i64[>..] take -1, @a }", 3, "-1 is out of range for a stack's number"),
     ("mir fn f() { print 2147483648 as $t { } }", 3, "2147483648 is out of range for a stack's number"),
     ("fn f() { local @a: i64[>..] build init @a 0 as $a { } }", 3, "expected 'as', found 0"),
@@ -506,6 +509,24 @@ def main():
                     return f"{command}: expected: {want}\n     got: {(code, out + err)}"
         return None
 
+    def placed(text, want, copied):
+        """What is done with the arrays of f in MIR, and how many elements are copied when main runs."""
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "a.goose").write_text(text + places.OTHERS)
+            code, out, err = ir("mir", *STDLIB, "a.goose", cwd=folder)
+            _, _, said = ir("run", "--mir", "--copied", *STDLIB, "a.goose", cwd=folder)
+        f = re.search(r"^(mir )?fn f\(.*?^}", out, re.M | re.S)
+        got = "; ".join(re.findall(r"^ *((?:take|keep|give|copy|move|build result)\b.*?)(?: as \$\S*)?(?: !\d+)?(?: \{)?$", f[0], re.M)) if f and f[1] else out + err
+        got = got, said.strip().split("\n")[-1]         # Before that there can be warnings.
+        return None if got == (want, f"copied: {copied}") else f"expected: {want}, {copied}\n     got: {got}"
+
+    def taken(text, want):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "a.hir").write_text(f"{HEAD}fn f() {{ {text} }} fn g() {{ return }}")
+            code, out, err = ir("mir", "a.hir", cwd=folder)
+        got = "; ".join(re.findall(r"^ *((?:take|give|print|call)\b.*?)(?: as \$\S*)?(?: !\d+)?(?: \{)?$", out, re.M))
+        return None if got == want else f"expected: {want}\n     got: {got or err}"
+
     def refused(*args):
         """Options that are for something else."""
         code, out, err = ir(*args)
@@ -542,6 +563,8 @@ def main():
     jobs += [(text, without, (text, code, message)) for text, code, message in WITHOUT]
     jobs += [(text, single, (text, says)) for text, says in SINGLE]
     jobs.append(("--some leaves some out", leaves, ()))
+    jobs += [(text, placed, (text, want, copied)) for text, want, copied in places.PLACES]
+    jobs += [(text, taken, (text, want)) for text, want in places.TAKEN]
     jobs += [("usage", refused, args) for args in (("functions", "x.hir"), ("print", "--functions", "x.hir"), ("run", "--types", "x.hir"), ("print", "--leads", "x.hir"))]
     jobs += [(wrong[0], right, wrong) for wrong in WRONG]
     jobs += [("modules damaged in known ways", shape, ()), ("modules damaged at random", shape, ("300", *programs, *translations, *singles))]
@@ -556,7 +579,7 @@ def main():
     used = set()
     for p in programs:
         for s in lines(p.read_text(encoding="utf-8")):
-            m = re.match(r"(?:%[^=]*= )?(build \w+|for ref|return from|[a-z_.]+)", s.strip())
+            m = re.match(r"(?:%[^=]*= )?(build \w+|(?:take|keep) result|for ref|return from|[a-z_.]+)", s.strip())
             if m:
                 used.add(m[1])
     code, ops, _ = ir("ops")

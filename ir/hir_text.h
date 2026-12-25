@@ -762,7 +762,7 @@ struct Reader {
         }();
         auto line = Cur().line;
         auto name = Name(K_NAME, "an operation");
-        if (Cur().kind == K_NAME && (name == "build" || (name == "for" && Is("ref")) || (name == "return" && Is("from"))))
+        if (Cur().kind == K_NAME && (name == "build" || (name == "for" && Is("ref")) || (name == "return" && Is("from")) || ((name == "take" || name == "keep") && Is("result"))))
             Append(name, " ", toks[at++].s);
         auto it = kinds.find(name);
         if (it == kinds.end()) Fail(cat("unknown operation ", name), line);

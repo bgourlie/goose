@@ -32,7 +32,7 @@ from itertools import combinations
 from pathlib import Path
 
 from compare import MADE, NOT_COVERED, VOID, difference, endless, readable, refusal, run
-from failures import PROGRAMS
+from failures import OTHERWISE, PROGRAMS
 from randoms import program
 
 HERE = Path(__file__).resolve().parent
@@ -47,8 +47,12 @@ DEFINED = re.compile(r"^static \w+ (\w+)\(.*\) \{$", re.M)
 STACKS = re.compile(rb"^fn (.*): (\d+) own, (\d+) with callees$", re.M)
 # These need fewer data stacks than with the old generator, and what calls them may, too: a
 # call that is never reached is left out, and with it the function. And a large array is built
-# in its place, and not on another stack first.
-FEWER = {"never.goose": ["given"], "fixed.goose": ["captured"], "large.goose": ["early", "beyond", "bytes", "set", "slices", "growers", "ends"]}
+# in its place, and not on another stack first. Of two arrays that a function returns by
+# their names, one is built where the result goes.
+FEWER = {"never.goose": ["given"], "rows.goose": ["rows"], "named.goose": ["either", "last", "chain", "next", "crossed"], "fixed.goose": ["captured"], "large.goose": ["early", "beyond", "bytes", "set", "slices", "growers", "ends"]}
+# Here the old generator has too few: it builds an array where the result goes that has to be
+# another one.
+MORE = HERE / "mixed" / "counts.goose"
 # And these stay with the old generator, for a reason that is no fault.
 STAYS = {"growing.goose": ("copied", "a copy that the program does not ask for")}
 BUILDS = re.compile(rb"^building the package .*\n", re.M)
@@ -56,7 +60,9 @@ THREADS = b"JIT mode does not support threads yet"
 TIME = re.compile(rb"\d+(\.\d+)?(?= ?(ns|us|ms|s|sec|seconds)\b)")
 # With an optimizing C compiler, a loop that fills an array is a memset with a size that can wrap.
 FILLED = ROOT / "test" / "runtime" / "resize_fill_overflow.goose"
-FILLS = "fn main() { let a: i64[>..] = []; let n = 2305843009213693952; for i in a.len..n { a.push(default<i64>()); } print(a.len); }\n"
+# The other generator looks for that only in the first of these, and all have to end like it.
+FILLS = ["fn main() { let a: i64[>..] = []; let r .= a; let n = 2305843009213693952; for i in a.len..n { %s; } print(a.len); }\n" % push
+         for push in ("a.push(default<i64>())", "a.push(0)", "a.push({ 0 })", "r.push(0)")]
 # The programs of mixed/. One of them has several files, which only one of can run.
 OURS = sorted(f for f in (HERE / "mixed").rglob("*.goose") if "\nfn main()" in f.read_text())
 
@@ -155,6 +161,8 @@ def written(args, small, file):
     want = stacks(args, small, file, "none")
     for choice in choices(names):
         got = stacks(args, small, file, choice)
+        if file == MORE and isinstance(want, dict) and isinstance(got, dict):
+            continue
         fewer = FEWER.get(file.name, [])
         if (isinstance(want, str) or isinstance(got, str) or not {*want} - {*fewer} <= {*got} <= {*want}
                 or any(n[0] != want[f][0] and f not in fewer or n[0] > want[f][0] or n[1] != want[f][1] and not fewer or n[1] > want[f][1] for f, n in got.items())):
@@ -220,7 +228,8 @@ def existing(args, small, file):
     if tc.native_imports((ROOT / file).read_text(errors="replace")):
         how = "with a module in C, and not run"
     if names and not wrong:
-        if more := worse(*(stacks(args, small, ROOT / file, choice) for choice in ("none", "all"))):
+        need = [stacks(args, small, ROOT / file, choice) for choice in ("none", "all")]
+        if (ROOT / file != MORE or any(isinstance(n, str) for n in need)) and (more := worse(*need)):
             wrong = f"FAIL {file} --stacks\n{more}"
     for debug in ((), ("--debug",)) if names and not wrong and how == "run" else ():
         want, got = goes("none", *debug), goes("all", *debug)
@@ -276,9 +285,10 @@ def native(args, small, pool):
     threads = [f for f in threads if f not in OURS and "thread" in f.read_text() and not tc.native_imports(f.read_text())]
     refused = list(pool.map(lambda f: THREADS in goose(args, "none", f, cwd=tempfile.mkdtemp(dir=small))[2], threads))
     others += [f for f, r in zip(threads, refused) if r]
-    fills = small / "fills.goose"
-    fills.write_text(FILLS)
-    sets = [[(f, ("none", "all", "chance:1:50", "chance:2:50")) for f in [*OURS, FILLED, fills]]] + [[(f, ("none", "all")) for f in others[k::len(kinds)]] for k in range(len(kinds))]
+    fills = [small / f"fills{i}.goose" for i in range(len(FILLS))]
+    for file, text in zip(fills, FILLS):
+        file.write_text(text)
+    sets = [[(f, ("none", "all", "chance:1:50", "chance:2:50")) for f in [*OURS, FILLED, *fills]]] + [[(f, ("none", "all")) for f in others[k::len(kinds)]] for k in range(len(kinds))]
     c = lambda file, choice: small / f"{file.stem}-{choice.replace(':', '_')}.c"
     made = list(pool.map(lambda w: (w, goose(args, w[1], "-o", c(*w), w[0])), [(f, choice) for s in sets for f, some in s for choice in some]))
     bad = [f"FAIL {file} GOOSE_IR={choice}\nno C of it: {readable(m[2])}" for (file, choice), m in made if m[0] != MADE]
@@ -309,7 +319,7 @@ def native(args, small, pool):
         elif isinstance(done, str):
             bad.append(f"FAIL {part[0]} and others, GOOSE_IR={choice} {' '.join(how)}\n{done}")
         elif choice == "none":
-            want = done
+            want = [done[part.index(fills[0])] if f in fills else d for f, d in zip(part, done)]
             # This one has not run before.
             bad += [f"FAIL {f} {' '.join(how)}\n{readable(g[2])}" for f, g in zip(part, done) if f.name == "threads.goose" and g != (0, b"done 60\n", b"")]
         else:
@@ -353,7 +363,7 @@ def main():
             print(", ".join(f"{n} {what}" for what, n in Counter(r[0] for r in results).items()), f"with {sum(r[1] for r in results)} functions from the IR")
         else:
             files = []
-            for i, text in enumerate(dict.fromkeys(PROGRAMS)):
+            for i, text in enumerate(dict.fromkeys(PROGRAMS + OTHERWISE)):
                 files.append(small / f"failure{i}.goose")
                 files[-1].write_text(text)
             first = pool.map(lambda f: written(args, small, f), OURS)

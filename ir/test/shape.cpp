@@ -337,6 +337,17 @@ static string Watched(Module &m, const function<void(vector<LeadsTo::Known> &)> 
 // The interpreter finds what is wrong with places on data stacks by itself. The verifier
 // would not have let it come to that.
 static const struct { const char *message, *text; } unverified[] = {
+    { "something lies below result 0 on its stack", "local @a: i64[>..] take 0, @a build init @a as $a { call h() into $a free 1 } give @a return } mir fn h() -> i64[>..] { "
+      "local @b: i64[>..] take result 0, @b build init @b as $b { write $b, 1:i64 } return { keep result 0, @b build result 0 as $r { write $r, 2:i64 } }" },
+    { "take result 0, @c: @b has its place on this stack", "local @a: i64[>..] take 0, @a build init @a as $a { call h() into $a free 1 } give @a return } mir fn h() -> i64[>..] { "
+      "local @b: i64[>..] take result 0, @b local @c: i64[>..] take result 0, @c build init @c as $c { } return { keep result 0, @c give @b }" },
+    { "@b has its place on this stack", "local @a: i64[>..] take 0, @a build init @a as $a { call h() into $a free 1 } give @a return } mir fn h() -> i64[>..] { "
+      "local @b: i64[>..] take result 0, @b return { build result 0 as $r { } give @b }" },
+    // Of an array that it hands over, too, and what is left of a result that a `return from` replaces.
+    { "take result 0, @c: @b has its place on this stack", "local @a: i64[>..] take 0, @a build init @a as $a { call h() into $a free 1 } give @a return } mir fn h() -> i64[>..] { "
+      "local @b: i64[>..] take result 0, @b build init @b as $b { } call k() with @b free 0 local @c: i64[>..] take result 0, @c build init @c as $c { } return { keep result 0, @c give @b } } fn k() with own @x: i64[>..] { return" },
+    { "something lies below result 0 on its stack", "local @a: i64[>..] take 0, @a build init @a as $a { call h() into $a free 1 } give @a return } mir fn h() -> i64[>..] { "
+      "return { build result 0 as $r { write $r, 1:i64 call k() free 0 } } } fn k() { return from h { build result 0 as $r { write $r, 2:i64 } }" },
     { "@a has no place on a stack", "local @a: i64[>..] build init @a as $a { } return" },
     { "@a has no place on a stack", "local @a: i64[>..] give @a return" },
     { "@a has no place on a stack", "local @a: i64[2] build init @a as $a { write $a, 1:i64 write $a, 1:i64 } give @a return" },
@@ -408,7 +419,7 @@ static int Known() {
     auto leads = ReadModule(leading);
     for (auto &d : missing)
         if (auto s = Watched(leads, d.make, INT64_MAX); s != d.message) { failed++; printf("FAIL damage\n     expected: %s\n     got: %s\n", d.message, s.c_str()); }
-    printf("%d passed, %d failed\n", (int)(size(damages) + size(missing)) + 2 - failed, failed);
+    printf("%d passed, %d failed\n", (int)(size(damages) + size(missing) + size(unverified)) + 2 - failed, failed);
     return failed ? 1 : 0;
 }
 

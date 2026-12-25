@@ -1,0 +1,114 @@
+// In MIR: arrays that are built where the caller wants a result, from the beginning on.
+module debug
+file 0 "results.goose"
+
+fn show(%xs: i64[:]) !1 {
+    print as $l !1 {
+        render $l, %xs
+    }
+    return
+}
+
+// It is the result itself. The other return needs nothing of it, and builds in the same place.
+mir fn upto(%n: i64) -> i64[>..] !3 {
+    local @out: i64[>..] !4
+    take result 0, @out !4
+    build init @out as $o !4 {
+        write $o, 100:i64
+    }
+    %none = le %n, 0:i64
+    if %none !5 {
+        return !5 {
+            give @out !5
+            build result 0 as $r !5 {
+                write $r, %n
+            }
+        }
+    }
+    count %i = 0:i64, %n !6 {
+        push @out, %i !6
+    }
+    return !7 {
+        keep result 0, @out !7
+    }
+}
+
+// Two of them, in the other order, and one that is only used for them. A call can build in one.
+mir fn both(%n: i64) -> i64[>..], i64, i64[>..] !9 {
+    local @b: i64[>..] !10
+    take result 2, @b !10
+    build init @b as $b !10 {
+        call upto(%n) into $b free 0 !10
+    }
+    local @a: i64[>..] !11
+    take result 0, @a !11
+    build init @a as $a !11 {
+        copy $a, @b
+        copy $a, @b
+    }
+    local @c: i64[>..] !12
+    take 0, @c !12
+    build init @c as $c !12 {
+        call upto(%n) into $c free 1 !12
+    }
+    build append @b as $b2 !13 {
+        copy $b2, @c
+    }
+    truncate @a, 3:i64 !14
+    return !15 {
+        keep result 0, @a !15
+        %k = len @b !15
+        keep result 2, @b !15
+        give @c !15
+        produce %k !15
+    }
+}
+
+// In a loop, the first that is long enough. All others give back what they had.
+mir fn first(%n: i64) -> i64[>..] !17 {
+    count %i = 0:i64, 100:i64 :l !18 {
+        local @row: i64[>..] !19
+        take result 0, @row !19
+        build init @row as $r !19 {
+            call upto(%i) into $r free 0 !19
+        }
+        %len = len @row !20
+        %short = lt %len, %n !20
+        if %short !20 {
+            give @row !20
+            continue :l !20
+        }
+        return !21 {
+            keep result 0, @row !21
+        }
+    }
+    abort "none is" !22
+}
+
+fn main() !23 {
+    local @a: i64[>..] !24
+    local @b: i64[>..] !24
+    build init @a as $a !24 {
+        build init @b as $b !24 {
+            %k = call both(2:i64) into $a, $b !24
+        }
+    }
+    print as $l !25 {
+        render $l, %k
+    }
+    %n = len @a !26
+    %as = slice @a, 0:i64, %n, %n !26
+    call show(%as) !26
+    %m = len @b !27
+    %bs = slice @b, 0:i64, %m, %m !27
+    call show(%bs) !27
+    // Behind what is there already.
+    build append @a as $a2 !28 {
+        call upto(0:i64) into $a2 !28
+        call first(3:i64) into $a2 !28
+    }
+    %n2 = len @a !29
+    %as2 = slice @a, 0:i64, %n2, %n2 !29
+    call show(%as2) !29
+    return
+}

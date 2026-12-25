@@ -61,6 +61,9 @@ RESULTS = [
     # In MIR a return from has what it brings somewhere else until it is there, as HIR has.
     ("fn main() { local @a: i64[>..] build init @a as $a { write $a, 9:i64 call f() into $a !3 } " + show("@a") + "return }\nfn f() -> i64[>..] { call g() !4 unreachable }\n"
      "mir fn g() { return from f { build result 0 as $r { write $r, 1:i64 } } }", "[9, 1]\n", None),
+    # An array that is declared before the return and gets its contents in it.
+    ("fn main() { local @a: i64[>..] build init @a as $a { call f() into $a !3 } " + show("@a") + "return }\n"
+     "fn f() -> i64[>..] { local @a: i64[>..] return { build init @a as $a { write $a, 1:i64 } push @a, 2:i64 build result 0 as $r { move $r, @a } } }", "[1, 2]\n", None),
     # A recursion adds to the same one, before and after.
     ("fn main() { local @a: i64[>..] build init @a as $a { call down(3:i64) into $a !3 } " + show("@a") + "return }\n"
      "fn down(%n: i64) -> i64[>..] { %z = le %n, 0:i64 if %z { return { build result 0 as $e { } } } %m = sub %n, 1:i64 !4 "
@@ -81,6 +84,35 @@ RESULTS = [
     (f"fn main() {{ local @c: i64[>..] build init @c as $c {{ call own(2:i64) into $c !3 }} {show('@c')} return }}\n"
      f"fn own(%n: i64) -> i64[>..] {{ {A} local @b: i64[>..] build init @b as $b {{ call list(%n) into $b !3 }} push @a, %n return {{ build result 0 as $r {{ copy $r, @b copy $r, @a }} }} }}",
      "[0, 1, 1, 2, 3, 2]\n", None),
+    # An array of the return itself is copied, and one that gets its contents by turns has its place before that.
+    ("fn main() { local @c: i64[>..] build init @c as $c { call own() into $c !3 call turns(true) into $c !3 call turns(false) into $c !3 } " + show("@c") + "return }\n"
+     "fn own() -> i64[>..] { return { local @t: i64[>..] build init @t as $t { write $t, 1:i64 } build result 0 as $r { move $r, @t } } }\n"
+     "fn turns(%c: bool) -> i64[>..] { local @a: i64[>..] if %c { build init @a as $a { write $a, 2:i64 } } else { build init @a as $b { write $b, 3:i64 } } "
+     "return { build result 0 as $r { move $r, @a } } }", "[1, 2, 3]\n", None),
+    # What another return reads after its result can come from a slice that is only a value.
+    ("fn main() { local @c: i64[>..] build init @c as $c { %k = call f(true) into $c !3 write $c, %k %l = call f(false) into $c !3 write $c, %l } " + show("@c") + "return }\n"
+     "fn f(%c: bool) -> i64[>..], i64 { local @a: i64[>..] build init @a as $a { call list(3:i64) into $a !4 } %s = slice @a, 0:i64, 3:i64, 3:i64 %r = ref %s[1:i64 < 3:i64] "
+     "if %c { return { build result 0 as $r { write $r, 5:i64 } %v = load %r.* produce %v } } return { build result 0 as $m { move $m, @a } produce 4:i64 } }", "[5, 1, 0, 1, 2, 4]\n", None),
+    # Or be popped before.
+    ("fn main() { local @c: i64[>..] build init @c as $c { %k = call f(true) into $c !3 write $c, %k %l = call f(false) into $c !3 write $c, %l } " + show("@c") + "return }\n"
+     "fn f(%c: bool) -> i64[>..], i64 { local @a: i64[>..] build init @a as $a { call list(3:i64) into $a !4 } %q = ref @a[1:i64 < 3:i64] local @rs: i64&[>..] build init @rs as $s { write $s, %q } %r = pop @rs "
+     "if %c { return { build result 0 as $r { write $r, 5:i64 } %v = load %r.* produce %v } } return { build result 0 as $m { move $m, @a } produce 4:i64 } }", "[5, 1, 0, 1, 2, 4]\n", None),
+    # Or is one of them from the beginning on, behind what the caller has already. Another return gives something else.
+    *(("fn main() { local @c: i64[>..] build init @c as $c { write $c, 7:i64 %k = call named(" + c + ") into $c !3 write $c, %k call list(2:i64) into $c !3 } " + show("@c") + "push @c, 9:i64 " + show("@c").replace("$show", "$then") + "return }\n"
+       "fn named(%c: bool) -> i64[>..], i64 { local @a: i64[>..] build init @a as $a { call list(3:i64) into $a !4 } if %c { return { build result 0 as $r { write $r, 5:i64 } produce 6:i64 } } "
+       "push @a, 4:i64 %n = len @a return { build result 0 as $s { move $s, @a } produce %n } }", f"[{out}]\n[{out}, 9]\n", None)
+      for c, out in (("true", "7, 5, 6, 0, 1"), ("false", "7, 0, 1, 2, 4, 4, 0, 1"))),
+    # If the caller builds an array of a fixed size, too.
+    ("fn main() { local @c: i64[4] build init @c as $c { call some() into $c !3 write $c, 5:i64 } " + show("@c") + "return }\n"
+     f"fn some() -> i64[>..] {{ {A} return {{ build result 0 as $r {{ move $r, @a }} }} }}", "[1, 2, 3, 5]\n", None),
+    ("mir fn main() { local @c: i64[4] build init @c as $c { call some() into $c free 0 !3 write $c, 5:i64 } print 0 as $t { render $t, @c } return }\n"
+     "mir fn some() -> i64[>..] { local @a: i64[>..] take result 0, @a build init @a as $a { write $a, 1:i64 } push @a, 2:i64 push @a, 3:i64 return { keep result 0, @a } }", "[1, 2, 3, 5]\n", None),
+    # Of two, the second is done first. What comes last can fail.
+    ("fn main() { local @c: i64[>..] local @d: i64[>..] build init @c as $c { build init @d as $d { %k = call pair() into $c, $d !3 } } " + show("@c", "%k", "@d") + "return }\n"
+     "mir fn pair() -> i64[>..], i64, i64[>..] { local @a: i64[>..] take result 0, @a build init @a as $a { write $a, 1:i64 } local @b: i64[>..] take result 2, @b build init @b as $b { copy $b, @a write $b, 2:i64 } "
+     "return { keep result 2, @b %n = len @a keep result 0, @a produce %n } }", "[1]1[1, 2]\n", None),
+    ("fn main() { local @c: i64[>..] build init @c as $c { %k = call late() into $c !3 } return }\n"
+     f"fn late() -> i64[>..], i64 {{ {A} return {{ build result 0 as $r {{ move $r, @a }} abort \"no\" !4 }} }}", "", fails("no", 4)),
     # And from one that is only there in the return.
     ("fn main() { local @c: i64[>..] build init @c as $c { %n = call f() into $c !3 write $c, %n } " + show("@c") + "return }\n"
      "fn f() -> i64[>..], i64 { return { local @t: i64[>..] build init @t as $t { call list(3:i64) into $t !4 } build result 0 as $r { copy $r, @t } %n = len @t produce %n } }",
@@ -319,6 +351,11 @@ CLAIMS = [
     "fn main() { " + XY + "%a, %b = call f(%x, %y) !3 return } fn f(%p: i64& in #1, %q: i64& in #2) -> i64& in #1, i64& in #2 { return %p, %q }",
     # A result has only to do with what it consists of, and not with what is there before it.
     "fn main() { " + XY + REFS + "write $h, %x call f(%y) into $h !3 } return } fn f(%p: i64& in #1) -> i64&[>..] in #1 { return { build result 0 as $r { write $r, %p } } }",
+    # Also if it was one of the function's own.
+    "fn main() { " + XY + REFS + "write $h, %x call f(%y) into $h !3 } return } fn f(%p: i64& in #1) -> i64&[>..] in #1 { local @a: i64&[>..] in #1 build init @a as $a { write $a, %p } push @a, %p return { build result 0 as $r { move $r, @a } } }",
+    # Also in MIR, where it is one already, and not the first.
+    "fn main() { " + XY + REFS + "local @i: i64[>..] build init @i as $i { call f(%y) into $i, $h !3 } } %r = load @h[0:i64 < 1:i64] %v = load %r.* return } "
+    "mir fn f(%p: i64&) -> i64[>..], i64&[>..] { local @a: i64&[>..] take result 1, @a build init @a as $a { write $a, %p } return { build result 0 as $r { } keep result 1, @a } }",
     # A class has to do with what says what it is, and not with others that may lead there.
     "fn main() { " + XY + REFS + "write $h, %x } call f(%y) with @h !3 return } "
     "fn f(%q: i64& in #2) with own @h: i64&[>..] outlives #1 | in #2 given outlives #1 { push @h, %q return }",
@@ -509,6 +546,10 @@ MISTAKES = [
     # What refers to an array that has given back its place on a data stack.
     (f"mir fn main() {{ {PLACED} %r = ref @a[0:i64 < 2:i64] give @a %v = load %r.* return }}", "%v = load %r.*", "the storage that it refers to has ended"),
     (f"mir fn main() {{ {PLACED} %r = ref @a give @a %n = len %r.* return }}", "%n = len %r.*", "the storage that it refers to has ended"),
+    # Also if it is a result now, which is the caller's.
+    ("fn main() { local @c: i64[>..] build init @c as $c { %n = call named() into $c !3 } return } "
+     f"mir fn named() -> i64[>..], i64 {{ {PLACED.replace('take 0', 'take result 0')} %r = ref @a return {{ keep result 0, @a %n = len %r.* produce %n }} }}",
+     "%n = len %r.*", "the storage that it refers to has ended"),
     (f"mir fn main() {{ {PLACED} %n = len @a %s = slice @a, 0:i64, %n, %n give @a for %x in %s !1 {{ }} return }}", "for %x in %s !1",
      "the storage that it refers to has ended"),
     ("mir fn main() { local @a: i64[600] take 0, @a store @a[0:i64 < 600:i64], 5:i64 %r = ref @a[0:i64 < 600:i64] give @a %v = load %r.* return }", "%v = load %r.*",
