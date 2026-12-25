@@ -1,6 +1,6 @@
 // Goose IR — goes through a function the way it runs, without running it, for what
 // has to know what may be so at a point of the program: the verifier's last part
-// (verify.h) and assigned.h. And a problem, as all of them report it.
+// (verify.h), assigned.h and leads.h. And a problem, as all of them report it.
 //
 // To this, a loop may run any number of times, and an `if` go either way.
 #pragma once
@@ -66,6 +66,8 @@ struct Checks {
 template<typename T> struct FlowWalk : Checks {
     FlowWalk(Module &_m, vector<Problem> &_problems) : Checks { _m, _problems } {}
     virtual void Does(const Op &o) = 0;
+    // An iteration of a loop begins, of which there may be another.
+    virtual void Begins(const Op &) {}
 
     // The T of each storage, and behind those what is known only further in. A
     // state further in only has more at its end.
@@ -234,6 +236,7 @@ template<typename T> struct FlowWalk : Checks {
         Target none, &to = o.label >= 0 ? targets[o.label] : none;
         auto Body = [&]() {
             to = { scopes.size(), {}, {} };
+            if (o.kind != OP_BLOCK) Begins(o);
             Walk(o.blocks[0]);
             op = &o;
         };

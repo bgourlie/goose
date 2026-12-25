@@ -12,13 +12,16 @@
 //       no such place. If there may be others, it says why after `not covered: `,
 //       with exit code 4. The code is 1 as well if `goose` refuses the program, and
 //       2 if the HIR is wrong; both say so on standard error.
-//   goose-ir run [--unchecked] FILE
+//   goose-ir leads FILE
+//       Says where each reference and slice may lead, a line each (leads.h).
+//   goose-ir run [--unchecked] [--leads] FILE
 //       Runs it, as the program it was made from would run. If something is
 //       wrong with it, it says so on standard error: after `mistake: `, with
 //       exit code 2, whether that shows before it runs or only then. If it has
 //       to give up, it says why after `stopped: `, with exit code 3. With
 //       --unchecked, a use of a variable without a value is only a mistake if it
-//       happens.
+//       happens. With --leads, where references lead is compared with what `leads`
+//       says, and not with the roots.
 //   goose-ir ops
 //       The name of every operation, one a line.
 //
@@ -35,6 +38,7 @@
 #include "verify.h"
 #include "assigned.h"
 #include "interp.h"
+#include "leads.h"
 #include "from_goose.h"
 #ifdef GOOSE_IR_PAST
     #include "test/as_checker.h"
@@ -48,7 +52,7 @@
 using namespace goose;
 
 static int Usage() {
-    fputs("usage: goose-ir print [--types] FILE\n       goose-ir verify FILE\n       goose-ir check FILE\n       goose-ir run [--unchecked] FILE\n       goose-ir ops\n"
+    fputs("usage: goose-ir print [--types] FILE\n       goose-ir verify FILE\n       goose-ir check FILE\n       goose-ir leads FILE\n       goose-ir run [--unchecked] [--leads] FILE\n       goose-ir ops\n"
           "FILE is HIR, or a .goose program, which takes [--debug] [--stdlib DIR]\n", stderr);
     return 2;
 }
@@ -76,10 +80,20 @@ static bool Wrong(hir::Module &m, bool contents) {
     return !wrong.empty();
 }
 
-static int Run(hir::Module &m, bool contents) {
+static int Run(hir::Module &m, bool contents, bool leads) {
     if (Wrong(m, contents)) return 2;
     auto written = true;
-    auto end = hir::Interpreter { m, [&](const string &s) { written = written && WriteOut(s); } }.Run();
+    auto Print = [&](const string &s) { written = written && WriteOut(s); };
+    hir::Outcome end;
+    if (leads) {
+        vector<hir::Problem> none;
+        hir::LeadsTo to { m, none };
+        to.keeps = true;
+        to.Find();
+        end = hir::Watcher { m, Print, to }.Run();
+    } else {
+        end = hir::Interpreter { m, Print }.Run();
+    }
     if (!written) return 1;
     auto kind = end.how == hir::Outcome::MISTAKE ? "mistake: " : end.how == hir::Outcome::STOPPED ? "stopped: " : "";
     if (!end.message.empty()) {
@@ -102,7 +116,7 @@ int main(int argc, char **argv) {
         for (auto f : { stdin, stdout, stderr }) _setmode(_fileno(f), _O_BINARY);
     #endif
     string command, path, stdlib;
-    auto types = false, debug = false, unchecked = false;
+    auto types = false, debug = false, unchecked = false, leads = false;
     [[maybe_unused]] auto checkers = false;
     for (int i = 1; i < argc; i++) {
         string arg = argv[i];
@@ -112,19 +126,20 @@ int main(int argc, char **argv) {
         if (arg == "--types") types = true;
         else if (arg == "--debug") debug = true;
         else if (arg == "--unchecked") unchecked = true;
+        else if (arg == "--leads") leads = true;
         else if (arg == "--stdlib" && i + 1 < argc) stdlib = argv[++i];
         else if (command.empty()) command = arg;
         else if (path.empty()) path = arg;
         else return Usage();
     }
     auto goose = path.ends_with(".goose");
-    if ((types && command != "print") || (unchecked && command != "run") || (!goose && (debug || !stdlib.empty()))) return Usage();
+    if ((types && command != "print") || ((unchecked || leads) && command != "run") || (!goose && (debug || !stdlib.empty()))) return Usage();
     if (command == "ops" && path.empty()) {
         string names;
         for (int i = 0; i < hir::OP_COUNT_; i++) Append(names, hir::Info((hir::OpKind)i).name, "\n");
         return WriteOut(names) ? 0 : 1;
     }
-    if (path.empty() || (command != "print" && command != "verify" && command != "check" && command != "run")) return Usage();
+    if (path.empty() || (command != "print" && command != "verify" && command != "check" && command != "leads" && command != "run")) return Usage();
     hir::Module m;
     if (goose) {
         auto made = hir::TranslateFile(path, stdlib, argv[0], debug);
@@ -147,12 +162,18 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
-    if (command == "run") return Run(m, !unchecked);
+    if (command == "run") return Run(m, !unchecked, leads);
     if (command == "print") return WriteOut(hir::PrintModule(m, types)) ? 0 : 1;
     if (command == "verify") return Tell(m, hir::Verify(m));
     if (Wrong(m, false)) return 2;
     string unclear;
     vector<hir::Problem> found;
+    if (command == "leads") {
+        hir::LeadsTo to { m, found };
+        to.Find();
+        Tell(m, to.List());
+        return 0;
+    }
     #ifdef GOOSE_IR_PAST
         if (checkers) found = hir::AsChecker { m, found }.Check(unclear);
         else

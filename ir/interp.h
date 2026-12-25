@@ -29,6 +29,9 @@ struct Interpreter {
     int64_t steps = INT64_MAX;                  // How many operations it may take, and block ends.
     size_t calls = (size_t)1 << 20;             // How many calls may be active.
 
+    Interpreter(const Module &_m, function<void(const string &)> _print) : m(_m), print(std::move(_print)) {}
+    virtual ~Interpreter() {}
+
     // ---- What memory holds ----
 
     struct Object;
@@ -177,9 +180,15 @@ struct Interpreter {
     }
     Cells Read(const Operand &o) { return Read(get<Val>(o)); }
 
-    void Set(int value, const Cell *c) { copy_n(c, sizes[fr->f->values[value].type], Slot(value)); }
-    void Set(int value, const Cell &c) { *Slot(value) = c; }
+    void Set(int value, const Cell *c) { copy_n(c, sizes[fr->f->values[value].type], Slot(value)); Came(value); }
+    void Set(int value, const Cell &c) { *Slot(value) = c; Came(value); }
     void SetNum(int value, uint64_t bits) { *Slot(value) = { m.Immediate(fr->f->values[value].type, bits).bits }; }
+
+    // For who watches (leads.h): an operation has given a value, or found a place, or
+    // a loop goes on to an element.
+    virtual void Came(int) {}
+    virtual void Reached(const Spot &) {}
+    virtual void Over(const Spot &) {}
 
     // ---- Places ----
 
@@ -258,6 +267,7 @@ struct Interpreter {
         }
         for (; i < p.steps.size(); i++)
             if (p.steps[i].kind == S_DEREF) at = Through(*Read(at), at.type); else Index(Elements(at));
+        Reached(at);
         return at;
     }
 
@@ -286,7 +296,7 @@ struct Interpreter {
     // Each of the `n` cells that is a reference or slice has to lead to one of the
     // roots. Those are the ones of a function whose frame has the index given.
     // `what` and `name` say of what: they are only joined for a mistake.
-    void Check(const Roots &roots, size_t frame, const Cell *cells, size_t n, const char *what, const string &name) {
+    virtual void Check(const Roots &roots, size_t frame, const Cell *cells, size_t n, const char *what, const string &name) {
         for (size_t i = 0; i < n && !roots.empty(); i++) {
             auto &c = cells[i];
             if (!c.to || c.to == &never) continue;
@@ -308,7 +318,7 @@ struct Interpreter {
     // these are right. A parameter with a class for its only root says what that
     // is. A class that only bounds parameters is what ends first of all that they
     // lead to.
-    void Classes() {
+    virtual void Classes() {
         auto &f = *fr->f;
         auto Each = [&](auto &&Do) {
             for (auto v : f.params) Do(f.values[v].roots, Slot(v), (size_t)sizes[f.values[v].type], "%", f.values[v].name);
@@ -602,7 +612,7 @@ struct Interpreter {
             s.depth = nactive + 1;
         }
         Push(f, &o);
-        for (size_t i = 0; i < values.size(); i++) Set(f.params[i], values[i].data());
+        for (size_t i = 0; i < values.size(); i++) copy(values[i].begin(), values[i].end(), Slot(f.params[i]));
         for (size_t i = 0; i < storage.size(); i++) fr->storage[f.with[i]] = storage[i];
         Classes();
         Enter(f.body, nullptr);
@@ -705,6 +715,7 @@ struct Interpreter {
             if (a.round >= Length(o.args[0])) { nactive--; return; }
             auto e = Element(Elements(o.args[0]), a.round);
             At(e);
+            Over(e);
             if (o.kind == OP_FOR) Set(binders[0], Read(e)); else Set(binders[0], Cell { (uint64_t)e.at, 0, e.o, now });
             if (binders.size() > 1) SetNum(binders[1], (uint64_t)a.round);
         }
@@ -719,7 +730,7 @@ struct Interpreter {
     }
 
     // A region has reached its end.
-    void Built(const Op &o, Building &b) {
+    virtual void Built(const Op &o, Building &b) {
         Close(o, b);
         if (o.kind == OP_PRINT) {
             print(b.text += '\n');
@@ -791,7 +802,7 @@ struct Interpreter {
     static bool Loops(const Op &o) { return o.kind == OP_LOOP || o.kind == OP_COUNT || o.kind == OP_FOR || o.kind == OP_FOR_REF; }
 
     // The current operation is a call that has its results.
-    void Returned(const Exit &exit) {
+    virtual void Returned(const Exit &exit) {
         Give(op->results, exit.values);
         auto &f = m.functions[op->callee];
         auto into = f.params.size() + f.with.size();
@@ -801,7 +812,7 @@ struct Interpreter {
         }
     }
 
-    void Step(const Op &o) {
+    virtual void Step(const Op &o) {
         auto &a = active[nactive - 1];
         switch (o.kind) {
             case OP_LOCAL: {
@@ -824,8 +835,9 @@ struct Interpreter {
                     p.o->filled = true;
                     p.o->cells.resize(value.size());
                 }
+                auto to = At(p);            // It may be there no more, and come before the roots.
                 Check(*p.o, value);
-                copy(value.begin(), value.end(), At(p));
+                copy(value.begin(), value.end(), to);
                 break;
             }
             case OP_REF: {

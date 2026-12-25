@@ -334,6 +334,13 @@ FALSE = [
 ]
 
 MISTAKES = [
+    # The interpreter may use what the ended storage was in again, here for @n.
+    ("fn main() { " + ONE + "%s = slice @x, 0:i64, 1:i64, 1:i64 %r = call last(%s) !3 local @n: i64 store @n, 1:i64 store %r.*, %s return }\n"
+     "fn last(%s: i64[:]) -> i64[:]& { local @s: i64[:] store @s, %s %r = ref @s return %r }", "store %r.*, %s", "the storage that it refers to has ended"),
+    # And here for one whose roots do not have what is stored.
+    ("fn main() { " + ONE + "local @w: i64[1] build init @w as $w { write $w, 1:i64 } %s = slice @x, 0:i64, 1:i64, 1:i64 "
+     "%r = call last(%s) !3 local @y: i64[:] in @w store %r.*, %s return }\n"
+     "fn last(%s: i64[:]) -> i64[:]& { local @z: i64[:] store @z, %s %z = ref @z return %z }", "store %r.*, %s", "the storage that it refers to has ended"),
     ("local once @x: i64 store @x, 1:i64 store @x, 1:i64 return", "store @x, 1:i64", "@x has a value already"),
     ("fn main() { local once @x: i64 call set() with @x !1 call set() with @x !1 return } fn set() with once @y: i64 { store @y, 2:i64 return }",
      "store @y, 2:i64", "@x has a value already"),

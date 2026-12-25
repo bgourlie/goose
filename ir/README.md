@@ -8,10 +8,11 @@ what it consists of and what each operation means.
 |---|---|
 | [hir.h](hir.h) | the data structures, and the table of operations |
 | [hir_text.h](hir_text.h) | the text form: printer and reader |
-| [flow.h](flow.h) | goes through a function the way it runs, for the next two |
+| [flow.h](flow.h) | goes through a function the way it runs, for the verifier and the two analyses |
 | [verify.h](verify.h) | the verifier: whether a module is what this file says |
 | [assigned.h](assigned.h) | whether [every variable has a value](#variables-without-a-value) when it is used |
 | [interp.h](interp.h) | the interpreter: runs a module, and checks what the verifier cannot |
+| [leads.h](leads.h) | [where references lead](#where-references-lead), without the roots, and a run that is compared with that |
 | [translate.h](translate.h) | the translator: makes HIR of a program that the type checker has accepted |
 | [from_goose.cpp](from_goose.cpp) | from a file to HIR: the compiler's parser and checker, then the translator |
 | [main.cpp](main.cpp) | `goose-ir`, the program that works on it |
@@ -23,9 +24,11 @@ build/ir/goose-ir print ir/test/programs/receiver_push.hir     # --types adds ty
 build/ir/goose-ir verify ir/test/programs/receiver_push.hir    # says what is wrong
 build/ir/goose-ir run ir/test/programs/receiver_push.hir       # does what the program does
 build/ir/goose-ir check ir/test/programs/receiver_push.hir     # which variables may have no value
+build/ir/goose-ir leads ir/test/programs/receiver_push.hir     # where references may lead
 build/ir/goose-ir print --debug ir/test/goose/forms.goose      # the same with a Goose program
 python ir/test/run.py --goose-ir build/ir/goose-ir
 python ir/test/assigned.py --goose-ir build/ir/goose-ir-past
+python ir/test/leads.py --goose-ir build/ir/goose-ir
 python ir/test/compare.py --goose-ir build/ir/goose-ir --goose build/goose    # every test, both ways
 python ir/test/compare.py --goose-ir build/ir/goose-ir --goose build/goose --random 2000 --seed 1
 ```
@@ -46,6 +49,7 @@ A test goes where it fits first:
 | [runs.py](test/runs.py) | small HIR programs, with what they do |
 | [wrong.py](test/wrong.py) | HIR that the verifier has to refuse, or to accept |
 | [assigned.py](test/assigned.py) | programs that use variables without a value, with what the checker and [the analysis](#variables-without-a-value) have to say. It also takes the compiler's own tests of that, those in [unassigned.txt](test/unassigned.txt) at least, and random programs from [unassigned.py](test/unassigned.py) |
+| [leads.py](test/leads.py) | programs with the places that [their references may lead to](#where-references-lead). It also runs those of `failures.py`, `WRONG`, `runs.py`, `goose/`, `programs/` and `covered.txt`, and random programs from [leading.py](test/leading.py), to see that no reference leads elsewhere |
 | `programs/*.hir` | longer HIR programs written by hand, with what they print in `.out`, and most as a `.goose` that does the same. Every operation that `goose-ir ops` lists has to occur in them |
 | [types.hir](test/types.hir) | what `goose-ir print --types` has to give |
 | [shape.cpp](test/shape.cpp) | modules that cannot be written as text, and random ones |
@@ -581,6 +585,48 @@ HIR shows some uses otherwise than the source:
   at `a` first.
 * `x += f()` reads `x` before the call. The checker looks at `x` after it, and misses
   that `x` has no value if `f` assigns it.
+
+## Where references lead
+
+Roots are what the checker found out. `goose-ir leads` works out by itself where each
+reference and slice may lead, from the operations and the calls, through all the functions
+that `main` leads to. It gives a line for each result or loop variable that is one, or is
+an array of them, one with `in` for each place that is reached through one, and one with
+`over` for the elements that a loop goes over by way of a slice in storage, which can
+change on the way:
+
+```
+in main, a.goose:9: %v#3 = call pick(%v, %v#2, true) !9: %v#3 leads into @a, @b
+in main, a.goose:10: push %v#4.*, 1:i64 !10: in @a, @b
+in main.use, a.goose:12: *%p may be *%q
+in main.use, a.goose:12: %v = load %p.*[0:i64 < 2:i64] !12: %v leads into **%p
+```
+
+| | |
+|---|---|
+| `@a` | That storage, or something in it. |
+| `text` | Text. |
+| `*%p` | What the parameter `%p` led into when the function began. |
+| `**%p` | What the references in that led into then. |
+| `*@s` | What the references in `@s`, which the function was handed, led into when it began. |
+| `nowhere` | Nothing: it is not reached, it is of an array without elements, or all that it could lead to has ended. |
+
+`*%p`, `*@s` and handed storage are the caller's, and a call can hand over the same
+storage under two such names. `… may be …` says of which that may be so, taking all calls
+together. Of any others it never is, as long as the storage is there. Storage that is the
+function's own is never one of the caller's, nor that of another call of the same function.
+All this is not said of `text`, which stands for any of it.
+
+An array is one place: which element is meant is not told apart. What a reference leads to
+after its storage has ended is not said. Nor is there a line for what an operation reads by
+way of an operand that is a reference or slice itself: a slice that is copied or compared,
+which has a line where it is made, and what `render` finds by way of references.
+
+`run --leads` runs a program and compares it with these answers, and not with the roots:
+each reference that a function is given or an operation gives, each place that is found, the
+elements that a loop goes over, what is in all storage after a reference was written or a
+call has ended, and which of a function's names are the same storage.
+If something is not among the answers, that is a mistake, `… which was not found`.
 
 ## Written out
 

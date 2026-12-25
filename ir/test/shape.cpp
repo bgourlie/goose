@@ -13,6 +13,7 @@
 #include "../flow.h"
 #include "../verify.h"
 #include "../interp.h"
+#include "../leads.h"
 
 #include <random>
 
@@ -239,6 +240,96 @@ static string Said(Module &m) {
     return s;
 }
 
+// Where references lead, and answers about that which are damaged, with what is said
+// when it runs.
+static const char *leading = R"(
+module release
+file 0 "a.goose"
+
+fn main() {
+    local @x: i64[1]
+    build init @x as $x { write $x, 1:i64 }
+    %x = slice @x, 0:i64, 1:i64, 1:i64
+    local @r: i64[:]
+    store @r, %x
+    for %e in @r { }
+    call f(%x) with @x, @r !1
+    return
+}
+
+fn f(%p: i64[:]) with @x: i64[1], @r: i64[:] {
+    local @y: i64[1]
+    build init @y as $y { write $y, 2:i64 }
+    %y = slice @y, 0:i64, 1:i64, 1:i64
+    local @h: i64[:][2]
+    build init @h as $h { write $h, %p write $h, %p }
+    store @h[0:i64 < 2:i64], %y
+    local @l: i64[:][>..]
+    build init @l as $l { write $l, %y }
+    push @l, %p
+    %v = load %p[0:i64 < 1:i64]
+    %r = ref @r
+    call g(%r, %p) with @r !2
+    return
+}
+
+fn g(%r: i64[:]&, %p: i64[:]) with @r: i64[:] {
+    store %r.*, %p
+    call h(%r, %p) !3
+    return
+}
+
+fn h(%r: i64[:]&, %p: i64[:]) {
+    store %r.*, %p
+    return
+}
+)";
+// The names in both: text, storage from 1, then what is led to when the function begins.
+constexpr int X = 1, L = 5, P = 6, TheLoop = 6;
+struct Missing { const char *message; function<void(vector<LeadsTo::Known> &)> make; };
+static void Lose(vector<Places> &from, int name) { for (auto &p : from) erase(p.all, name); }
+static void Lose(vector<vector<Places>> &from, int name) { for (auto &all : from) Lose(all, name); }
+// What is in the storage of the caller by the name that it has through a parameter,
+// after the first or second operation that writes to it.
+static void LoseThrough(LeadsTo::Known &k, int which) {
+    for (auto &all : k.holds) {
+        if (all.empty() || which--) continue;
+        for (size_t i = 0; i < all.size(); i++) if (k.names[k.holding[i]].level) all[i] = {};
+    }
+}
+static const Missing missing[] = {
+    { "", [](auto &) {} },
+    { "in main: %x = slice @x, 0:i64, 1:i64, 1:i64: %x leads into @x, which was not found", [](auto &k) { Lose(k[0].values, X); } },
+    { "in main: store @r, %x: what is in @r leads into @x, which was not found", [](auto &k) { Lose(k[0].holds, X); } },
+    { "in main: for %e in @r: it goes over @x, which was not found", [](auto &k) { Lose(k[0].over, X); } },
+    { "in main: for %e in @r: it is in @r, which was not found", [](auto &k) { k[0].reached[TheLoop].all.clear(); } },
+    { "in main, a.goose:1: call f(%x) with @x, @r !1: what is in @r leads into @x, which was not found", [](auto &k) { Lose(k[0].holds[TheLoop + 1], X); } },
+    { "in main, a.goose:1: call f(%x) with @x, @r !1: it ends, which was not found", [](auto &k) { k[0].holds[TheLoop + 1].clear(); } },
+    { "in main, a.goose:1: call f(%x) with @x, @r !1: it is called, which was not found", [](auto &k) { k[1].called = false; } },
+    { "in main, a.goose:1: call f(%x) with @x, @r !1: two of its names are @x, which was not found", [](auto &k) { k[1].same.clear(); } },
+    { "in main, a.goose:1: call f(%x) with @x, @r !1: %p leads into @x, which was not found", [](auto &k) { k[1].values[0].all.clear(); } },
+    { "in f: build init @h as $h: what is in @h leads into @x, which was not found", [](auto &k) { Lose(k[1].holds, P); } },
+    // What was there before and stays is compared as well.
+    { "in f: store @h[0:i64 < 2:i64], %y: what is in @h leads into @x, which was not found", [](auto &k) { for (auto &all : k[1].holds) for (auto &p : all) if (p.all.size() > 1) erase(p.all, P); } },
+    { "in f: push @l, %p: what is in @l leads into @x, which was not found", [](auto &k) { for (auto &all : k[1].holds) for (size_t i = 0; i < all.size(); i++) if (k[1].holding[i] == L) erase(all[i].all, P); } },
+    // @r is also *%r in g. Its other name is right.
+    { "in g: store %r.*, %p: what is in @r leads into @x, which was not found", [](auto &k) { LoseThrough(k[2], 0); } },
+    { "in g, a.goose:3: call h(%r, %p) !3: what is in @r leads into @x, which was not found", [](auto &k) { LoseThrough(k[2], 1); } },
+    { "in f: %v = load %p[0:i64 < 1:i64]: it is in @x, which was not found", [](auto &k) { Lose(k[1].reached, P); } },
+};
+
+static string Watched(Module &m, const function<void(vector<LeadsTo::Known> &)> &make, int64_t steps) {
+    vector<Problem> none;
+    LeadsTo to { m, none };
+    to.keeps = true;
+    to.Find();
+    make(to.known);
+    Watcher in { m, [](const string &) {}, to };
+    in.steps = steps;
+    in.calls = 2000;
+    return in.Run().message;
+}
+
 static int Known() {
     auto good = ReadModule(source);
     auto failed = 0;
@@ -266,7 +357,10 @@ static int Known() {
     left.functions[0].values.push_back({ "old", 9999, { { Root::IN, 99 } }, Value::EXACT });
     left.functions[0].storage.push_back({ "old", 9999, L_LOCAL, { { Root::IN, 99 } }, { { Root::IN, 99 } } });
     if (auto end = Interpreter { left, [](const string &) {} }.Run(); !Said(left).empty() || end.how != Outcome::ENDED) { failed++; printf("FAIL a value left behind\n"); }
-    printf("%d passed, %d failed\n", (int)size(damages) + 2 - failed, failed);
+    auto leads = ReadModule(leading);
+    for (auto &d : missing)
+        if (auto s = Watched(leads, d.make, INT64_MAX); s != d.message) { failed++; printf("FAIL damage\n     expected: %s\n     got: %s\n", d.message, s.c_str()); }
+    printf("%d passed, %d failed\n", (int)(size(damages) + size(missing)) + 2 - failed, failed);
     return failed ? 1 : 0;
 }
 
@@ -404,6 +498,8 @@ int main(int argc, char **argv) {
                 auto again = ReadModule(PrintModule(m));
                 if (auto t = Said(again); !t.empty()) { printf("FAIL %s, seed %d:\n%s", argv[i], n, t.c_str()); return 1; }
                 if (auto a = Ran(m), b = Ran(again); a != b) { printf("FAIL %s, seed %d:\n%sand\n%s", argv[i], n, a.c_str(), b.c_str()); return 1; }
+                // And references lead only where they were found to.
+                if (auto a = Watched(m, [](auto &) {}, 20000); a.find("not found") != string::npos) { printf("FAIL %s, seed %d:\n%s\n", argv[i], n, a.c_str()); return 1; }
             }
             PrintModule(m, true);
             all++;

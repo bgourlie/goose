@@ -67,8 +67,8 @@ aim. In the long run Goose should be able to produce optimized machine code
 without a C compiler. That is distant, and no step here is justified by it.
 
 Work starts with a narrow set of features: HIR with a text form, a verifier
-and an interpreter. That much is built. Next comes a small trial of whether an
-analysis is easier on HIR than on the tree. C through MIR follows for the same
+and an interpreter, and a small trial of whether an analysis is easier on HIR than
+on the tree. That much is built. C through MIR follows for the same
 features, one function at a time beside today's generator. Then one real
 optimization moves to HIR. Everything else waits until those show that the
 foundation holds.
@@ -206,8 +206,8 @@ Three consequences:
   `FnSpec::roots`). What it knows about intermediate expressions is not:
   `TypeCheck::nodevals` is private to the checker and is gone when
   `TypeCheckProgram` returns. Codegen manages without it, and so can the first
-  HIR. When a pass needs roots on temporaries, they may be worked out on HIR,
-  which [the analysis trial](#10-order-of-work) is to try. Failing that, keeping
+  HIR. When a pass needs roots on temporaries, they can be worked out on HIR, as
+  [the analysis trial](#10-order-of-work) has done. Failing that, keeping
   `nodevals` may be most of the work, once it is known that entries from earlier
   checking rounds are always replaced.
 * **It should be possible to build one function at a time, on request**, and
@@ -442,8 +442,8 @@ to those identities.
   specializations it stands for.
 
 A pass may always weaken a root to "unknown", and must when it cannot say
-what the root becomes. Nothing works a root out again so far, and
-[the analysis trial](#10-order-of-work) is to show how well that can be done. The
+what the root becomes. [The analysis trial](#10-order-of-work) has shown that where
+references lead can be worked out again from HIR alone, as far as HIR goes. The
 interpreter can compare each claimed root with the storage a reference really
 reaches, under the spec's rules for that kind of storage
 ([section 9](#9-the-first-users)).
@@ -935,6 +935,54 @@ a call back into a function does that is still being checked.
   assigns `x`, the checker misses that `x` is read first, and the program prints
   whatever was there.
 
+*What it took to find where references may lead.* The analysis is `ir/leads.h`, 480 lines
+with its printing, on top of the way through a function that the others have too. The judge,
+which goes along with the interpreter, is another 100. Nothing had to change in HIR, in
+the translation or in the verifier. In the checker, about 750 lines in ten files name
+roots. That is only a rough measure, since they also serve structs, globals and the
+messages, which are not covered here.
+
+* A function is gone through once for all its calls. What its parameters led to when it
+  began has a name there, and each call says what that stands for. So a helper that is
+  called for two pairs of arrays does not mix them up.
+* Two such names can be the same storage. Which ones, follows from the calls, and a store
+  to one is then also one to the other. That is needed where something is stored, where a
+  call returns, and where such names are handed on to another call.
+* There is no exception for a construct of the language. A `defer` needs no code at all.
+  Its block is gone through at each exit, with what is so there.
+* The four programs in `WRONG` whose roots are wrong come out right: each reference leads
+  where the analysis says. One of them then ends with the bounds error that it should end
+  with.
+* No target was missed in the 117 covered programs, in those written for the IR, or in
+  100,000 random ones. Of 75 mistakes put into the analysis on purpose, the tests notice
+  73. One of the other two changes nothing, and one only prints more. They also notice each
+  of 16 ways to make the judge miss something. A reviewer's own generator, which makes other
+  programs, and a judge that looks at more found no missed target in 300,000 programs.
+
+How precise it is was counted once, in the 117 covered programs, the 15 longer ones in
+`ir/test`, and 2,600 random programs of Goose:
+
+| | |
+|---|---|
+| Accesses through a reference that were run | 9,390 |
+| … for which it names just the storage that they reached, with the callers filled in | 8,350 |
+| Two accesses of one function to arrays that grow, of the same type, one of them changing the length, that never met in the same array | 508 |
+| … which it tells apart | 500 |
+| … which the checker's roots tell apart | 255 |
+
+The other eight are a variable that leads to one of two arrays, whichever way the
+program goes, and two uses of one array of which a call only has one. "Never met" is what
+these runs showed, and it does not mean that they never could. Random programs also have
+simpler functions than real ones.
+
+*What the trial does not show.* HIR has no structs and no globals yet, so nothing is known
+of a reference in a field, nor of a global that any function may set. Elements of an array
+are not told apart. And nothing uses the answers so far.
+
+*Against its own terms*, the trial has not failed: neither analysis needed the tree again,
+apart from `once`, and neither has an exception for a construct of the language. Whether
+to go on to the hard examples below, and when, is still to be decided.
+
 **Stage 2: MIR and C for the same features**, function by function, with
 today's generator for the rest. The interpreter now runs after each lowering
 step as well. The two generators must share signature planning, hidden
@@ -1071,8 +1119,8 @@ Stage 2 has these to add or to settle first:
   programs in `WRONG` show that. A pass that relies on them, to keep the length of
   an array in a register for example, gets such programs wrong as today's
   generator does. Until the checker is put right, a pass needs other evidence than
-  a root. The analysis trial may supply it. Where there is none, the pass leaves the
-  case alone.
+  a root. For what HIR covers, `ir/leads.h` can supply it. Where there is none, the
+  pass leaves the case alone.
 * **What the translation drops.** A `T[>..]` and a `T[>..<]` are one type in HIR,
   though the language has different rules for them. Which variable of the source a
   name stands for is lost, and so is a statement that does nothing. The trial
