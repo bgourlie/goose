@@ -1,0 +1,337 @@
+# Stage 2: C from HIR, one function at a time
+
+The plan for stage 2 of [the IR design](ir.md#10-order-of-work). It says in which steps
+the work goes, what each has to show, and when to stop. Each step still gets a short plan
+of its own before it is built. If one finds that this plan has to change, it is changed
+here in the same commit.
+
+**Where it is:** nothing is built yet.
+
+## 1. What it is for
+
+Stage 1 can describe, check and run a program, but nothing is made from it. In stage 2
+the functions that HIR covers are lowered to MIR and printed as C. All others come from
+today's generator, in the same C file.
+
+What this gives:
+
+* **Rules of the spec that can be checked by a program.** Today nothing checks that two
+  arrays never grow on the same data stack, or that a result is built in its place and
+  not copied there.
+* **A second way to generate code**, to compare with the first. A mistake in either shows
+  up as a difference.
+* **The ground for stage 3.** An optimization on HIR has no effect before C comes from it.
+
+What it does not give: faster programs. `goose` itself does not change, and nobody who
+uses it notices anything.
+
+## 2. What was measured first
+
+On a copy of the compiler, with every program in `test/` and `samples/`:
+
+**Today's generator does not need the optimizer.** With the optimizer turned off
+completely, not just at `-O0`, the test suite gives the same results, apart from two
+kinds of failure. One is the tests of what the optimizer and BCE do. The other is
+10 programs that negate the smallest integer: the optimizer always folds that, and without
+it the generator names a helper, `gs_neg_u64`, that does not exist. One line in the
+generated C defines it, for this experiment only.
+
+**Single functions go much further than whole programs.** 122 of the 1,103 programs that
+compile have only functions that HIR covers. 647 have at least one. Of the 7,747
+functions in them, 2,469 are covered. That many come within reach step by step, at most:
+
+| With | Functions | Programs with at least one | Step |
+|---|---:|---:|---:|
+| integers, booleans, control flow, calls, captured variables | 700 | 356 | 2 |
+| references, slices, fixed-size arrays | 1,387 | 478 | 3 |
+| arrays that grow, reached by reference or its own | 1,769 | 552 | 4 |
+| such arrays as results and by value, and whole assignment | 1,893 | 567 | 5 |
+| `print` | 2,264 | 641 | 6 |
+| `defer`, `return … from`, and exits while something is built | 2,468 | 647 | 8 |
+
+In `bench/goose` it is 31 of 170 functions, and 4 of 32 programs as a whole. That is
+still too little to judge speed.
+
+## 3. Decisions
+
+**1. Both generators start from the checked tree. The optimizer and BCE are off.**
+[ir.md, 4.1](ir.md#41-where-it-starts) allowed the C path to start from the optimized
+tree. Then the translation would have to take in inlined blocks, captured variables under
+other names, and functions that are gone, only to drop all that later. Now both sides see
+the same functions, the same captured variables and every check.
+
+The price is that the C is slower than `goose`'s: without inlining, folding, tail calls
+made into loops, reshaped loops and removed checks. `checkfree` is not verified either.
+Stage 3 brings back only the first of these. A comparison of speed has to be with today's
+generator on the same tree.
+
+**2. `src/` does not change.** The work goes into a program of its own, `goose-with-ir`:
+the whole compiler with its command line, so that it can run the test suite. The build
+makes it from patched copies, as it does `goose-ir-past`. There are four places to patch,
+in three files: include the IR, leave the optimizer out, leave BCE out, and ask the IR
+first when a function's C is to be written (`EmitSpec`). If one of them changes on master,
+only this program stops building.
+
+**3. Only the body of a function comes from the IR.** Names, signatures, C types and the
+count of data stacks stay with today's generator, which works them out for all functions
+alike. [Section 4](#4-what-both-generators-have-to-keep-to) says what a body has to keep to.
+
+**4. HIR still does not point into the tree.** The translation gives a table beside it:
+which specialization a function is, which variable a parameter or storage, and which type
+of the tree a type. Only the printing of C uses that table. One type in HIR can be two in
+C: an `i64[>..]&[2]` and an `i64[>..<]&[2]`. If a program has both, the functions that use
+them stay with today's generator. Only 1 of the 2,469 has such a type at all.
+
+**5. MIR is not another format.** It has the same data structures, text form, reader and
+printer, with more operations. The table of operations says for each whether it is for
+HIR, for MIR or for both, and the verifier is told which of them it is looking at. An
+operation that is in both means the same in both.
+
+**6. What a step cannot do right yet, it leaves to today's generator**, with the reason,
+and these are counted. A copy that the spec does not allow is not right either, even if
+the program prints the same. So the C is right after every step.
+
+**7. Simple C first.** Each value becomes a C variable, declared at the start of the
+function. Keeping a stack's top in a variable across a loop is not part of stage 2, and
+folding values into expressions only if step 10 shows a need.
+
+**8. A `defer` may not use long returns at all, in HIR too.** The spec forbids it, also
+in what the body calls ([§6.6](../goose_spec.md#66-defer)), and one variable in the
+runtime serves all of them. HIR allows it today without need.
+
+## 4. What both generators have to keep to
+
+A function from the IR is called by functions of today's generator, and calls them. So:
+
+* **The whole body is made before anything of it is written.** Whether a function gets
+  `gs_sp`, the number of its first free stack, is settled before the prototypes. If the body turns
+  out to need a stack and has no `gs_sp`, or fits its signature in some other way not, the
+  function is left to today's generator, and nothing has been noted of it.
+* **Stacks.** The body reports how many it uses at most, and for every call, those made
+  while leaving included, how many are in use then. `BoundStacks` does the rest.
+* **Signature.** Slices and references to arrays that grow come in as two arguments each.
+  Captured variables come in today's order. One result can be the C function's own, and
+  the others go through pointers. Library functions hand on the position of their
+  caller, `gs_at`.
+* **Tops and lengths are in memory at every call.** Today's generator writes back what it
+  keeps in variables, for everything a callee can reach. The IR's bodies always work in
+  memory.
+* **Large arrays.** An array of more than 256 bytes comes as a pointer, which may be to a
+  variable of the caller, and twice the same. The body never writes through it. As a
+  caller, the IR always makes a copy when the argument's turn comes, and gives a fresh
+  place for a result.
+* **Long returns.** A function that such a return can end in saves the channels when it
+  begins and puts them back at each exit. After a call, `gs_rf` is looked at before the
+  results are, and cleared where the return ends.
+* **Text that is read again.** `MergeSpecs` finds the numbers of long returns and the
+  names of channels by their spelling in the C, and `--split` needs to know where each
+  function begins and ends. So the IR spells and records these as today's generator does.
+  This is an exception to the aim that no pass rewrites the IR's C
+  ([ir.md, section 11](ir.md#11-how-to-tell-whether-it-works)), and ends with the old
+  generator.
+
+Functions that hand their elements on without a length (`_er`) are only made for arrays
+that HIR does not have.
+
+## 5. What MIR has to say
+
+Only for what HIR covers. Names are placeholders.
+
+* **Which stack.** Every array that can grow has a stack: number *k* of this function,
+  the destination of result *i*, or the one that came with a parameter or a captured
+  variable. The number is part of the storage, and shows in the text.
+* **From when to when.** To declare storage, to take room on a stack for it, and to give
+  that back are three operations. HIR declares the temporaries of a statement at its
+  start. If they took their stack there, a recursive call in the statement would
+  seem to hold one.
+* **Large fixed-size arrays have a place, too.** Over 4,096 bytes that is a data stack,
+  but in a recursion the native one. The place has to last until the last use, which can
+  be after the block that made the value has ended.
+* **How a top moves.** `push`, `pop`, `truncate` and the `build` regions become: write
+  at the top, move the top, change the length, and set the top back.
+* **What a region is building** lies behind the array, and is not counted in its length
+  until the end. A call into a region writes at the top as it is then, and gives its count
+  apart. To give a region up is to set the top back to where the region began to write. That is
+  not where it was entered, since an array that is appended to can change before the first
+  write.
+* **What an exit does, in order.** It completes its value. Then, for each block that it
+  leaves, from the innermost out, it runs the defers, gives up what was being built and
+  gives back the room. At the very end the value goes to where it belongs. All of it is
+  written out at every exit.
+* **How a long return crosses functions.** After a call that one can pass through there
+  is a test: go on, leave as well, or stop here and take the results.
+
+Control flow stays structured: `if`, loops, and blocks that can be left.
+
+**The interpreter gets real stacks for MIR.** Today it keeps values in cells, and what is
+being built apart from everything else. For MIR each data stack is a run of bytes with a
+top. It still knows which storage each byte belongs to, whether it was ever written, and
+whether its element is still there. The same address and type do not show that. A
+push has to find its array's end at the top.
+
+**The verifier for MIR** checks what the text shows:
+
+* no two arrays that can grow have the same stack at the same time, even if both are
+  empty;
+* every exit leaves the function's own stacks as it found them;
+* no call in a recursive cycle is made while one of them is in use;
+* each call hands on only stacks above all that are in use.
+
+### An exit whose value lies behind what it gives up
+
+```goose
+fn fail(n: i64) -> i64 { if n > 1 { return [9, 9] from build; } n }
+fn fill(xs: i64[>..]&, n: i64) { defer print(xs); xs = [1, 2, 3, fail(n)]; }
+fn build(n: i64) -> i64[>..] { var out: i64[>..] = [10, 20]; fill(out, n); return out; }
+```
+
+`out` is built where the result of `build` goes, and so is `[9, 9]`, behind the
+`1, 2, 3` of the assignment. When the assignment is given up, `xs` has to be empty for the
+`defer`, and for one in any function between `fill` and `build`. If one of them pushes to
+`xs`, the next has to see that, and `[9, 9]` may not change. Today's generator gets this
+wrong.
+
+The proposal needs no copy besides the one that the spec has
+([§7.3](../goose_spec.md#73-return-values-and-result-placement)): **the emptied array goes
+on behind the value.** Its start becomes the end of the value, and its length 0, so that it
+can grow there. The value has its start and its length noted. Where the return ends, it is moved
+down by these, and not by where the top is then. The array itself always ends with
+the exit, since it is a local that was to become the same result.
+
+Two things have to be shown before this is built: that this last sentence is always so,
+and that nothing relies on the start of an array staying where it is. The first is argued here
+for long returns only. A `break` that carries a value has to be looked at by itself. If the
+function where the return ends comes from today's generator, `fill` has to as well, since
+that one goes by the top.
+
+## 6. Steps
+
+Each is one commit: a short plan, Astra's review of it, the build, two reviews, commit
+and push.
+
+**1. HIR, one function at a time.**
+A function that is called but not covered becomes a declaration without a body: its
+types, the functions that a `return … from` in it can leave, and whether anything in it
+uses long returns at all, for decision 8. Exported functions are covered as well, with
+nothing known of their arguments. The table of decision 4 is made. A `return x` can be
+told from a `return copy(x)`, which HIR does not say today. The interpreter stops at a
+call to a function without a body, and the analyses say that they do not cover such a
+module.
+*Done when* all 2,469 functions pass the verifier, and their HIR reads back as it was
+printed.
+
+**2. The mixed program, with integers and control flow.**
+`goose-with-ir`, the printer for C, all of section 4 that these functions need, and
+functions with only integers, booleans, control flow, calls and captured variables. No MIR
+is needed yet. A switch says which functions come from the IR, by name or by chance, so
+that a wrong one can be found by halving.
+*Done when* these functions are printed by the IR, and the tests of section 7 pass.
+
+**3. References, slices and fixed-size arrays.**
+Places, loads and stores, and lengths and elements of arrays that grow but are only read.
+Arrays over 4,096 bytes wait for step 4.
+
+**4. A function's own stacks: the first real MIR.**
+Arrays that grow, reached by reference or local, and large fixed-size arrays: when they
+take a stack and when they give it back. The step that lowers to this, the interpreter's
+stacks and the verifier for MIR. Calls hand on the first free stack. No array that grows
+is a result or passed by value yet, and no region can be left early.
+*Done when* the interpreter gives the same for HIR and for MIR, and the C does the same.
+
+**5. Arrays that grow in calls.**
+As results, passed by value, and built by a call in a region; and whole assignment. A
+function that returns a local waits for step 7, since it would need a copy.
+
+**6. `print`.**
+Text is built on a data stack with the runtime's own functions for numbers. A `print` that
+an exit can leave waits for step 8. From here on some whole programs consist only of
+functions from the IR.
+
+**7. Named results.**
+A local that every `return` gives back is built in the result from its declaration
+([§7.3](../goose_spec.md#73-return-values-and-result-placement)). Only where the text of
+the function settles it: nothing after the local is taken, in the same return or in a
+defer, can change it, and other returns, as in `return []`, neither read nor change it.
+The interpreter counts the elements that are copied and moved.
+*Done when* examples with the expected place and number of copies pass.
+
+**8. Exits.**
+Defers, regions that are left early, and `return … from`. All of it goes through one
+description of what an exit does. The case above is proved first, and built only then.
+*Done when* `storage/resizable_assign_return_from_result` passes, and the interpreter
+shows that the array and the value really were on the same stack. Also variants with two
+defers in different functions, a push that the next one reads, a destination on another
+stack, and recursive functions in between.
+
+**9. The other results in their place.**
+What the branches of an `if` or a block give is built where it goes, without a temporary.
+For named results that the text does not settle, there have to be summaries of what a
+function reads and changes ([ir.md, 4.7](ir.md#47-effects)). `leads.h` says where a
+reference leads, and is needed for them, but does not say that. How far this goes depends
+on how many functions are still left out after step 8.
+*Done when* what is still left out is listed with its reason.
+
+**10. Measure and decide.**
+The C is compared with that of today's generator from the same tree: speed with clang and
+TinyCC, size, and the time that the compiler takes. If TinyCC shows a real loss, values
+are folded into expressions, by all the rules of
+[ir.md, Appendix B](ir.md#appendix-b-folding-temporaries-into-c). What stage 2 cost and
+found is written down, with a recommendation for stage 3.
+
+After step 6 stage 3 could begin, if there is reason to: the optimization would have
+functions and whole programs to work on.
+
+## 7. How each step is tested
+
+* **The compiler's test suite**, run with `goose-with-ir` twice: with no function from the
+  IR, and with all that are covered. Both have to fail in the same tests, those about the
+  optimizer and BCE.
+* **A list of the functions that are covered**, as there is one of the programs. If one
+  is no longer printed by the IR, that is a failure. For the others the reason is shown.
+* **Calls in all directions**: from the old generator to the IR, back, and between
+  functions of the IR. There are tests written for each point of section 4, and random
+  programs in which chance decides where each function comes from. A counter in the
+  generated C shows that the functions really ran.
+* **Programs that are covered as a whole** also run in the interpreter: as HIR and after
+  each lowering step. All of these and both C programs have to print the same, and fail at
+  the same place.
+* **Random programs**, in the same ways. The generator has to be extended: with arrays on
+  both sides of 256 and 4,096 bytes, borrowed twice in one call, and with exits from
+  regions.
+* **Debug and release builds**, with TinyCC, gcc and clang, the C compiler at `-O0` and
+  `-O2`, and once with the address and undefined-behavior sanitizers. Also `--split`, and
+  recursive specializations that are merged.
+* **Mistakes on purpose**: in the lowering, the printer and the verifier's rules. The tests
+  have to notice them.
+
+If the C of the two generators differs in what it does, the interpreter and the spec
+decide which is right. The programs that today's generator is known to get wrong, `WRONG`
+in [run.py](../../ir/test/run.py), are counted apart. A new one is written down and not
+fixed here, as before.
+
+What these tests cannot show: that a rule of section 4 is complete, or that the C is right
+on a C compiler that nobody ran.
+
+## 8. When to stop
+
+* **The printer has to ask the tree what a program means**, not only for what decision 4
+  and section 4 name. Then HIR lacks something, and that has to be fixed first.
+* **An operation of MIR means different things** depending on which steps have run.
+* **After step 4: the lowering needs rules for single constructs of the language.** HIR
+  should have none of them left.
+* **Upkeep.** Each merge from master notes which changes to the generator had to be made
+  again in the IR. If that takes more work than the stage itself, it is time to stop and
+  look at the plan again.
+
+Steps 1 and 2 are the cheapest place to find out that the two generators do not fit
+together. After step 4 is a natural point to look at the whole again.
+
+## 9. What is left out
+
+* Structs, globals, floats and all else that HIR does not have. They come in stage 4.
+* Inlining, BCE and any other optimization on HIR. That is stage 3 and later, and so are
+  positions within inlined calls, and checks that were removed.
+* Tops kept in variables across a loop. So loops that push will be slower than today's,
+  and step 10 has to say by how much.
+* `-g`: with debug information, all functions come from today's generator.
+* A switch in `goose` itself. That is decided after stage 3.

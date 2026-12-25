@@ -214,12 +214,11 @@ Three consequences:
   the result should not point into the tree. The language server and any
   compile-time evaluation would want a single function, and cached or parallel
   compilation would need HIR that stands alone.
-* **The same translation can serve the old pipeline.** The optimizer and BCE
-  rewrite the tree in place and add marks to it, so the translation can also
-  accept a tree they have processed, if it handles `InlineBlock` and marks the
-  checks that BCE removed ([10.2](#102-what-stage-1-leaves-open)). The first C
-  output can use that. It is a temporary entry point and should not shape HIR's
-  rules.
+* **The C path starts here, too.** The optimizer and BCE rewrite the tree in place
+  and add marks to it. The translation could accept such a tree, if it handled
+  `InlineBlock` and the marks. But today's generator turned out to do without
+  both passes ([stage 2, section 2](ir_stage2.md#2-what-was-measured-first)), so
+  a program can have C from both, made from the checked tree.
 
 ### 4.2 Control flow and values
 
@@ -535,9 +534,8 @@ computed over the whole program.
   any partial contents of its destination. That is not yet its delivery. From
   the innermost scope outward, any abandoned assignment is reset, and that
   scope's defers run and its stacks are released in the reverse of the order
-  they were set up. The value is moved down over the abandoned contents before
-  those defers, or for a `return … from` in the target function, after the
-  defers of the functions in between.
+  they were set up. At the very end, in the function where the exit ends, the
+  value is moved down over the abandoned contents.
 * **Results are placed.** HIR says that a returned local is copied into the
   result. This level decides where the spec's guarantee applies
   ([§7.3](../goose_spec.md#73-return-values-and-result-placement)), and the
@@ -986,9 +984,8 @@ to go on to the hard examples below, and when, is still to be decided.
 **Stage 2: MIR and C for the same features**, function by function, with
 today's generator for the rest. The interpreter now runs after each lowering
 step as well. The two generators must share signature planning, hidden
-arguments, the element-run variants and stack accounting (`BoundStacks`), since
-a function's stack need depends on its callees. The C path may start from the
-optimized tree until inlining works on HIR ([4.1](#41-where-it-starts)).
+arguments and stack accounting (`BoundStacks`), since a function's stack need
+depends on its callees. [The plan of stage 2](ir_stage2.md) has the steps.
 
 Milestones for these two stages, all existing tests under `test/`:
 
@@ -1059,8 +1056,8 @@ Later stages need more. This part is a guess, not yet tried:
 | Stage | Changes to existing files |
 |---|---|
 | Analysis trial | none |
-| 2 | a few hooks where codegen prints a function |
-| 3 | none beyond stage 2's |
+| 2 | none: a program of its own from patched copies ([plan](ir_stage2.md#3-decisions)) |
+| 3 | none |
 | 4 | large: the old generator, optimizer and BCE are replaced |
 
 Two costs come with this. Rules that live inside codegen, such as evaluation
@@ -1075,7 +1072,8 @@ one that is too large for the interpreter. The comparison was of more use on
 programs written or generated for it. `WRONG` in [run.py](../../ir/test/run.py)
 has 29 that the compiler itself gets wrong, most of which were found that way.
 
-Stage 2 has these to add or to settle first:
+Stage 2 has these to add or to settle first. [Its plan](ir_stage2.md) says how, and each
+step takes out of this list what it has settled:
 
 * **Functions without a body.** A program is translated as a whole or not at all.
   To print one function at a time, HIR has to call functions that only today's
@@ -1164,7 +1162,9 @@ already use**. After stage 3:
 * HIR has no operation or field that only one of them understands.
 * The verifiers catch planted errors, and the interpreter catches programs
   that only a deliberately disabled checker rule lets through.
-* Where the IR path is used, no pass rewrites C text.
+* Where the IR path is used, no pass rewrites C text. The exception is `MergeSpecs`, for
+  as long as today's generator makes a part of the C
+  ([stage 2, section 4](ir_stage2.md#4-what-both-generators-have-to-keep-to)).
 
 Limits for the C path, before it replaces today's generator. Too few benchmarks
 are covered to judge them before stage 4:
