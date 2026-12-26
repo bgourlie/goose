@@ -2,7 +2,9 @@
 
 HIR is the form a Goose program takes right after type checking. This file says
 what it consists of and what each operation means, and what [MIR](#mir), its next
-form, has besides. [The design](../docs/design/ir.md) says why.
+form, has besides. [The design](../docs/design/ir.md) says why, and
+[readings.md](readings.md) says how the spec is taken where it leaves something
+open.
 
 | File | |
 |---|---|
@@ -127,7 +129,7 @@ that is in a `library` file, it is that of the innermost active call at a
 position in one of the program's own files
 ([spec §9.3](../docs/goose_spec.md#93-what-the-runtime-still-checks)).
 Recursion without end fails as well, with `native call stack overflow` and no
-position.
+position, or runs forever ([reading 10](readings.md#10-running-out-of-stack)).
 
 **A mistake** is what this text says may not happen, such as dividing by 0, or
 using a reference after what it refers to has ended. It is not a failure of the
