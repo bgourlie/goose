@@ -836,8 +836,14 @@ gap.
 
 *Today:* in `goose`, a value behind such an array is written into the elements of another one. The
 IR has no limited arrays yet, but a large array of a fixed size that is declared without a value
-takes its room in the same way. Neither MIR's `take` nor the C from HIR checks that, so what is
-stored in it can land in another array.
+takes its room in the same way, and in `goose`, what is stored in it can land in another array. The C
+from HIR reads one byte of it in each piece as long as the gap, and its last one, and so touches the
+gap if there is not enough room.
+
+Both still have one hole. An optimizing C compiler makes a `memset` of many loops that push, and
+computes its size as if that could not be too large. With 2^61 pushes of an `i64`, it wraps around to
+0: nothing is written, and the length is wrong. A loop that only pushes one value is looked at before
+it begins, in both. One that pushes to two arrays is not.
 
 ## What is read when
 

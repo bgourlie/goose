@@ -557,8 +557,13 @@ struct ToC {
             case OP_TAKE: {
                 auto id = get<StorageRef>(o.args[0]).id;
                 auto &s = stacks[id] = Ours(o.num);
-                if (m.types[f.storage[id].type].kind == T_GROW) cg.L(vars[id], ".base = ", s, "->top;");
-                else cg.L(vars[id], " = (", CType(f.storage[id].type), " *)", s, "->top; ", s, "->top += sizeof *", vars[id], ";");
+                if (m.types[f.storage[id].type].kind == T_GROW) { cg.L(vars[id], ".base = ", s, "->top;"); break; }
+                // It may never be written as a whole. So its last byte is read, too, or nothing would show that the stack is full.
+                auto &x = vars[id], size = "sizeof *" + x;
+                cg.L(x, " = (", CType(f.storage[id].type), " *)", s, "->top;");
+                if (SizeOf(f.storage[id].type) > LEAST_GAP) Reach(x, size);
+                cg.L(Touch(x, size));
+                cg.L(s, "->top += ", size, ";");
                 break;
             }
             case OP_TAKE_RESULT: {
@@ -714,8 +719,12 @@ struct ToC {
             case OP_COPY: {
                 auto &to = To(o.args[0]);
                 auto from = At(o.args[1]);
-                cg.L("gs_memcpy(", to.at.empty() ? to.stack + "->top" : cat(to.x, ".e + ", to.at), ", ", Start(from), ", (size_t)(", LenOf(from), " * ", SizeOf(to.elem), "));");
-                if (to.at.empty()) cg.L(to.stack, "->top += ", LenOf(from), " * ", SizeOf(to.elem), ";");
+                // That of a T[n] can be more than an int has.
+                auto fixed = m.types[from.type].kind == T_FIXED;
+                auto size = fixed ? cat(m.types[from.type].count * SizeOf(to.elem)) : cat(LenOf(from), " * ", SizeOf(to.elem));
+                if (to.at.empty() && (!fixed || SizeOf(from.type) > LEAST_GAP)) Reach(to.stack + "->top", cat("(uint64_t)(", size, ")"));
+                cg.L("gs_memcpy(", to.at.empty() ? to.stack + "->top" : cat(to.x, ".e + ", to.at), ", ", Start(from), ", (size_t)(", size, "));");
+                if (to.at.empty()) cg.L(to.stack, "->top += ", size, ";");
                 else cg.L(to.at, " += ", LenOf(from), ";");
                 break;
             }
@@ -952,6 +961,7 @@ struct ToC {
                 cg.L(w.start, " = ", at, ";");
             } else {
                 cg.L(w.start, " = ", w.own, "->top;");
+                Reach(w.start, "(uint64_t)" + w.size);
                 cg.L("memcpy(", w.start, ", ", at, ", (size_t)", w.size, ");");
                 cg.L(w.own, "->top += ", w.size, ";");
             }
@@ -966,6 +976,7 @@ struct ToC {
             auto &w = *next++;
             auto stk = cat("gs_fdst_", cg.fromids.at(to), "_", i), at = cat("gs_fval_", cg.fromids.at(to), "_", i);
             cg.L(at, " = ", stk, "->top;");
+            Reach(at, "(uint64_t)" + w.size);
             cg.L(w.own.empty() ? "memmove(" : "memcpy(", at, ", ", w.start, ", (size_t)", w.size, ");");
             cg.L(stk, "->top += ", w.size, ";");
             if (!w.own.empty()) cg.L(w.own, "->top = ", w.start, ";");
@@ -1056,15 +1067,32 @@ struct ToC {
     Spot Whole(int storage) const { return { places[storage], f.storage[storage].type, stacks[storage] }; }
     int64_t SizeOf(TypeId ty) { return cg.FixedSize(Tree(ty)); }
 
+    // Behind each data stack lies a gap that ends the program when it is touched, and behind that can be another
+    // stack. What is written from front to back always touches it, but memcpy and memset need not begin at the front,
+    // and what a C compiler makes of a loop need not either. So before as many bytes are written at the top at once as
+    // the gap has, one is read in each piece of that length. The rest is shorter, and does not reach beyond the gap.
+    // Into a variable, since TinyCC leaves out what is read for nothing. And it is not written: the system may
+    // give much more memory for that than what comes there needs in the end.
+    void Reach(const string &top, const string &size) {
+        auto i = Temp("uint64_t");
+        // Someone may want no gap.
+        cg.L("for (", i, " = GS_STACK_GAP; ", i, " && ", i, " < ", size, "; ", i, " += GS_STACK_GAP) { ", Touch(top, i), " }");
+    }
+    string Touch(const string &x, const string &nth) {
+        auto b = Temp("uint8_t");
+        return cat(b, " = ((volatile uint8_t *)", x, ")[", nth, " - 1]; (void)", b, ";");
+    }
+    static constexpr int64_t LEAST_GAP = 4096;      // Only whole pages can be kept from being touched.
+
     // An element at the top of a data stack.
     void Raise(const string &stack, TypeId elem, const string &x) {
         cg.L("*(", CType(elem), " *)", stack, "->top = ", x, ";");
         cg.L(stack, "->top += ", SizeOf(elem), ";");
     }
 
-    // C compilers make one memset of a loop that does nothing but fill an array, for which the
-    // size is computed: more than there can be would not get as far as the guard page. If the loop is
-    // printed here as a whole, this gives true.
+    // C compilers make one memset of a loop that does nothing but fill an array. So before it, it is
+    // looked at whether there is room, and before that whether there can be: the size could overflow. If the
+    // loop is printed here as a whole, this gives true.
     bool Fills(const Op &loop) {
         vector<const Op *> before;
         const Op *fills = nullptr;
@@ -1075,7 +1103,17 @@ struct ToC {
         auto &i = values[loop.blocks[0].binders[0]];
         auto lo = Of(loop.args[0]), hi = Of(loop.args[1]);
         auto n = cat("(uint64_t)", hi, lo == "0" ? "" : cat(" - (uint64_t)", lo));      // An i32 could overflow.
-        auto much = cat("if (", hi, " > ", lo, " && ", n, " > GS_STACK_RESERVE / ", SizeOf(elem), ") ");
+        // `find`: what it takes to know the stack.
+        auto Much = [&](auto stack, auto find) {
+            cg.L("if (", hi, " > ", lo, " && ", n, " > GS_STACK_GAP / ", SizeOf(elem), ") {");
+            cg.ind++;
+            find();
+            auto top = stack() + "->top";
+            cg.L("if (", n, " > GS_STACK_RESERVE / ", SizeOf(elem), ") gs_stack_overflow(", top, ");");
+            Reach(top, cat("(", n, ") * ", SizeOf(elem)));
+            cg.ind--;
+            cg.L("}");
+        };
         auto whole = before.empty();
         // In a loop, a C compiler would store the top for each byte, since a byte could be a part of it.
         auto Fill = [&](const string &stack) {
@@ -1096,7 +1134,7 @@ struct ToC {
         if (!into) {
             auto &to = sinks[get<SinkRef>(fills->args[0]).id];
             if (!to.at.empty()) return false;
-            cg.L(much, "gs_stack_overflow(", to.stack, "->top);");
+            Much([&] { return to.stack; }, [] {});
             if (!whole) return false;
             cg.L("if (", hi, " > ", lo, ") {");
             cg.ind++;
@@ -1111,7 +1149,7 @@ struct ToC {
         // If the loop loads nothing, this leads to the same array each time.
         if ((!into->onvalue && into->steps.empty()) || (whole && none_of(into->steps.begin(), into->steps.end(), [](auto &s) { return s.kind == S_INDEX; }))) {
             auto a = At(*into);
-            cg.L(much, "gs_stack_overflow(", a.stack, "->top);");
+            Much([&] { return a.stack; }, [] {});
             if (!whole) return false;
             cg.L("if (", hi, " > ", lo, ") {");
             cg.ind++;
@@ -1121,14 +1159,21 @@ struct ToC {
             cg.L("}");
             return true;
         }
-        // It may be the loop itself that finds the array.
-        cg.L(much, "{");
-        cg.ind++;
-        cg.L(i, " = ", lo, ";");
-        for (auto o : before) Do(*o, nullptr);
-        cg.L("gs_stack_overflow(", At(*into).stack, "->top);");
-        cg.ind--;
-        cg.L("}");
+        // It may be the loop itself that finds the array. If where it is comes from the loop's own number, it can be
+        // another one each time, and no memset is made of that.
+        set<int> varies { loop.blocks[0].binders[0] };
+        auto Varies = [&](const Operand &a) {
+            auto v = get_if<Val>(&a);
+            auto p = get_if<Place>(&a);
+            return v ? !v->Immediate() && varies.count(v->id) : p && ((p->onvalue && varies.count(p->base)) ||
+                   any_of(p->steps.begin(), p->steps.end(), [&](auto &s) { return s.kind == S_INDEX && !s.index.Immediate() && varies.count(s.index.id); }));
+        };
+        for (auto o : before) if (any_of(o->args.begin(), o->args.end(), Varies)) varies.insert(o->results.begin(), o->results.end());
+        if (Varies(*into)) return false;
+        Much([&] { return At(*into).stack; }, [&] {
+            cg.L(i, " = ", lo, ";");
+            for (auto o : before) Do(*o, nullptr);
+        });
         return false;
     }
     // Whether all it does is one push or write. `before`: what it reads for that. None of it can fail.
@@ -1154,6 +1199,7 @@ struct ToC {
     // Text at the top of a stack: what is written so in the program,
     void Written(const string &stack, const string &text) {
         if (text.empty()) return;
+        if (text.size() > LEAST_GAP) Reach(stack + "->top", cat(text.size()));
         cg.L("GS_MEMCPY(", stack, "->top, ", cg.StrRaw(text), ", ", text.size(), ");");
         cg.L(stack, "->top += ", text.size(), ";");
     }
@@ -1170,6 +1216,7 @@ struct ToC {
         cg.L(at, " = ", Start(a), "; ", n, " = ", LenOf(a), ";");
         if (m.types[t.sub].kind == T_INT && StorageOf(t.sub) == IS_U8) {
             if (inside) { Put("quoted", cat(at, ", ", n)); return; }
+            Reach(top, "(uint64_t)" + n);
             cg.L("gs_memcpy(", top, ", ", at, ", (size_t)", n, "); ", top, " += ", n, ";");
             return;
         }

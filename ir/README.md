@@ -730,7 +730,7 @@ operations besides:
 
 | | |
 |---|---|
-| `take K, @x` | `@x`, a `T[>..]` or `T[n]` of the function's own, gets its place at the top of the function's data stack `K`. They are counted from 0. There is only one `take` of an array in the whole text. |
+| `take K, @x` | `@x`, a `T[>..]` or `T[n]` of the function's own, gets its place at the top of the function's data stack `K`. They are counted from 0. There is only one `take` of an array in the whole text. If the stack has not enough room left for a `T[n]`, the program ends with `data stack overflow`, before anything behind the stack is read or written ([reading 25](readings.md#25-taking-room-without-writing-to-it)). |
 | `take result N, @x` | `@x`, a `T[>..]` of the function's own, gets its place where the caller wants result `N`. It counts as the `take` of `@x`, and cannot be in the block of a `return` or in a `left` block. |
 | `give @x` | It ends there: the top of its stack is again where it was at the `take`. Its contents are gone, if it had any. |
 | `keep result N, @x` | It ends as well, but its contents are result `N` now. Only in the block of a `return`, and not of a `return … from`. |
@@ -1021,8 +1021,10 @@ A `count` that does nothing but `push` or `write` one value, or its counter, is 
 of pushes, if it has to load nothing for that. If it is always the same byte or `bool`, it is a
 `memset`. Otherwise the top of the stack is in a variable until the end. C compilers do not do that by
 themselves if an element is a byte, since a store of one could change the top. If it does have to load
-something, or to widen a number, there is only a check before the loop that so many elements fit: a C
-compiler can make a `memset` of it, too, and then its size could wrap around.
+something, or to widen a number, it is only looked at before the loop whether so many elements fit, and a
+byte is read in each piece as long as the gap: a C compiler can make a `memset` of it, too, and then its
+size could wrap around. C compilers make one of other loops as well, such as one with two pushes, and
+there nothing looks at that yet ([reading 25](readings.md#25-taking-room-without-writing-to-it)).
 
 A function is looked through before anything of it is written. If something in it cannot
 be printed, nothing of it has been.

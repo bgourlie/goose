@@ -6,7 +6,8 @@
    that GOOSE_IR has. Those have to have run, and need as many data stacks as with the old
    generator.
 2. The small programs that fail, in failures.py, and those that the compiler's own generator
-   gets wrong, in programs/. What each does is known from its HIR.
+   gets wrong, in programs/. What each does is known from its HIR. And of what just fits
+   on a data stack, or just does not.
 3. The compiler's tests, samples and benchmarks, as far as they have such a function:
    with all of them from the IR, and with none. printed.txt has their names, and those of
    mixed/, a line for each program. If one is missing, that is a failure, and new ones are
@@ -30,6 +31,7 @@ import tempfile
 from collections import Counter, namedtuple
 from concurrent.futures import ThreadPoolExecutor
 from itertools import combinations
+from mmap import PAGESIZE
 from pathlib import Path
 
 from compare import MADE, NOT_COVERED, VOID, difference, endless, readable, refusal, run
@@ -67,7 +69,7 @@ HALVES = {"identity.goose": ["main,same_as,same_after", "same,as_given,itself,sm
 # How many variables the functions of folded.goose have, apart from their parameters, and how many arrays in it are filled by `memset`.
 VARIABLES = {"memset": 11, "plain": 1, "chain": 1, "stores": 3, "hands": 5, "down": 3, "wraps": 11, "sizes": 2, "kinds": 2, "takers": 7, "rest": 1, "squared": 1, "stored": 4, "three": 1,
              "element": 4, "pushed": 3, "called": 4, "bump": 1, "branch": 5, "matched": 4, "deferred": 2, "swapped": 7, "turn": 0, "around": 5, "limit": 2, "views": 3,
-             "shorter": 5, "shortened": 5, "total": 4, "follows": 6, "appended": 4, "filled": 46, "more": 18, "between": 1, "another": 2, "several": 13, "given": 8, "part": 4}
+             "shorter": 5, "shortened": 5, "total": 4, "follows": 6, "appended": 4, "filled": 56, "more": 19, "between": 3, "another": 4, "several": 15, "given": 10, "part": 6}
 # Two of these can tell that two parameters are one array, and two write to what they are handed.
 WITHOUT = [('return x.index_of(y[3], "in another array");', b"in another array"), ('return x.range_index(y[3..5], "in another array");', b"in another array"),
            ("let s = x.chunk(0, 2); s[2] = 7; return y[2];", b"11\n"), ("let k: i64[3] = [0, 20, 40]; let s = x.chunk_at(k[..], 0); s[2] = 7; return y[2];", b"11\n")]
@@ -92,6 +94,29 @@ FILLS = ["fn main() { let x: i32 = 0; let a: i64[>..] = []; let r .= a; let n = 
          for push in ("a.push(default<i64>())", "a.push(0)", "a.push({ 0 })", "r.push(0)", "a.push(x)")]
 # And one that counts with an i32, and has more elements than an i32 can count.
 FILLS.append("fn main() { let a: i64[>..] = []; var lo = -2000000000 as i32; var hi = 2000000000 as i32; for _ in lo..hi { a.push(0); } print(a.len); }\n")
+# On a stack of 2 GB. TinyCC cannot count the bytes of such an array.
+# What puts n bytes behind an array that has as many, or as many twice into a text, and how often much is copied before that.
+COPIES = [("a.append(b[..]);", 0), ("a.append(copy(b));", 0), ("a = copy(b); a.append(same(b));", 1), ("a.append(brought(b));", 0), ("a.append(late(b));", 1), ("a.append(two(b));", 0),
+          ('print(a, "|", b);', 1)]
+COPYING = """fn big(n: i64) -> u8[>..] { let a: u8[>..] = []; a.resize(n, 97); return a; }
+fn same(b: u8[>..]&) -> u8[>..] { return copy(b); }
+fn brought(b: u8[>..]&) -> u8[>..] { return [bring(b) as u8]; }
+fn bring(b: u8[>..]&) -> i64 { if b.len > 0 { return copy(b) from brought; } return 1; }
+fn late(b: u8[>..]&) -> u8[>..] { let log: i64[>..] = []; defer log.push(1); return [later(b, log) as u8]; }
+fn later(b: u8[>..]&, log: i64[>..]&) -> i64 { let own: i64[>..] = [1]; defer log.push(own.len); if b.len > 0 { return copy(b) from late; } return 1; }
+fn both(b: u8[>..]&) -> u8[>..], u8[>..] { return [pair(b) as u8], [1]; }
+fn pair(b: u8[>..]&) -> i64 { if b.len > 0 { return [1], copy(b) from both; } return 1; }
+fn two(b: u8[>..]&) -> u8[>..] { let x, y = both(b); return y; }
+fn f(n: i64) -> i64 { var a = big(n); let b = big(n); %s return a.len; }
+fn main() { print(f(%d)); }
+"""
+# Says when much is copied at once.
+SAYS = """#include <stdio.h>
+#include <string.h>
+static inline void *says_copy(void *to, const void *from, size_t n) { if (n > 1048576) fputs("a large copy\\n", stderr); return memcpy(to, from, n); }
+#define memcpy says_copy
+"""
+FITS = "fn f() { var a: u8[%d]; a[0] = 7; print(a[0]); }\nfn main() { f(); }\n"
 # The programs of mixed/. One of them has several files, which only one of can run.
 OURS = sorted(f for f in (HERE / "mixed").rglob("*.goose") if "\nfn main()" in f.read_text())
 
@@ -313,6 +338,32 @@ def claims(args):
     return None
 
 
+# What takes room for %d bytes, how many more it writes, and the number of the stack that they are on.
+TAKES = {
+    "var a: u8[%d]; a[0] = 7;": (0, 0),
+    "var a: u8[>..] = [7]; for i in %d { a.push(1); }": (1, 0),
+    "var a: u8[>..] = [7]; for i in %d - 1 { a.push(1); } var b: u8[>..] = [1]; b.append(a[..]);": (1, 1),
+}
+# Before and after the end of a stack, and of the gap behind it, and far behind that. With one stack for what is printed, or none.
+ROOMS = [(take, called, more) for take in TAKES for called in ("print(f(1));", "let n = f(1); print(n);") for more in (-9999, 0, 1, 1 << 20, (1 << 20) + 1, 3 << 20, 1 << 29)]
+
+
+def room(args, small, take, called, more):
+    """A function that takes so much of a stack, which has about 1 MB. If that does not fit, to the byte, the program has to end
+    before anything behind the stack is touched."""
+    also, stack = TAKES[take]
+    # It has a whole number of pages, and the k-th begins 64 * k bytes further in (runtime_impl.h).
+    most = 1_000_001 // PAGESIZE * PAGESIZE - 64 * (stack + called.startswith("print")) - also
+    file = small / f"room{len(take)}-{len(called)}{more:+}.goose"
+    file.write_text("fn f(n: i64) -> i64 { " + take % (most + more) + " return n + a[0]; }\nfn main() { " + called + " }\n")
+    want = (0, b"8\n", b"") if more <= 0 else (1, b"", b"goose runtime error: data stack overflow: a value on main's data stacks")
+    for debug in ([], ["--debug"]):
+        got = goose(args, "all", *debug, "--stack-reserve", 1_000_001, file)
+        if (*got[:2], got[2][:len(want[2])]) != want:
+            return differ("all", got, want, file, *debug)
+    return None
+
+
 def existing(args, small, file):
     """What is wrong or None, the names that come from the IR, why the others do not, and how it was compared."""
     named, made = functions(args, small, file)
@@ -379,6 +430,30 @@ def by_chance(args, small, seed):
     return "without C from today's generator" if void else "same", sum(f.what == "ir" for f in named), None
 
 
+def copies(args, small, pool, runtime):
+    """What does not fit by more than the gap has to end the program before the copy begins, since memcpy may begin at the end. And 40 bytes fit."""
+    header = small / "says.h"
+    header.write_text(SAYS)
+    files = [(small / f"copies{i}-{n}.goose", n) for i in range(len(COPIES)) for n in (40, 5 << 19)]
+    for i, (file, n) in enumerate(files):
+        file.write_text(COPYING % (COPIES[i // 2][0], n))
+    made = list(pool.map(lambda f: goose(args, "all", "--stack-reserve", 3 << 20, "-o", f[0].with_suffix(".c"), f[0]), files))
+    bad = [f"FAIL {file}\nno C of it: {readable(m[2])}" for (file, _), m in zip(files, made) if m[0] != MADE]
+    for (file, _), (named, _) in zip(files, pool.map(lambda f: functions(args, small, f[0]), files)):
+        bad += [f"FAIL {file}\n{f.name} does not come from the IR: {f.what}" for f in named if f.what != "ir"]
+    for cc in tc.find_ccs().values() if not bad else ():
+        exe = small / "copies.exe"
+        ok, said = cc.compile_programs([f.with_suffix(".c") for f, _ in files], exe, opt=2, extra=("-include", str(header)), runtime=runtime, warn="none", strict_decls=True)
+        if not ok:
+            return [f"FAIL copies, {cc.name}\n{said[:3000]}"]
+        for i, ((file, n), (code, out, errors)) in enumerate(zip(files, pool.map(lambda i: run(args, [str(exe), str(i)]), range(len(files))))):
+            text, before = COPIES[i // 2]
+            fine = (code, errors) == (0, b"") if n == 40 else code == 1 and errors.startswith(b"a large copy\n" * before + b"goose runtime error: data stack overflow")
+            if not fine:
+                bad.append(f"FAIL {file} {cc.name}\n{text}\nexit code {code}, {readable(errors)[:300]}")
+    return bad
+
+
 def native(args, small, pool):
     """Each kind of build has the programs of mixed/, and a part of those that fail. Many
     programs are in one executable."""
@@ -399,7 +474,10 @@ def native(args, small, pool):
     fills = [small / f"fills{i}.goose" for i in range(len(FILLS))]
     for file, text in zip(fills, FILLS):
         file.write_text(text)
-    sets = [[(f, ("none", "all", "chance:1:50", "chance:2:50")) for f in [*OURS, FILLED, *fills]]] + [[(f, ("none", "all")) for f in others[k::len(kinds)]] for k in range(len(kinds))]
+    rooms = [small / f"fits{n}.goose" for n in range(2)]
+    for n, file in enumerate(rooms):
+        file.write_text(FITS % ((2 << 30) + n))
+    sets = [[(f, ("none", "all", "chance:1:50", "chance:2:50")) for f in [*OURS, FILLED, *fills, *rooms]]] + [[(f, ("none", "all")) for f in others[k::len(kinds)]] for k in range(len(kinds))]
     c = lambda file, choice: small / f"{file.stem}-{choice.replace(':', '_')}.c"
     made = list(pool.map(lambda w: (w, goose(args, w[1], "-o", c(*w), w[0])), [(f, choice) for s in sets for f, some in s for choice in some]))
     bad = [f"FAIL {file} GOOSE_IR={choice}\nno C of it: {readable(m[2])}" for (file, choice), m in made if m[0] != MADE]
@@ -430,11 +508,12 @@ def native(args, small, pool):
         elif isinstance(done, str):
             bad.append(f"FAIL {part[0]} and others, GOOSE_IR={choice} {' '.join(how)}\n{done}")
         elif choice == "none":
-            want = [done[part.index(fills[0])] if f in fills else d for f, d in zip(part, done)]
+            want = [done[part.index(fills[0])] if f in fills or f == rooms[1] else d for f, d in zip(part, done)]
             # This one has not run before.
             bad += [f"FAIL {f} {' '.join(how)}\n{readable(g[2])}" for f, g in zip(part, done) if f.name == "threads.goose" and g != (0, b"done 60\n", b"")]
         else:
-            bad += [differ(choice, g, w, f, *how) for f, g, w in zip(part, done, want) if g != w]
+            # Only what comes from the IR looks whether there is room.
+            bad += [differ(choice, g, w, f, *how) for f, g, w in zip(part, done, want) if g != w and not (f == rooms[1] and choice != "all")]
 
     def split(file):
         got = []
@@ -446,6 +525,7 @@ def native(args, small, pool):
             got.append(run(args, [str(exe)]))
         return None if got[0] == got[1] else differ("all", got[1], got[0], file, "--split 3")
     bad += filter(None, pool.map(split, OURS))
+    bad += copies(args, small, pool, runtime)
     print(f"{len(OURS)} programs, each built in {len(kinds)} ways, and {len(others)} that are built in one, {sum(refused)} of them with threads")
     return bad
 
@@ -482,7 +562,8 @@ def main():
             second = pool.map(lambda f: failing(args, f), files)
             known = [f.relative_to(ROOT) for d in ("test", "samples", "bench/goose", "ir/test/mixed") for f in sorted((ROOT / d).rglob("*.goose"))]
             third = list(pool.map(lambda f: existing(args, small, f), known))
-            bad = [*filter(None, [claims(args)]), *filter(None, first), *filter(None, second), *(r[0] for r in third if r[0])]
+            rooms = pool.map(lambda r: room(args, small, *r), ROOMS)
+            bad = [*filter(None, [claims(args)]), *filter(None, rooms), *filter(None, first), *filter(None, second), *(r[0] for r in third if r[0])]
             printed = {f.as_posix(): names for f, (_, names, *_) in zip(known, third) if names}
             for _, _, why, _ in third:
                 reasons.update(re.sub(r"\b(type|that|an) .*", r"\1 …", w) for w in why)

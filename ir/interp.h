@@ -450,6 +450,7 @@ struct Interpreter {
         o.base = s.top;
         s.on.push_back(&o);
         if (Ty(o.type).kind != T_FIXED) return;
+        if (s.cells.size() + sizes[o.type] > (size_t)LARGE) Limit("a data stack is too large");
         o.cells.clear();
         s.cells.resize(o.start + sizes[o.type], { 0, 0, &never, 0 });
         s.top += bytes[o.type];

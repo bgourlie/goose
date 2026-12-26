@@ -157,6 +157,8 @@ def compare(args, file, debug):
         # Neither has an end. What they printed until they were stopped has to agree.
         if ours[1].startswith(theirs[1]) or theirs[1].startswith(ours[1]):
             return "too much", readable(ours[2]).strip().split("\n")[-1] or "it had to be stopped"
+    if args.random and ours[0] is None and theirs[1].startswith(ours[1]):
+        return "too much", "it had to be stopped"       # What took the compiled program some seconds.
     void = args.random and VOID.search(theirs[2])
     wrong = args.random and Path(file).name.startswith("brings") and ours != theirs and ours[0] != MISTAKE
     if (ours != theirs and not void and not wrong) or crashed:
