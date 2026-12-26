@@ -96,8 +96,8 @@ FILLS = ["fn main() { let x: i32 = 0; let a: i64[>..] = []; let r .= a; let n = 
 FILLS.append("fn main() { let a: i64[>..] = []; var lo = -2000000000 as i32; var hi = 2000000000 as i32; for _ in lo..hi { a.push(0); } print(a.len); }\n")
 # On a stack of 2 GB. TinyCC cannot count the bytes of such an array.
 # What puts n bytes behind an array that has as many, or as many twice into a text, and how often much is copied before that.
-COPIES = [("a.append(b[..]);", 0), ("a.append(copy(b));", 0), ("a = copy(b); a.append(same(b));", 1), ("a.append(brought(b));", 0), ("a.append(late(b));", 1), ("a.append(two(b));", 0),
-          ('print(a, "|", b);', 1)]
+LONG_COPIES = [("a.append(b[..]);", 0), ("a.append(copy(b));", 0), ("a = copy(b); a.append(same(b));", 1), ("a.append(brought(b));", 0), ("a.append(late(b));", 1), ("a.append(two(b));", 0),
+               ('print(a, "|", b);', 1)]
 COPYING = """fn big(n: i64) -> u8[>..] { let a: u8[>..] = []; a.resize(n, 97); return a; }
 fn same(b: u8[>..]&) -> u8[>..] { return copy(b); }
 fn brought(b: u8[>..]&) -> u8[>..] { return [bring(b) as u8]; }
@@ -430,13 +430,13 @@ def by_chance(args, small, seed):
     return "without C from today's generator" if void else "same", sum(f.what == "ir" for f in named), None
 
 
-def copies(args, small, pool, runtime):
+def long_copies(args, small, pool, runtime):
     """What does not fit by more than the gap has to end the program before the copy begins, since memcpy may begin at the end. And 40 bytes fit."""
     header = small / "says.h"
     header.write_text(SAYS)
-    files = [(small / f"copies{i}-{n}.goose", n) for i in range(len(COPIES)) for n in (40, 5 << 19)]
+    files = [(small / f"copies{i}-{n}.goose", n) for i in range(len(LONG_COPIES)) for n in (40, 5 << 19)]
     for i, (file, n) in enumerate(files):
-        file.write_text(COPYING % (COPIES[i // 2][0], n))
+        file.write_text(COPYING % (LONG_COPIES[i // 2][0], n))
     made = list(pool.map(lambda f: goose(args, "all", "--stack-reserve", 3 << 20, "-o", f[0].with_suffix(".c"), f[0]), files))
     bad = [f"FAIL {file}\nno C of it: {readable(m[2])}" for (file, _), m in zip(files, made) if m[0] != MADE]
     for (file, _), (named, _) in zip(files, pool.map(lambda f: functions(args, small, f[0]), files)):
@@ -447,7 +447,7 @@ def copies(args, small, pool, runtime):
         if not ok:
             return [f"FAIL copies, {cc.name}\n{said[:3000]}"]
         for i, ((file, n), (code, out, errors)) in enumerate(zip(files, pool.map(lambda i: run(args, [str(exe), str(i)]), range(len(files))))):
-            text, before = COPIES[i // 2]
+            text, before = LONG_COPIES[i // 2]
             fine = (code, errors) == (0, b"") if n == 40 else code == 1 and errors.startswith(b"a large copy\n" * before + b"goose runtime error: data stack overflow")
             if not fine:
                 bad.append(f"FAIL {file} {cc.name}\n{text}\nexit code {code}, {readable(errors)[:300]}")
@@ -525,7 +525,7 @@ def native(args, small, pool):
             got.append(run(args, [str(exe)]))
         return None if got[0] == got[1] else differ("all", got[1], got[0], file, "--split 3")
     bad += filter(None, pool.map(split, OURS))
-    bad += copies(args, small, pool, runtime)
+    bad += long_copies(args, small, pool, runtime)
     print(f"{len(OURS)} programs, each built in {len(kinds)} ways, and {len(others)} that are built in one, {sum(refused)} of them with threads")
     return bad
 
