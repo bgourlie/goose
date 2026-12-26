@@ -109,6 +109,10 @@ RESULTS = [
      "1:i64 !7 %k = call u(%m, %o, %o) !8 %j = call back(%k) !9 return { build result 0 as $s { write $s, %j } } }\n"
      "fn x() -> i64 { return from u, 33:i64 }\n"
      "fn back(%k: i64) -> i64 { return from t { build result 0 as $r { write $r, 80:i64 write $r, %k } } }", "[1, 71, 80, 33] [5] 4\n", None),
+    # What was loaded is what was there then.
+    ("local @x: i64 store @x, 1:i64 %v = load @x store @x, 5:i64 %w = add %v, 1:i64 !2 " + show("%w") + "return", "2\n", None),
+    ("fn main() { local @x: i64[40] build init @x as $x { count %i = 0:i64, 40:i64 { write $x, %i } } %v = load @x store @x[3:i64 < 40:i64], 50:i64 %n = call f(%v) !2 "
+     + show("%n") + "return }\nfn f(%p: i64[40]) -> i64 { local @p: i64[40] store @p, %p %n = load @p[3:i64 < 40:i64] return %n }", "3\n", None),
     # On some of the ways to where a region is given up, something has been written, and on others not.
     ("fn f(%c: bool, %d: bool) { local @a: i64[>..] build init @a as $i { write $i, 1:i64 } block :l { build append @a as $b { if %c { write $b, 2:i64 } else { } "
      "if %d { break :l } write $b, 3:i64 } } push @a, 4:i64 " + show("@a") + "return }\nfn main() { call f(true, true) !1 call f(false, true) !1 call f(true, false) !1 return }",
@@ -741,6 +745,8 @@ MISTAKES = [
     ("fn main() { local once @x: i64 call set() with @x !1 call set() with @x !1 return } fn set() with once @y: i64 { store @y, 2:i64 return }",
      "store @y, 2:i64", "@x has a value already"),
     (A + "%v = load @a[3:i64 < 3:i64] return", "%v = load @a[3:i64 < 3:i64]", "it claims that 3 is an index below 3"),
+    # A load that was moved in front of the check that its claim rests on. The element is there, but the program ends with the check.
+    (A + "%n = add 1:i64, 1:i64 !3 %v = load @a[%n < 2:i64] check.bounds %n, 2:i64 !3 return", "%v = load @a[%n < 2:i64]", "it claims that 2 is an index below 2"),
     (A + "%v = load @a[-1:i64 < 3:i64] return", "%v = load @a[-1:i64 < 3:i64]", "it claims that -1 is an index below 3"),
     (A + "%v = load @a[3:i64 < 4:i64] return", "%v = load @a[3:i64 < 4:i64]", "there is no element 3: the length is 3"),
     (A + "%s = slice @a, 0:i64, 1:i64, 3:i64 %v = load %s[1:i64 < 3:i64] return", "%v = load %s[1:i64 < 3:i64]",
@@ -753,6 +759,8 @@ MISTAKES = [
     ("check.bounds 0:i64, -1:i64 !3 return", "check.bounds 0:i64, -1:i64 !3", "it claims that -1 is a length"),
     ("check.slice 0:i64, 0:i64, -1:i64 !3 return", "check.slice 0:i64, 0:i64, -1:i64 !3", "it claims that -1 is a length"),
     ("check.pop_n 0:i64, -1:i64 !3 return", "check.pop_n 0:i64, -1:i64 !3", "it claims that -1 is a length"),
+    ("check.pop -1:i64 !3 return", "check.pop -1:i64 !3", "it claims that -1 is a length"),
+    ("check.shrink -2:i64, -1:i64 !3 return", "check.shrink -2:i64, -1:i64 !3", "it claims that -1 is a length"),
     # A reference to a part of an array that is being built.
     ("local @a: i64[2] store @a[0:i64 < 2:i64], 5:i64 %r = ref @a[0:i64 < 2:i64] build init @a as $a { write $a, 1:i64 %v = load %r.* write $a, 2:i64 } return",
      "%v = load %r.*", "@a is being built"),

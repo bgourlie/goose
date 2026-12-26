@@ -172,14 +172,14 @@ struct Interpreter {
     struct Stop { Outcome outcome; };
 
     [[noreturn]] void Mistake(const string &message) {
-        // A call is its caller's, also when its own frame is there.
-        auto &f = *(op && op == fr->call ? frames[nframes - 2] : *fr).f;
+        auto &f = *Whose();
         Problem p { f.name, op ? op->id : -1, op ? op->pos : f.pos, op ? OpText(m, f, *op) : "", message };
         throw Stop { { Outcome::MISTAKE, 0, ProblemText(m, p) } };
     }
 
     // A failure in a library file is reported where the program called it.
     [[noreturn]] void Fail(const string &message, bool placed = true) {
+        if (placed && !CanAbort(m, *Whose(), *op)) Mistake(cat("it ends the program", UNSAID));
         auto pos = op->pos;
         for (auto i = nframes; --i > 0 && frames[i].f->name != "main" && pos >= 0 && m.files[m.positions[pos].file].library;) pos = frames[i].call->pos;
         auto s = cat("goose runtime error: ", message);
@@ -188,6 +188,51 @@ struct Interpreter {
     }
 
     [[noreturn]] void Limit(const string &message) { throw Stop { { Outcome::STOPPED, 0, message } }; }
+
+    // A call is its caller's, also when its own frame is there.
+    bool enters = false;        // Its own frame is there, and it has not begun.
+    const Function *Whose() const { return (enters ? frames[nframes - 2] : *fr).f; }
+
+    // ---- What the table says ----
+
+    // Everything that an operation does here has to be in the table of operations (does.h), since
+    // whoever changes a function goes by that.
+    static constexpr const char *UNSAID = ", which the table does not say";
+    static constexpr int LEVELS = 8;
+    const Object *went[LEVELS] = {};    // What storage the current operation's place led to, by how many references. None has two.
+    int inside = 0;                     // How many references text has been followed through.
+    unordered_map<const Op *, vector<Access>> accesses;
+    const Op *asked = nullptr;
+    const vector<Access> *says = nullptr;
+
+    void Went(int level, const Object *o) { if (level < LEVELS) went[level] = o; }
+
+    bool Said(const Object *o, const Building *b, uint8_t does) {
+        if (asked != op) {
+            auto [it, fresh] = accesses.try_emplace(op);
+            if (fresh) Accesses(m, *Whose(), *op, [&](const Access &a) { it->second.push_back(a); });
+            asked = op;
+            says = &it->second;
+        }
+        for (auto &a : *says) {
+            if (inside && a.does & DEEP && !(does & ~(READS | LENGTH))) return true;
+            if ((a.does & does) != does) continue;
+            auto &arg = op->args[a.arg];
+            if (auto s = get_if<SinkRef>(&arg)) { if (b && fr->sinks[s->id] == b) return true; }
+            else if (b) continue;
+            else if (auto l = get_if<StorageRef>(&arg)) { if (fr->storage[l->id] == o) return true; }
+            else if (auto v = get_if<Val>(&arg)) { if (Slot(v->id)->to == o) return true; }
+            else if (a.level >= LEVELS || went[a.level] == o) return true;
+        }
+        return false;
+    }
+    void Saw(const Object &o, uint8_t does, const char *what) {
+        if (!Said(&o, nullptr, does)) Mistake(cat(what, " ", o.name, UNSAID));
+        Touched(o, does);
+    }
+    void Saw(const Building &b, uint8_t does, const char *what) { if (!Said(nullptr, &b, does)) Mistake(cat(what, " what it builds", UNSAID)); }
+    // It rests on something that is not so.
+    [[noreturn]] void Claimed(const string &message) { Mistake(Claims(m, *fr->f, *op) ? message : cat(message, UNSAID)); }
 
     // ---- Values ----
 
@@ -205,7 +250,7 @@ struct Interpreter {
     // A length that a check is given.
     int64_t Below(const Operand &o) {
         auto n = Num(o);
-        if (n < 0) Mistake(cat("it claims that ", n, " is a length"));
+        if (n < 0) Claimed(cat("it claims that ", n, " is a length"));
         return n;
     }
 
@@ -232,6 +277,7 @@ struct Interpreter {
     virtual void Came(int) {}
     virtual void Reached(const Spot &) {}
     virtual void Over(const Spot &) {}
+    virtual void Touched(const Object &, uint8_t) {}
 
     // ---- Places ----
 
@@ -260,6 +306,7 @@ struct Interpreter {
     // Those, to be read.
     const Cell *Read(const Spot &p) {
         auto c = At(p);
+        Saw(*p.o, READS, "it reads");
         for (int64_t i = 0; i < sizes[p.type]; i++) {
             if (c[i].to == &never) Mistake(cat("this part of ", p.o->name, " was never stored"));
             Alive(c[i]);
@@ -282,11 +329,16 @@ struct Interpreter {
         if (t.kind == T_SLICE) return Elements(*Read(p), p.type);
         At(p);
         if (t.kind == T_FIXED) return { p.o, p.at, t.count, t.sub, p.when };
+        Saw(*p.o, LENGTH, "it goes by the length of");
         return { p.o, 0, (int64_t)p.o->added.size(), t.sub, now };
     }
     View Elements(const Operand &o, bool parts = false) {
         auto v = get_if<Val>(&o);
-        return v ? Elements(*Slot(v->id), TypeOf(*v)) : Elements(Find(o, parts));
+        if (v) return Elements(*Slot(v->id), TypeOf(*v));
+        auto at = Find(o, parts);
+        auto all = Elements(at);
+        if (Ty(at.type).kind == T_SLICE) Went(level + 1, all.o);
+        return all;
     }
 
     // That of a slice can be asked for even if its elements have been removed.
@@ -300,27 +352,36 @@ struct Interpreter {
 
     // `parts`: storage without contents may be used, if it is of a fixed size.
     // Its elements may be in any case.
+    int level = 0;              // How many references it went through.
     Spot Find(const Operand &o, bool parts = false) {
         auto &p = get<Place>(o);
         size_t i = 0;
         Spot at;
         auto Index = [&](const View &v) {
             auto index = Num(p.steps[i].index), limit = Num(p.steps[i].limit);
-            if (index < 0 || index >= limit) Mistake(cat("it claims that ", index, " is an index below ", limit));
-            if (index >= v.len) Mistake(cat("there is no element ", index, ": the length is ", v.len));
+            if (index < 0 || index >= limit) Claimed(cat("it claims that ", index, " is an index below ", limit));
+            if (index >= v.len) Claimed(cat("there is no element ", index, ": the length is ", v.len));
             at = Element(v, index);
         };
+        fill(begin(went), end(went), nullptr);
         if (!p.onvalue) {
             auto &o = *fr->storage[p.base];
             if (!o.filled && (p.steps.empty() ? !parts : Ty(o.type).kind != T_FIXED)) Mistake(cat(o.name, " has no contents yet"));
             at = { &o, 0, o.type, now };
+            level = 0;
+            Went(0, &o);
         } else {
             auto t = fr->f->values[p.base].type;
+            level = 1;
+            Went(1, Slot(p.base)->to);
             if (p.steps[i].kind == S_DEREF) at = Through(*Slot(p.base), t); else Index(Elements(*Slot(p.base), t));
             i++;
         }
-        for (; i < p.steps.size(); i++)
+        for (; i < p.steps.size(); i++) {
+            auto &t = Ty(at.type);
             if (p.steps[i].kind == S_DEREF) at = Through(*Read(at), at.type); else Index(Elements(at));
+            if (t.kind == T_REF || t.kind == T_SLICE) Went(++level, at.o);
+        }
         Reached(at);
         return at;
     }
@@ -471,6 +532,7 @@ struct Interpreter {
         o.start = s.cells.size();
         o.base = s.top;
         s.on.push_back(&o);
+        Saw(o, EMPTIES, "it begins");
         if (Ty(o.type).kind != T_FIXED) return;
         if (s.cells.size() + sizes[o.type] > (size_t)LARGE) Limit("a data stack is too large");
         o.cells.clear();
@@ -482,6 +544,7 @@ struct Interpreter {
         if (!o.stack) Mistake(cat(o.name, " has no place on a stack"));
         if (o.open && Ty(o.type).kind != T_FIXED) Mistake(cat(o.name, " is still being built"));
         auto &s = Behind(o, true);
+        Saw(o, EMPTIES, "it ends");
         if (!keep) {
             s.cells.resize(o.start);
             s.top = o.base;
@@ -527,6 +590,7 @@ struct Interpreter {
         if ((s.top - o.base) % bytes[elem]) Mistake(cat("the top is not at the end of an element of ", o.name));
         auto n = (size_t)((s.top - o.base) / bytes[elem]);
         if (o.start + n * (size_t)sizes[elem] != s.cells.size()) Mistake(cat("what lies behind ", o.name, " are not all elements of it"));
+        Saw(o, LONGER, "it adds to");
         Check(o, Cells { Start(o) + Count(o), s.cells.data() + s.cells.size() });
         o.added.resize(n, ++now);
     }
@@ -539,6 +603,7 @@ struct Interpreter {
     // Leaves only the first n.
     void Cut(Object &o, size_t n) {
         auto &s = Behind(o, true);
+        Saw(o, SHORTER, "it takes elements from");
         o.added.resize(n);
         s.top = EndOf(o);
         s.cells.resize(o.start + Count(o));
@@ -610,8 +675,8 @@ struct Interpreter {
             case T_BOOL:  s += c->bits ? "true" : "false"; break;
             case T_INT:   if (ty.sign) Append(s, (int64_t)c->bits); else Append(s, c->bits); break;
             case T_FIXED: Text(s, ty.sub, ty.count, inside, [&](int64_t i) { return c + i * sizes[ty.sub]; }); break;
-            case T_SLICE: Text(s, Elements(*c, t), inside); break;
-            case T_REF:   Text(s, Through(*c, t), inside); break;
+            case T_SLICE: this->inside++; Text(s, Elements(*c, t), inside); this->inside--; break;
+            case T_REF:   this->inside++; Text(s, Through(*c, t), inside); this->inside--; break;
             case T_GROW:  break;
         }
     }
@@ -665,13 +730,13 @@ struct Interpreter {
                 break;
             }
             case OP_DIV:
-                if (!b) Mistake("it divides by 0");
+                if (!b) Claimed("it divides by 0");
                 if (!ty.sign) SetNum(o.results[0], ua / ub);
                 else if (wide && a == INT64_MIN && b == -1) Fail("integer overflow in division");
                 else Signed((uint64_t)(a / b), false);
                 break;
             case OP_MOD: {
-                if (!b) Mistake("it divides by 0");
+                if (!b) Claimed("it divides by 0");
                 if (!ty.sign) { SetNum(o.results[0], ua % ub); break; }
                 auto r = b == -1 ? 0 : a % b;
                 SetNum(o.results[0], r >= 0 ? (uint64_t)r : b < 0 ? (uint64_t)r - ub : (uint64_t)r + ub);
@@ -765,6 +830,7 @@ struct Interpreter {
             if (s.assigning) Mistake(cat(s.name, " is being assigned to"));
             if (f.storage[f.with[i]].kind != L_OWNED) continue;
             if (s.open) Mistake(cat(s.name, " is handed over in a region that builds in it"));
+            Saw(s, EMPTIES, "it hands over");
             s.born = ++now;
             s.roots = &f.storage[f.with[i]].roots;
             s.frame = nframes;
@@ -773,10 +839,12 @@ struct Interpreter {
         vector<int64_t> tops;
         for (auto &a : o.args) if (auto s = get_if<SinkRef>(&a)) tops.push_back(fr->sinks[s->id]->stack ? fr->sinks[s->id]->stack->top : 0);
         Push(f, &o);
+        enters = true;
         fr->tops = std::move(tops);
         for (size_t i = 0; i < values.size(); i++) copy(values[i].begin(), values[i].end(), Slot(f.params[i]));
         for (size_t i = 0; i < storage.size(); i++) fr->storage[f.with[i]] = storage[i];
         Classes();
+        enters = false;
         Enter(f.body, nullptr);
     }
 
@@ -790,6 +858,7 @@ struct Interpreter {
     // The region that a sink belongs to, to be written to.
     Building &Writes(const SinkRef &sink) {
         auto &b = *fr->sinks[sink.id];
+        Saw(b, LONGER, "it adds to");
         if (b.dropped) Mistake("what it builds has been given up");
         if (b.to && b.to->open != b.nth) Mistake(cat("a region further in builds in ", b.to->name));
         Replaced(b);
@@ -887,6 +956,7 @@ struct Interpreter {
             auto &a = active[i];
             if (a.block->sink != sink) continue;
             auto &b = a.building;
+            Saw(b, SHORTER, "it gives up");
             if (b.dropped) Mistake("it has been given up already");
             for (auto j = i + 1; j < nactive && !(b.kind == OP_BUILD_RESULT && Returns(active[j].op)); j++)
                 if (SameTarget(active[j], a) && !active[j].building.dropped) Mistake("a region in it has taken its place");
@@ -906,6 +976,7 @@ struct Interpreter {
             if (!ret || active[i].op != ret) continue;
             auto r = exchange(active[i].results[num], {});
             if (!r.there) break;
+            if (!(DoesTo(*op, 0) & SHORTER)) Mistake(cat("it gives up a result", UNSAID));
             if (!r.stack) return;
             if (r.end != r.stack->top) Mistake(cat("something lies behind result ", num));
             Lower(*r.stack, r.start, r.base);
@@ -931,6 +1002,7 @@ struct Interpreter {
         Object *to = nullptr;
         if (o.kind == OP_BUILD_INIT) {
             to = fr->storage[get<StorageRef>(o.args[0]).id];
+            Saw(*to, WRITES, "it changes");
             if (to->filled) Mistake(cat(to->name, " has contents already"));
             Instead(*to);
         } else if (o.kind == OP_BUILD_APPEND) {
@@ -940,6 +1012,7 @@ struct Interpreter {
             auto p = Find(o.args[0]);
             auto open = exchange(p.o->assigning, 0);
             to = &Resized(o.args[0]);
+            Saw(*to, WRITES, "it changes");
             Instead(*to);
             Cut(*to, 0);
             to->assigning = open + 1;
@@ -1109,7 +1182,12 @@ struct Interpreter {
             auto e = Element(Elements(o.args[0]), a.round);
             At(e);
             Over(e);
-            if (o.kind == OP_FOR) Set(binders[0], Read(e)); else Set(binders[0], Cell { (uint64_t)e.at, 0, e.o, now });
+            if (o.kind == OP_FOR) {
+                Set(binders[0], Read(e));
+            } else {
+                Saw(*e.o, REFERS, "it refers to");
+                Set(binders[0], Cell { (uint64_t)e.at, 0, e.o, now });
+            }
             if (binders.size() > 1) SetNum(binders[1], (uint64_t)a.round);
         }
         a.round++;
@@ -1129,6 +1207,7 @@ struct Interpreter {
         Undisturbed(b);
         Close(o, b);
         if (o.kind == OP_PRINT) {
+            if (!Flagged(o, 'O')) Mistake(cat("it writes to the output", UNSAID));
             print(b.text += '\n');
             if (b.stack) b.stack->other = nullptr;
             return;
@@ -1142,12 +1221,13 @@ struct Interpreter {
         }
         auto &to = *b.to;
         auto &t = Ty(to.type);
+        fill(begin(went), end(went), &to);
         Replaced(b);
         if (o.kind == OP_BUILD_INIT) {
             to.filled = true;
             if (t.kind == T_FIXED) {
                 if ((int64_t)b.cells.size() != sizes[to.type])
-                    Mistake(cat("it builds ", (int64_t)b.cells.size() / sizes[t.sub], " elements, not ", t.count));
+                    Claimed(cat("it builds ", (int64_t)b.cells.size() / sizes[t.sub], " elements, not ", t.count));
                 Check(to, b.cells);
                 copy(b.cells.begin(), b.cells.end(), Start(to));
                 return;
@@ -1248,6 +1328,7 @@ struct Interpreter {
             case OP_LOCAL: {
                 auto id = get<StorageRef>(o.args[0]).id;
                 fr->storage[id] = Begin(fr->f->storage[id]);
+                Saw(*fr->storage[id], EMPTIES, "it begins");
                 a.locals.push_back(id);
                 break;
             }
@@ -1264,6 +1345,7 @@ struct Interpreter {
             case OP_KEEP_RESULT: {
                 auto &from = *fr->storage[get<StorageRef>(o.args[0]).id];
                 if (!from.stack || !from.filled) Mistake(cat(from.name, " has no contents"));
+                Saw(from, READS | LENGTH, "it gives what is in");
                 auto &to = Returning().results[o.num];
                 to = { {}, from.stack, from.start, from.base, from.stack->top, true };
                 Give(from, true);
@@ -1297,6 +1379,7 @@ struct Interpreter {
                     if (!p.o->stack) p.o->cells.resize(value.size());
                 }
                 auto to = At(p);            // It may be there no more, and come before the roots.
+                Saw(*p.o, WRITES, "it changes");
                 Check(*p.o, value);
                 copy(value.begin(), value.end(), to);
                 break;
@@ -1304,6 +1387,7 @@ struct Interpreter {
             case OP_REF: {
                 auto p = Find(o.args[0]);
                 At(p);
+                Saw(*p.o, REFERS, "it refers to");
                 Set(o.results[0], Cell { (uint64_t)p.at, 0, p.o, now });
                 break;
             }
@@ -1313,8 +1397,9 @@ struct Interpreter {
             case OP_SLICE: {
                 auto v = Elements(o.args[0], true);
                 auto lo = Num(o.args[1]), hi = Num(o.args[2]), limit = Num(o.args[3]);
-                if (lo < 0 || lo > hi || hi > limit) Mistake(cat("it claims that ", lo, " to ", hi, " are bounds up to ", limit));
-                if (hi > v.len) Mistake(cat("there are no elements up to ", hi, ": the length is ", v.len));
+                if (lo < 0 || lo > hi || hi > limit) Claimed(cat("it claims that ", lo, " to ", hi, " are bounds up to ", limit));
+                if (hi > v.len) Claimed(cat("there are no elements up to ", hi, ": the length is ", v.len));
+                Saw(*v.o, REFERS, "it refers to");
                 Set(o.results[0], Cell { (uint64_t)Element(v, lo).at, hi - lo, v.o, v.when });
                 break;
             }
@@ -1344,7 +1429,7 @@ struct Interpreter {
                 if (!Num(o.args[0])) Fail("division by zero");
                 break;
             case OP_CHECK_POP:
-                if (Num(o.args[0]) <= 0) Fail("pop on empty array");
+                if (!Below(o.args[0])) Fail("pop on empty array");
                 break;
             case OP_CHECK_POP_N: {
                 auto k = Num(o.args[0]), n = Below(o.args[1]);
@@ -1355,7 +1440,7 @@ struct Interpreter {
                 if (Num(o.args[0]) < 0) Fail("resize to a negative length");
                 break;
             case OP_CHECK_SHRINK:
-                if (Num(o.args[0]) > Num(o.args[1])) Fail("resize growth requires a fill value");
+                if (auto n = Below(o.args[1]); Num(o.args[0]) > n) Fail("resize growth requires a fill value");
                 break;
             case OP_CHECK_ASSERT:
                 if (!Num(o.args[0])) Fail("assert failed");
@@ -1364,12 +1449,14 @@ struct Interpreter {
                 auto &to = Resized(o.args[0]);
                 Add(to, Read(o.args[1]));
                 auto size = sizes[Ty(to.type).sub];
-                if (!o.results.empty()) Set(o.results[0], Cell { Count(to) - (size_t)size, 0, &to, now });
+                if (o.results.empty()) break;
+                Saw(to, REFERS, "it refers to");
+                Set(o.results[0], Cell { Count(to) - (size_t)size, 0, &to, now });
                 break;
             }
             case OP_POP: {
                 auto &from = Resized(o.args[0]);
-                if (from.added.empty()) Mistake("the array is empty");
+                if (from.added.empty()) Claimed("the array is empty");
                 auto elem = Ty(from.type).sub;
                 auto rest = from.added.size() - 1;
                 if (!o.results.empty()) Set(o.results[0], Read(Spot { &from, (int64_t)rest * sizes[elem], elem, now }));
@@ -1379,7 +1466,7 @@ struct Interpreter {
             case OP_TRUNCATE: {
                 auto &from = Resized(o.args[0]);
                 auto n = Num(o.args[1]);
-                if (n < 0 || n > (int64_t)from.added.size()) Mistake(cat("there is no length ", n, " in ", from.added.size(), " elements"));
+                if (n < 0 || n > (int64_t)from.added.size()) Claimed(cat("there is no length ", n, " in ", from.added.size(), " elements"));
                 Cut(from, (size_t)n);
                 break;
             }
@@ -1408,6 +1495,7 @@ struct Interpreter {
                 break;
             }
             case OP_RENDER: {
+                Saw(*fr->sinks[get<SinkRef>(o.args[0]).id], LONGER, "it adds to");
                 auto &s = fr->sinks[get<SinkRef>(o.args[0]).id]->text;
                 if (auto t = get_if<hir::Text>(&o.args[1])) s += t->s;
                 else if (holds_alternative<Place>(o.args[1])) Text(s, Find(o.args[1]), false);
@@ -1456,7 +1544,7 @@ struct Interpreter {
             case OP_EXIT:
                 throw Stop { { Outcome::ENDED, Num(o.args[0]), "" } };
             case OP_UNREACHABLE:
-                Mistake("it is reached");
+                Claimed("it is reached");
             default:
                 Arithmetic(o);
                 break;

@@ -13,15 +13,16 @@
 //       with exit code 4. The code is 1 as well if `goose` refuses the program, and
 //       2 if the HIR is wrong; both say so on standard error.
 //   goose-ir leads FILE
-//       Says where each reference and slice may lead, a line each (leads.h).
+//       Says where each reference and slice may lead, a line each, and what each function does to
+//       what it is given (leads.h).
 //   goose-ir run [--unchecked] [--leads] [--copied] [--mir] FILE
 //       Runs it, as the program it was made from would run. If something is
 //       wrong with it, it says so on standard error: after `mistake: `, with
 //       exit code 2, whether that shows before it runs or only then. If it has
 //       to give up, it says why after `stopped: `, with exit code 3. With
 //       --unchecked, a use of a variable without a value is only a mistake if it
-//       happens. With --leads, where references lead is compared with what `leads`
-//       says, and not with the roots. With --copied, the last line on standard error
+//       happens. With --leads, where references lead and what functions do is
+//       compared with what `leads` says, and not with the roots. With --copied, the last line on standard error
 //       says how many elements `copy` and `move` have copied, and results that were moved.
 //   goose-ir mir [--types] FILE
 //       Prints it with each function made into MIR that can be (lower.h), and before the
@@ -35,8 +36,10 @@
 //   goose-ir functions FILE
 //       The functions of a .goose program, a line each, and after `not covered: ` why
 //       one is not made into HIR.
-//   goose-ir ops
-//       The name of every operation, one a line.
+//   goose-ir ops [--all]
+//       The name of every operation, one a line; with --all, what the table of operations says of each.
+//
+// For the test of that table (test/does.py), --table CHANGE makes it say something else (does.h).
 //
 // A FILE that ends in .goose is a program, which is made into HIR first, with
 // --debug as in a debug build. --stdlib DIR says where the standard library is,
@@ -69,7 +72,7 @@
 using namespace goose;
 
 static int Usage() {
-    fputs("usage: goose-ir print [--types] FILE\n       goose-ir mir [--types] FILE\n       goose-ir verify [--mir] FILE\n       goose-ir check FILE\n       goose-ir leads FILE\n       goose-ir run [--unchecked] [--leads] [--copied] [--mir | --some N] FILE\n       goose-ir c [--standalone] FILE\n       goose-ir functions FILE\n       goose-ir ops\n"
+    fputs("usage: goose-ir print [--types] FILE\n       goose-ir mir [--types] FILE\n       goose-ir verify [--mir] FILE\n       goose-ir check FILE\n       goose-ir leads FILE\n       goose-ir run [--unchecked] [--leads] [--copied] [--mir | --some N] FILE\n       goose-ir c [--standalone] FILE\n       goose-ir functions FILE\n       goose-ir ops [--all]\n"
           "FILE is HIR, or a .goose program, which takes [--debug] [--functions] [--stdlib DIR]\n", stderr);
     return 2;
 }
@@ -153,7 +156,7 @@ static int Tell(const hir::Module &m, const vector<hir::Problem> &problems) {
 
 static int Main(int argc, char **argv) {
     string command, path, stdlib;
-    auto types = false, debug = false, unchecked = false, leads = false, copied = false, functions = false, mir = false, standalone = false;
+    auto types = false, debug = false, unchecked = false, leads = false, copied = false, functions = false, mir = false, standalone = false, table = false;
     [[maybe_unused]] auto checkers = false;
     uint32_t some = 0;
     for (int i = 1; i < argc; i++) {
@@ -167,19 +170,26 @@ static int Main(int argc, char **argv) {
         else if (arg == "--leads") leads = true;
         else if (arg == "--copied") copied = true;
         else if (arg == "--mir") mir = true;
+        else if (arg == "--all") table = true;
         else if (arg == "--standalone") standalone = true;
         else if (arg == "--some" && i + 1 < argc) mir = (some = (uint32_t)atoi(argv[++i])) != 0;
         else if (arg == "--functions") functions = true;
+        else if (arg == "--table" && i + 1 < argc) { if (!hir::TheTable().Change(argv[++i])) return Usage(); }
         else if (arg == "--stdlib" && i + 1 < argc) stdlib = argv[++i];
         else if (command.empty()) command = arg;
         else if (path.empty()) path = arg;
         else return Usage();
     }
     auto goose = path.ends_with(".goose");
-    if ((types && command != "print" && command != "mir") || ((unchecked || leads || copied) && command != "run") || (mir && (leads || (command != "run" && command != "verify"))) || (standalone && command != "c") || (!goose && (debug || functions || !stdlib.empty() || command == "functions"))) return Usage();
+    if ((types && command != "print" && command != "mir") || ((unchecked || leads || copied) && command != "run") || (mir && (leads || (command != "run" && command != "verify"))) || (standalone && command != "c") || (table && command != "ops") || (!goose && (debug || functions || !stdlib.empty() || command == "functions"))) return Usage();
     if (command == "ops" && path.empty()) {
         string names;
-        for (int i = 0; i < hir::OP_COUNT_; i++) Append(names, hir::Info((hir::OpKind)i).name, "\n");
+        for (int i = 0; i < hir::OP_COUNT_; i++) {
+            auto &info = hir::Info((hir::OpKind)i);
+            Append(names, info.name);
+            if (table) Append(names, "|", info.args, "|", info.flags, "|", info.does, "|", info.routes);
+            names += "\n";
+        }
         return WriteOut(names) ? 0 : 1;
     }
     if (path.empty() || (command != "print" && command != "mir" && command != "c" && command != "verify" && command != "check" && command != "leads" && command != "run" && command != "functions")) return Usage();

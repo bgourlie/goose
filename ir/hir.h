@@ -81,7 +81,7 @@ using Operand = variant<Val, Place, StorageRef, SinkRef, Text>;
 // ---- Operations -------------------------------------------------------------
 
 // Every operation: its kind, its name in the text form, its operands, its
-// results and its flags.
+// results, its flags, what it does to storage and where references go.
 //
 // Operands, a letter each:
 //   v  a value or immediate          @  storage, whole
@@ -93,88 +93,107 @@ using Operand = variant<Val, Place, StorageRef, SinkRef, Text>;
 // Results: 0 none, 1 one, ? none or one, * as many as a callee or nothing.
 // Flags: R has a region which is written to through a sink, S has a syntax of
 // its own in the text form, E ends its block, H is only in HIR, M only in MIR.
+// A can end the program with a message, I can if its integers are signed, V if
+// the new type lacks some of the numbers. T claims something that it does not
+// test, so it may not run before what makes that true. O writes to the output.
+//
+// What it does, some letters for each operand but N and T, with a blank between
+// them. They are about the storage that a place ends in, that a slice or reference
+// leads into, or that a sink builds. does.h is what answers.
+//   .  nothing                       r  what is in it is read
+//   n  how long it is, is read       R  both, and that of all that leads on from there
+//   w  what is in it changes         0  it has no contents any more
+//   +  it may get longer, at its end -  it may get shorter, if only for a while
+// Only what writes all of it and needs nothing of it has w alone.
+//
+// Where references go, from and to with a > between them. From: 1 the value that
+// the operand of this number is, &0 the place that it is, *0 what is in that,
+// [0 its elements, *[0 what is in those, t text. To: % the result, or the first
+// that a round of a loop is entered with, or the place or sink of this number.
+// What a region, a call, a `return`, a `keep result`, a `produce` and a `break` bring
+// somewhere is not said here, but by who follows them.
 #define GOOSE_HIR_OPS(X) \
     /* Storage and memory. */ \
-    X(LOCAL,         "local",          "@",     '0', "S") \
-    X(TAKE,          "take",           "N@",    '0', "M") \
-    X(TAKE_RESULT,   "take result",    "N@",    '0', "M") \
-    X(GIVE,          "give",           "@",     '0', "M") \
-    X(KEEP_RESULT,   "keep result",    "N@",    '0', "M") \
-    X(LOAD,          "load",           "p",     '1', "") \
-    X(STORE,         "store",          "pv",    '0', "") \
-    X(REF,           "ref",            "p",     '1', "") \
-    X(LEN,           "len",            "a",     '1', "") \
-    X(SLICE,         "slice",          "avvv",  '1', "") \
-    X(TEXT,          "text",           "t",     '1', "") \
+    X(LOCAL,         "local",          "@",     '0', "S",    "0",        "") \
+    X(TAKE,          "take",           "N@",    '0', "M",    "0",        "") \
+    X(TAKE_RESULT,   "take result",    "N@",    '0', "M",    "0",        "") \
+    X(GIVE,          "give",           "@",     '0', "M",    "0",        "") \
+    X(KEEP_RESULT,   "keep result",    "N@",    '0', "M",    "rn0",      "") \
+    X(LOAD,          "load",           "p",     '1', "",     "r",        "*0>%") \
+    X(STORE,         "store",          "pv",    '0', "",     "w .",      "1>0") \
+    X(REF,           "ref",            "p",     '1', "",     ".",        "&0>%") \
+    X(LEN,           "len",            "a",     '1', "",     "n",        "") \
+    X(SLICE,         "slice",          "avvv",  '1', "T",    "n . . .",  "[0>%") \
+    X(TEXT,          "text",           "t",     '1', "",     ".",        "t>%") \
     /* Integers and booleans. */ \
-    X(ADD,           "add",            "vv",    '1', "") \
-    X(SUB,           "sub",            "vv",    '1', "") \
-    X(MUL,           "mul",            "vv",    '1', "") \
-    X(DIV,           "div",            "vv",    '1', "") \
-    X(MOD,           "mod",            "vv",    '1', "") \
-    X(AND,           "and",            "vv",    '1', "") \
-    X(OR,            "or",             "vv",    '1', "") \
-    X(XOR,           "xor",            "vv",    '1', "") \
-    X(SHL,           "shl",            "vv",    '1', "") \
-    X(SHR,           "shr",            "vv",    '1', "") \
-    X(NEG,           "neg",            "v",     '1', "") \
-    X(INV,           "inv",            "v",     '1', "") \
-    X(NOT,           "not",            "v",     '1', "") \
-    X(EQ,            "eq",             "vv",    '1', "") \
-    X(NE,            "ne",             "vv",    '1', "") \
-    X(LT,            "lt",             "vv",    '1', "") \
-    X(LE,            "le",             "vv",    '1', "") \
-    X(GT,            "gt",             "vv",    '1', "") \
-    X(GE,            "ge",             "vv",    '1', "") \
-    X(CONV,          "conv",           "Tv",    '1', "") \
-    X(WRAP,          "wrap",           "Tv",    '1', "") \
+    X(ADD,           "add",            "vv",    '1', "I",    ". .",      "") \
+    X(SUB,           "sub",            "vv",    '1', "I",    ". .",      "") \
+    X(MUL,           "mul",            "vv",    '1', "I",    ". .",      "") \
+    X(DIV,           "div",            "vv",    '1', "IT",   ". .",      "") \
+    X(MOD,           "mod",            "vv",    '1', "T",    ". .",      "") \
+    X(AND,           "and",            "vv",    '1', "",     ". .",      "") \
+    X(OR,            "or",             "vv",    '1', "",     ". .",      "") \
+    X(XOR,           "xor",            "vv",    '1', "",     ". .",      "") \
+    X(SHL,           "shl",            "vv",    '1', "",     ". .",      "") \
+    X(SHR,           "shr",            "vv",    '1', "",     ". .",      "") \
+    X(NEG,           "neg",            "v",     '1', "I",    ".",        "") \
+    X(INV,           "inv",            "v",     '1', "",     ".",        "") \
+    X(NOT,           "not",            "v",     '1', "",     ".",        "") \
+    X(EQ,            "eq",             "vv",    '1', "",     ". .",      "") \
+    X(NE,            "ne",             "vv",    '1', "",     ". .",      "") \
+    X(LT,            "lt",             "vv",    '1', "",     ". .",      "") \
+    X(LE,            "le",             "vv",    '1', "",     ". .",      "") \
+    X(GT,            "gt",             "vv",    '1', "",     ". .",      "") \
+    X(GE,            "ge",             "vv",    '1', "",     ". .",      "") \
+    X(CONV,          "conv",           "Tv",    '1', "V",    ".",        "") \
+    X(WRAP,          "wrap",           "Tv",    '1', "",     ".",        "") \
     /* Checks: each aborts, or does nothing. */ \
-    X(CHECK_BOUNDS,  "check.bounds",   "vv",    '0', "") \
-    X(CHECK_SLICE,   "check.slice",    "vvv",   '0', "") \
-    X(CHECK_DIVISOR, "check.divisor",  "v",     '0', "") \
-    X(CHECK_POP,     "check.pop",      "v",     '0', "") \
-    X(CHECK_POP_N,   "check.pop_n",    "vv",    '0', "") \
-    X(CHECK_RESIZE,  "check.resize",   "v",     '0', "") \
-    X(CHECK_SHRINK,  "check.shrink",   "vv",    '0', "") \
-    X(CHECK_ASSERT,  "check.assert",   "v",     '0', "") \
+    X(CHECK_BOUNDS,  "check.bounds",   "vv",    '0', "AT",   ". .",      "") \
+    X(CHECK_SLICE,   "check.slice",    "vvv",   '0', "AT",   ". . .",    "") \
+    X(CHECK_DIVISOR, "check.divisor",  "v",     '0', "A",    ".",        "") \
+    X(CHECK_POP,     "check.pop",      "v",     '0', "AT",   ".",        "") \
+    X(CHECK_POP_N,   "check.pop_n",    "vv",    '0', "AT",   ". .",      "") \
+    X(CHECK_RESIZE,  "check.resize",   "v",     '0', "A",    ".",        "") \
+    X(CHECK_SHRINK,  "check.shrink",   "vv",    '0', "AT",   ". .",      "") \
+    X(CHECK_ASSERT,  "check.assert",   "v",     '0', "A",    ".",        "") \
     /* Arrays that grow. */ \
-    X(PUSH,          "push",           "pv",    '?', "") \
-    X(POP,           "pop",            "p",     '?', "") \
-    X(TRUNCATE,      "truncate",       "pv",    '0', "") \
+    X(PUSH,          "push",           "pv",    '?', "",     "+ .",      "1>0 &0>%") \
+    X(POP,           "pop",            "p",     '?', "T",    "r-",       "*0>%") \
+    X(TRUNCATE,      "truncate",       "pv",    '0', "T",    "- .",      "") \
     /* Building what is too large, or too long, to be a value. */ \
-    X(BUILD_INIT,    "build init",     "@",     '0', "R") \
-    X(BUILD_ASSIGN,  "build assign",   "p",     '0', "R") \
-    X(BUILD_APPEND,  "build append",   "p",     '0', "R") \
-    X(BUILD_RESULT,  "build result",   "N",     '0', "R") \
-    X(WRITE,         "write",          "$v",    '0', "") \
-    X(COPY,          "copy",           "$a",    '0', "") \
-    X(MOVE,          "move",           "$p",    '0', "H") \
-    X(DROP,          "drop",           "$",     '0', "M") \
-    X(ASIDE,         "aside",          "N",     '0', "M") \
-    X(PRINT,         "print",          "",      '0', "R") \
-    X(RENDER,        "render",         "$x",    '0', "") \
+    X(BUILD_INIT,    "build init",     "@",     '0', "R",    "w+",       "") \
+    X(BUILD_ASSIGN,  "build assign",   "p",     '0', "R",    "w+-",      "") \
+    X(BUILD_APPEND,  "build append",   "p",     '0', "R",    "+",        "") \
+    X(BUILD_RESULT,  "build result",   "N",     '0', "R",    "",         "") \
+    X(WRITE,         "write",          "$v",    '0', "",     "+ .",      "1>0") \
+    X(COPY,          "copy",           "$a",    '0', "",     "+ rn",     "*[1>0") \
+    X(MOVE,          "move",           "$p",    '0', "H",    "+ rn",     "*[1>0") \
+    X(DROP,          "drop",           "$",     '0', "M",    "-",        "") \
+    X(ASIDE,         "aside",          "N",     '0', "M",    "",         "") \
+    X(PRINT,         "print",          "",      '0', "RO",   "",         "") \
+    X(RENDER,        "render",         "$x",    '0', "",     "+ R",      "") \
     /* Control. */ \
-    X(CALL,          "call",           "",      '*', "S") \
-    X(IF,            "if",             "v",     '?', "S") \
-    X(SCOPE,         "scope",          "",      '0', "S") \
-    X(BLOCK,         "block",          "",      '?', "S") \
-    X(LOOP,          "loop",           "",      '?', "S") \
-    X(FOR,           "for",            "a",     '0', "S") \
-    X(FOR_REF,       "for ref",        "a",     '0', "S") \
-    X(COUNT,         "count",          "vv",    '0', "S") \
-    X(DEFER,         "defer",          "",      '0', "SH") \
-    X(PRODUCE,       "produce",        "",      '0', "SE") \
-    X(BREAK,         "break",          "",      '0', "SE") \
-    X(CONTINUE,      "continue",       "",      '0', "SE") \
-    X(RETURN,        "return",         "",      '0', "SE") \
-    X(RETURN_FROM,   "return from",    "",      '0', "SE") \
-    X(LEAVE,         "leave",          "",      '0', "ME") \
-    X(ABORT,         "abort",          "s",     '0', "E") \
-    X(EXIT,          "exit",           "v",     '0', "E") \
-    X(UNREACHABLE,   "unreachable",    "",      '0', "E")
+    X(CALL,          "call",           "",      '*', "S",    "",         "") \
+    X(IF,            "if",             "v",     '?', "S",    ".",        "") \
+    X(SCOPE,         "scope",          "",      '0', "S",    "",         "") \
+    X(BLOCK,         "block",          "",      '?', "S",    "",         "") \
+    X(LOOP,          "loop",           "",      '?', "S",    "",         "") \
+    X(FOR,           "for",            "a",     '0', "S",    "rn",       "*[0>%") \
+    X(FOR_REF,       "for ref",        "a",     '0', "S",    "n",        "[0>%") \
+    X(COUNT,         "count",          "vv",    '0', "S",    ". .",      "") \
+    X(DEFER,         "defer",          "",      '0', "SH",   "",         "") \
+    X(PRODUCE,       "produce",        "",      '0', "SE",   "",         "") \
+    X(BREAK,         "break",          "",      '0', "SE",   "",         "") \
+    X(CONTINUE,      "continue",       "",      '0', "SE",   "",         "") \
+    X(RETURN,        "return",         "",      '0', "SE",   "",         "") \
+    X(RETURN_FROM,   "return from",    "",      '0', "SE",   "",         "") \
+    X(LEAVE,         "leave",          "",      '0', "ME",   "",         "") \
+    X(ABORT,         "abort",          "s",     '0', "EA",   "r",        "") \
+    X(EXIT,          "exit",           "v",     '0', "E",    ".",        "") \
+    X(UNREACHABLE,   "unreachable",    "",      '0', "ET",   "",         "")
 
 enum OpKind : uint8_t {
-#define X(kind, name, args, results, flags) OP_##kind,
+#define X(kind, name, args, results, flags, does, routes) OP_##kind,
     GOOSE_HIR_OPS(X)
 #undef X
     OP_COUNT_
@@ -183,18 +202,20 @@ enum OpKind : uint8_t {
 struct OpInfo {
     const char *name, *args;
     char results;
-    const char *flags;
+    const char *flags, *does, *routes;
     bool Has(char flag) const { return strchr(flags, flag) != nullptr; }
 };
 
 inline const OpInfo &Info(OpKind kind) {
     static const OpInfo infos[] = {
-#define X(kind, name, args, results, flags) { name, args, results, flags },
+#define X(kind, name, args, results, flags, does, routes) { name, args, results, flags, does, routes },
         GOOSE_HIR_OPS(X)
 #undef X
     };
     return infos[kind];
 }
+
+template<typename T, typename U> bool InRange(const T &table, U id) { return id >= 0 && (size_t)id < table.size(); }
 
 struct Op;
 

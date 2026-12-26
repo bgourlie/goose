@@ -7,7 +7,7 @@ results, captured variables and what is handed over, in loops, in defers and on 
 ways out, and the same storage goes by several names. A reference never outlives what it
 leads to, all indices are in range, and each program ends by itself. But what it leads to
 may have been removed from an array, which is a mistake that a few of them end with. What does not occur:
-text, printing, `scope`, a region in another of the same array or in the one of a return,
+text, `scope`, a region in another of the same array or in the one of a return,
 and `return from` a function that is further out than the next. A `defer` calls only
 functions in which there is none, nor in what they call.
 """
@@ -214,7 +214,7 @@ class Program:
     # ---- Statements ----
 
     def statement(self):
-        kinds = [self.declare] * 3 + [self.store] * 6 + [self.fetch] * 3 + [self.push] * 2 + [self.pop, self.build, self.build]
+        kinds = [self.declare] * 3 + [self.store] * 6 + [self.fetch] * 3 + [self.show] * 2 + [self.push] * 2 + [self.pop, self.build, self.build]
         if self.depth < 5:
             kinds += [self.when, self.when, self.choose, self.loop, self.loop, self.walk, self.walk, self.named] + [self.call] * 5
             kinds += [self.defer] * (not self.deferred)
@@ -232,6 +232,14 @@ class Program:
         v = self.value(t, self.depth)
         if v and self.r.random() < 0.5 and v[0] == "%" and t[-1] == "&" and within(t) == INT:
             self.add(f"%{self.new('v')} = load {v}.*")
+
+    def show(self):
+        """What one of them is and leads to, or a few, in one line."""
+        shown = [f"%{v[0]}" for v in self.values[-6:]] + [f"@{v[0]}" for v in self.vars[-6:] if "@" + v[0] not in self.building]
+        shown = self.r.sample(shown, min(len(shown), self.r.randint(1, 2)))
+        if shown:
+            s = self.new("s")
+            self.add(f"print as ${s} {{ {' '.join(f'render ${s}, {v}' for v in shown)} }}")
 
     def store(self):
         """Into any place: what it leads to has to last as long as the storage may."""

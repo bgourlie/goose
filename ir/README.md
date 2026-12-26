@@ -8,7 +8,8 @@ open.
 
 | File | |
 |---|---|
-| [hir.h](hir.h) | the data structures, and the table of operations |
+| [hir.h](hir.h) | the data structures, and [the table of operations](#what-operations-do) |
+| [does.h](does.h) | answers what an operation does, by that table |
 | [hir_text.h](hir_text.h) | the text form: printer and reader |
 | [flow.h](flow.h) | goes through a function the way it runs, for the verifier and the two analyses |
 | [verify.h](verify.h) | the verifier: whether a module is what this file says |
@@ -45,6 +46,7 @@ build/ir/goose-ir functions ir/test/single/parts.goose         # which of its fu
 build/ir/goose-ir print --functions ir/test/single/parts.goose # each of these by itself
 python ir/test/run.py --goose-ir build/ir/goose-ir
 python ir/test/functions.py --goose-ir build/ir/goose-ir
+python ir/test/does.py --goose-ir build/ir/goose-ir
 python ir/test/assigned.py --goose-ir build/ir/goose-ir-past
 python ir/test/leads.py --goose-ir build/ir/goose-ir
 python ir/test/compare.py --goose-ir build/ir/goose-ir --goose build/goose    # every test, both ways
@@ -81,6 +83,7 @@ A test goes where it fits first:
 | [runs.py](test/runs.py) | small HIR programs, with what they do |
 | [places.py](test/places.py) | Goose functions that return arrays by their names, with what MIR has to do with those, and how many elements are copied |
 | [wrong.py](test/wrong.py) | HIR that the verifier has to refuse, or to accept |
+| [does.py](test/does.py) | leaves out one thing in [the table of operations](#what-operations-do) at a time, which the interpreter has to notice in one of the HIR programs here |
 | [assigned.py](test/assigned.py) | programs that use variables without a value, with what the checker and [the analysis](#variables-without-a-value) have to say. It also takes the compiler's own tests of that, those in [unassigned.txt](test/unassigned.txt) at least, and random programs from [unassigned.py](test/unassigned.py) |
 | [leads.py](test/leads.py) | programs with the places that [their references may lead to](#where-references-lead). It also runs those of `failures.py`, `WRONG`, `runs.py`, `goose/`, `programs/` and `covered.txt`, and random programs from [leading.py](test/leading.py), to see that no reference leads elsewhere |
 | `programs/*.hir` | longer HIR programs written by hand, with what they print in `.out`, and most as a `.goose` that does the same. Every operation that `goose-ir ops` lists has to occur in them |
@@ -368,6 +371,59 @@ storage: it leads to where what the loop goes over does.
 
 `P` is a place, and `%x` a value or an immediate. `A` is a place that holds an
 array, or a slice value: a slice in storage is loaded first.
+
+### What operations do
+
+The table of operations in [hir.h](hir.h) says of each what it does to storage, and where references go.
+Who has to know that of any operation asks [does.h](does.h): the verifier, both analyses, the lowering to MIR, and what
+the C is printed from. What only one operation has is still where that one is dealt with. `goose-ir ops --all` prints it, a line for each: its name, its operands, its flags, what it does, and
+where references go.
+
+```
+pop|p|T|r-|*0>%
+copy|$a||+ rn|*[1>0
+```
+
+`pop` reads its operand 0 and may make it shorter, and a reference that was in it is in the result then. It claims
+something without a test: that the array is not empty. `copy` makes what its sink builds longer. It reads its
+operand 1 and that array's length, and the references in its elements go to where the sink builds.
+
+| To an operand | |
+|---|---|
+| `r` | What is in it is read. |
+| `n` | How long it is, is read. |
+| `R` | Both, and that of all that leads on from there. |
+| `w` | What is in it changes. If this stands alone, all of it is written, and nothing of it has to be there. |
+| `+` `-` | It may get longer, at its end, or shorter, if only for a while. |
+| `0` | It has no contents any more. |
+| `a` | A new reference leads into it. The table does not say this: it follows from where references go. |
+
+This is about the storage that a place ends in, that a slice or a reference leads into, or that a sink builds. Some
+of it goes without saying: on the way to a place, each reference and slice in storage is read, and so is the length of each
+array that grows. The length of a slice is a part of it, and no array's. What changes an array at its end, `+` or `-`, goes by its
+length, too, and that has no letter of its own. What an operation does by its blocks, those say. A
+region does what it does from its beginning to its end, and a loop in each round. An exit in HIR also does what
+is in the defers that it runs, gives up what is being built in the blocks that it leaves, and ends their storage. A call can do anything to what it is handed;
+[`leads`](#where-references-lead) says what it really does.
+
+| From | Goes |
+|---|---|
+| `1` | the value that operand 1 is |
+| `&0` | the place that it is |
+| `*0` | what is in that place |
+| `[0` | the elements that it has |
+| `*[0` | what is in those |
+| `t` | text |
+
+After the `>` is where it goes: `%` for the result, or for what a round of a loop gets, or the number of the place
+or sink.
+
+The interpreter compares what it does to storage with this, in every run, and what an operation claims, writes to the
+output or ends. If the table does not say it, that is a mistake, `… which the table does not say`. Where references go
+is only compared by [`run --leads`](#where-references-lead). So a new operation has to run with that to show that
+it is described. The interpreter cannot see that the table says more than what happens. That keeps a pass from doing something, or
+makes the verifier refuse what is right: it takes an operation that has `w` alone for a first store, and wants a position where the table
+says that the program can end. Nor is it asked of the table that there can be no more room, for a call, an array or a line of text.
 
 ### Storage and memory
 
@@ -704,6 +760,12 @@ together. Of any others it never is, as long as the storage is there. Storage th
 function's own is never one of the caller's, nor that of another call of the same function.
 All this is not said of `text`, which stands for any of it.
 
+`does rw to *%p` says what is done to one of these places after the function began, by it or
+by what it calls, also if it never returns. The letters are those of [the
+table](#what-operations-do). What is not said, is not done by way of that name. So of two names that may be the
+same storage, what is said of either can be done to it. `a` is for references that are made here: where one that the
+function was handed is kept, there is no line for.
+
 An array is one place: which element is meant is not told apart. What a reference leads to
 after its storage has ended is not said. Nor is there a line for what an operation reads by
 way of an operand that is a reference or slice itself: a slice that is copied or compared,
@@ -712,8 +774,10 @@ which has a line where it is made, and what `render` finds by way of references.
 `run --leads` runs a program and compares it with these answers, and not with the roots:
 each reference that a function is given or an operation gives, each place that is found, the
 elements that a loop goes over, what is in all storage after a reference was written or a
-call has ended, and which of a function's names are the same storage.
-If something is not among the answers, that is a mistake, `… which was not found`.
+call has ended, which of a function's names are the same storage, and what is done to it by the
+eight calls that are the innermost then.
+If something is not among the answers, that is a mistake, `… which was not found`, or `… which was not found for` a
+function if it is about what that does.
 
 ## MIR
 

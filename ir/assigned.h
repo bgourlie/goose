@@ -79,14 +79,14 @@ struct Assignments : FlowWalk<uint8_t> {
     }
 
     void Does(const Op &o) override {
-        auto place = o.kind == OP_STORE ? &get<Place>(o.args[0]) : nullptr;
-        auto whole = place && !place->onvalue && place->steps.empty();
+        const Place *whole = nullptr;
         for (auto &a : o.args)
-            if (auto p = get_if<Place>(&a); p && !p->onvalue && !whole) Note(o, p->base, InParts(o, *p) ? M_PART : M_USE);
+            if (auto p = get_if<Place>(&a); p && !p->onvalue) {
+                if (Defines(o, *p)) whole = p;
+                else Note(o, p->base, InParts(o, *p) ? M_PART : M_USE);
+            }
+        if (whole) Assign(o, whole->base);
         switch (o.kind) {
-            case OP_STORE:
-                if (whole) Assign(o, place->base);
-                break;
             case OP_LOCAL:
                 at.has[get<StorageRef>(o.args[0]).id] = A_NO;
                 break;

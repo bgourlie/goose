@@ -58,15 +58,15 @@ struct InPlace {
                 if (auto v = get_if<Val>(&o.args[i]); v && !v->Immediate()) uses[v->id]++;
                 if (auto s = get_if<StorageRef>(&o.args[i])) {
                     if (o.kind == OP_CALL) hidden[s->id] = true;        // A function in this one has it, too.
-                    if (o.kind == OP_BUILD_INIT) written[s->id] = true;
+                    if (DoesTo(o, i) & WRITES) written[s->id] = true;
                 }
                 auto p = get_if<Place>(&o.args[i]);
                 if (!p) continue;
                 if (p->onvalue) uses[p->base]++;
                 for (auto &s : p->steps) if (s.kind == S_INDEX && !s.index.Immediate()) uses[s.index.id]++;
                 if (p->onvalue) continue;
-                if (o.kind == OP_REF || o.kind == OP_SLICE || o.kind == OP_FOR_REF) hidden[p->base] = true;
-                if (o.kind == OP_STORE) written[p->base] = written[p->base] || !holds.count(&o);
+                if (DoesTo(o, i) & REFERS) hidden[p->base] = true;
+                if (DoesTo(o, i) & WRITES) written[p->base] = written[p->base] || !holds.count(&o);
             }
             for (auto &inner : o.blocks) Count(inner);
         }
@@ -83,19 +83,6 @@ struct InPlace {
             if (n == (ptrdiff_t)f.params.size() || p.onvalue || !p.steps.empty() || get<StorageRef>(ops[i - 1].args[0]).id != p.base) continue;
             param[p.base] = (int)n;
             holds.insert(&ops[i]);
-        }
-    }
-
-    // Whether nothing can change while this is done. (Not all of these are found between a load and its use so far.)
-    static bool Quiet(const Op &o) {
-        switch (o.kind) {
-            case OP_LOCAL: case OP_LOAD: case OP_REF: case OP_LEN: case OP_SLICE: case OP_TEXT:
-            case OP_CHECK_BOUNDS: case OP_CHECK_SLICE: case OP_CHECK_POP: case OP_CHECK_POP_N: case OP_CHECK_RESIZE: case OP_CHECK_SHRINK:
-            case OP_CHECK_DIVISOR: case OP_CHECK_ASSERT:
-            case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: case OP_MOD: case OP_AND: case OP_OR: case OP_XOR: case OP_SHL: case OP_SHR:
-            case OP_NEG: case OP_INV: case OP_NOT: case OP_EQ: case OP_NE: case OP_LT: case OP_LE: case OP_GT: case OP_GE: case OP_CONV: case OP_WRAP:
-                return true;
-            default: return false;
         }
     }
 

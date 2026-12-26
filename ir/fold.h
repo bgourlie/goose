@@ -40,7 +40,7 @@ struct Folds {
         switch (o.kind) {
             // A `return` stores its results one by one, but the caller has new variables for them.
             case OP_STORE: case OP_WRITE: case OP_PUSH: case OP_CALL: case OP_IF: case OP_RETURN: return true;
-            default: return InPlace::Quiet(o);
+            default: return Quiet(o);
         }
     }
 
@@ -75,7 +75,7 @@ struct Folds {
             auto n = Times(b.ops[i], o.results[0]);
             if (n && !ReadsFirst(b.ops[i])) return false;
             left -= n;
-            if (left && !InPlace::Quiet(b.ops[i])) return false;
+            if (left && !Quiet(b.ops[i])) return false;
         }
         return !left;
     }

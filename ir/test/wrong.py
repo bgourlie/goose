@@ -201,6 +201,8 @@ FLOW = [
     # Storage.
     ("scope { local @a: i64 store @a, 1:i64 } %v = load @a return", "%v = load @a", "there is no @a here"),
     ("local @a: i64 %v = load @a return", "%v = load @a", "@a has no contents yet"),
+    ("local @a: i64[>..] build assign @a as $a { write $a, 1:i64 } return", "build assign @a as $a", "@a has no contents yet"),
+    ("local @a: i64[>..] build append @a as $a { write $a, 1:i64 } return", "build append @a as $a", "@a has no contents yet"),
     ("local @a: i64 %v = ref @a return", "%v = ref @a", "@a has no contents yet"),
     ("local @a: i64 if true { store @a, 1:i64 } %v = load @a return", "%v = load @a",
      "@a has contents only on some of the ways here"),

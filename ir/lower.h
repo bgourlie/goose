@@ -210,8 +210,11 @@ private:
             auto p = o.args.empty() ? nullptr : get_if<Place>(&o.args[0]);
             auto known = p && (p->onvalue ? own[p->base] && p->steps.size() == 1
                                           : Own(p->base) && none_of(p->steps.begin(), p->steps.end(), [](auto &s) { return s.kind == S_DEREF; }));
-            if (known && (o.kind == OP_REF || o.kind == OP_SLICE)) own[o.results[0]] = true;
-            if (known && o.kind == OP_FOR_REF) own[o.blocks[0].binders[0]] = true;
+            for (auto &r : Routes(o)) {
+                if (!known || r.arg || r.to != Route::RESULT || (r.from != Route::PLACE && r.from != Route::ELEMENTS)) continue;
+                if (!o.results.empty()) own[o.results[0]] = true;
+                else if (!o.blocks.empty()) own[o.blocks[0].binders[0]] = true;
+            }
             for (auto &inner : o.blocks) FindOwn(inner);
         }
     }
@@ -238,22 +241,16 @@ private:
     // Whether an operation may change the length of an array that is not the function's own.
     // `longer`: only if that gets more.
     bool Changes(const Op &o, bool longer) const {
-        switch (o.kind) {
-            case OP_POP: case OP_TRUNCATE:
-                if (longer) break;
-                [[fallthrough]];
-            case OP_PUSH: case OP_BUILD_APPEND: case OP_BUILD_ASSIGN: {
-                if (longer && o.kind == OP_BUILD_ASSIGN && o.blocks[0].ops.empty()) break;
-                auto &p = get<Place>(o.args[0]);
-                if (p.onvalue ? p.steps.size() > 1 || !own[p.base] : !p.steps.empty() || !Own(p.base)) return true;
-                break;
+        if (o.kind == OP_CALL) {
+            if (any_of(o.args.begin(), o.args.end(), [&](auto &a) { return Foreign(a); })) return true;
+        } else if (!o.args.empty() && DoesTo(o, 0) & (longer ? LONGER : LONGER | SHORTER)) {
+            if (auto p = get_if<Place>(&o.args[0])) {
+                // What is given nothing only gets shorter.
+                auto less = longer && o.kind == OP_BUILD_ASSIGN && o.blocks[0].ops.empty();
+                if (!less && (p->onvalue ? p->steps.size() > 1 || !own[p->base] : !p->steps.empty() || !Own(p->base))) return true;
+            } else if (auto l = get_if<StorageRef>(&o.args[0]); l && !Own(l->id)) {
+                return true;    // A break can bring a result what it begins with.
             }
-            // A break can bring a result what it begins with.
-            case OP_BUILD_INIT: if (!Own(get<StorageRef>(o.args[0]).id)) return true; break;
-            case OP_CALL:
-                if (any_of(o.args.begin(), o.args.end(), [&](auto &a) { return Foreign(a); })) return true;
-                break;
-            default: break;
         }
         for (auto &b : o.blocks) if (Changes(b, longer)) return true;
         return false;

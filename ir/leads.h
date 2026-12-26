@@ -11,6 +11,8 @@
 // An array is one thing here: which element a reference is in, or leads to, is not
 // told apart.
 //
+// It also says what each function, with all that it calls, does to each thing that it is given.
+//
 // Watcher runs a program, and compares.
 #pragma once
 
@@ -57,6 +59,7 @@ struct LeadsTo : FlowWalk<Places> {
         map<int, State> exits;
         set<int> callers;
         bool called = false;
+        vector<uint8_t> does;           // What is done to storage by way of each name, here and in what this calls.
 
         // The answers, whichever way the function goes.
         vector<Places> values;          // Of each value, where it may lead.
@@ -78,13 +81,7 @@ struct LeadsTo : FlowWalk<Places> {
 
     using FlowWalk::FlowWalk;
 
-    // How many references there are one behind the other. A value that a pass has left
-    // behind may have any type.
-    int Depth(TypeId t) const {
-        auto n = 0;
-        for (; InRange(m.types, t); t = m.types[t].sub) n += m.types[t].kind == T_REF || m.types[t].kind == T_SLICE;
-        return n;
-    }
+    int Depth(TypeId t) const { return hir::Depth(m, t); }
 
     void Find() {
         known.resize(m.functions.size());
@@ -119,6 +116,7 @@ struct LeadsTo : FlowWalk<Places> {
             of.reached.resize(g.nextop);
             of.over.resize(g.nextop);
             of.holds.resize(g.nextop);
+            of.does.resize(of.names.size());
         }
         if (auto main = m.FindFunction("main"); main >= 0) todo.insert(main);
         while (!todo.empty()) {
@@ -143,7 +141,9 @@ struct LeadsTo : FlowWalk<Places> {
             auto p = g.params[name.param];
             has[k->slots[p]] = k->values[p] = { { (int)n } };
         }
+        auto before = k->does;
         Run(g, std::move(has));
+        if (k->does != before) todo.insert(k->callers.begin(), k->callers.end());
     }
 
     // ---- What is so at a point ----
@@ -183,12 +183,49 @@ struct LeadsTo : FlowWalk<Places> {
 
     bool Refers(const Operand &o) const { auto &v = get<Val>(o); return !v.Immediate() && k->slots[v.id] >= 0; }
 
+    // The storage that is touched.
+    Places Touched(const Op &o, const Access &a) const {
+        auto &arg = o.args[a.arg];
+        if (holds_alternative<Val>(arg)) return Of(arg);
+        if (auto l = get_if<StorageRef>(&arg)) return { { l->id + 1 } };
+        auto p = get_if<Place>(&arg);
+        if (!p) return {};
+        auto t = p->onvalue ? f->values[p->base].type : f->storage[p->base].type;
+        Places in { { p->base + 1 } };
+        auto level = 0;
+        for (size_t i = 0; i < p->steps.size() && level < a.level; i++, t = m.types[t].sub)
+            if (m.types[t].kind == T_REF || m.types[t].kind == T_SLICE) in = level++ || !p->onvalue ? In(in) : Of(Val { p->base });
+        return level < a.level ? In(in) : in;
+    }
+    void Touch(const Op &o) {
+        Accesses(m, *f, o, [&](const Access &a) {
+            auto in = Touched(o, a);
+            for (auto n : in) k->does[n] |= a.does & (uint8_t)~DEEP;
+            if (!(a.does & DEEP)) return;
+            // Each is followed once, whatever has been read before: something else can be in it by now.
+            for (Places all, more = In(in); !more.Empty();) {
+                Places next;
+                for (auto n : more) if (!all.Has(n)) next.all.push_back(n);
+                for (auto n : next) k->does[n] |= READS | LENGTH;
+                all |= next;
+                more = In(next);
+            }
+        });
+    }
+
     void Gives(int value, const Places &p) {
         if (k->slots[value] < 0) return;
         at.has[k->slots[value]] = p;
         k->values[value] |= p;
     }
 
+    // Whether a reference is in storage behind it that may not have been there before.
+    bool Puts(const Op &o, const struct Function &in) const {
+        return o.blocks.empty() && DoesToPlace(o, WRITES | LONGER) && any_of(o.args.begin(), o.args.end(), [&](auto &a) {
+            auto v = get_if<Val>(&a);
+            return v && Depth(v->Immediate() ? v->type : in.values[v->id].type);
+        });
+    }
     void Holds(const Op &o) {
         if (!keeps) return;
         auto &all = k->holds[o.id];
@@ -219,42 +256,27 @@ struct LeadsTo : FlowWalk<Places> {
         auto whole = place && !place->onvalue && place->steps.empty();
         Places where;
         if (place) k->reached[o.id] |= where = Where(*place).first;
+        // What a loop does, it does in each round, and a call what is called does.
+        if (o.kind != OP_CALL && !Loops(o)) Touch(o);
+        if (place && Defines(o, *place)) Empty(place->base + 1);
+        for (auto &route : Routes(o)) {
+            if (Loops(o)) break;
+            auto what = Goes(o, route);
+            if (route.to == Route::RESULT) {
+                if (!o.results.empty()) Gives(o.results[0], what);
+            } else if (auto to = get_if<SinkRef>(&o.args[route.to])) {
+                at.has[sinks[to->id]] |= what;
+            } else {
+                Put(where, what);
+            }
+        }
+        if (Puts(o, *f)) Holds(o);
         switch (o.kind) {
             case OP_LOCAL:
                 Empty(get<StorageRef>(o.args[0]).id + 1);
                 break;
-            case OP_LOAD:
-            case OP_POP:
-                if (!o.results.empty()) Gives(o.results[0], In(where));
-                break;
-            case OP_STORE:
-                if (whole) Empty(place->base + 1);
-                Put(where, Of(o.args[1]));
-                if (Refers(o.args[1])) Holds(o);
-                break;
-            case OP_PUSH:
-                Put(where, Of(o.args[1]));
-                if (Refers(o.args[1])) Holds(o);
-                if (!o.results.empty()) Gives(o.results[0], where);
-                break;
             case OP_TRUNCATE:
                 if (auto &n = get<Val>(o.args[1]); whole && n.Immediate() && !n.bits) Empty(place->base + 1);
-                break;
-            case OP_REF:
-                Gives(o.results[0], where);
-                break;
-            case OP_SLICE:
-                Gives(o.results[0], Elements(o.args[0]));
-                break;
-            case OP_TEXT:
-                Gives(o.results[0], { { TEXT } });
-                break;
-            case OP_WRITE:
-                at.has[sinks[get<SinkRef>(o.args[0]).id]] |= Of(o.args[1]);
-                break;
-            case OP_COPY:
-            case OP_MOVE:
-                at.has[sinks[get<SinkRef>(o.args[0]).id]] |= In(Elements(o.args[1]));
                 break;
             case OP_BUILD_INIT:
             case OP_BUILD_ASSIGN:
@@ -331,6 +353,19 @@ struct LeadsTo : FlowWalk<Places> {
         }
     }
 
+    // Where the references lead that an operation brings somewhere.
+    Places Goes(const Op &o, const Route &route) const {
+        if (route.from == Route::LITERAL) return { { TEXT } };
+        auto &from = o.args[route.arg];
+        switch (route.from) {
+            case Route::PLACE:       return Where(get<Place>(from)).first;
+            case Route::INSIDE:      return In(Where(get<Place>(from)).first);
+            case Route::ELEMENTS:    return Elements(from);
+            case Route::IN_ELEMENTS: return In(Elements(from));
+            default:                return Of(from);
+        }
+    }
+
     // Those results of `to` that are not built.
     void Results(int to, size_t first, const vector<Operand> &values) {
         auto &results = m.functions[to].results;
@@ -340,14 +375,15 @@ struct LeadsTo : FlowWalk<Places> {
 
     // The path is followed again for each element.
     void Begins(const Op &o) override {
-        if (!at.reached || (o.kind != OP_FOR && o.kind != OP_FOR_REF)) return;
-        auto in = Elements(o.args[0]);
+        if (!at.reached) return;
+        Touch(o);
+        if (o.kind != OP_FOR && o.kind != OP_FOR_REF) return;
         if (auto p = get_if<Place>(&o.args[0])) {
             auto [where, t] = Where(*p);
             k->reached[o.id] |= where;
-            if (m.types[t].kind == T_SLICE) k->over[o.id] |= in;
+            if (m.types[t].kind == T_SLICE) k->over[o.id] |= Elements(o.args[0]);
         }
-        Gives(o.blocks[0].binders[0], o.kind == OP_FOR ? In(in) : in);
+        for (auto &route : Routes(o)) Gives(o.blocks[0].binders[0], Goes(o, route));
     }
 
     // Leaves this function, to where a call of `to` was made.
@@ -381,6 +417,7 @@ struct LeadsTo : FlowWalk<Places> {
         Places given;
         for (size_t i = 0; i < callee.with.size(); i++) {
             is[callee.with[i] + 1] = { { get<StorageRef>(storage[i]).id + 1 } };
+            if (callee.storage[callee.with[i]].kind == L_OWNED) k->does[get<StorageRef>(storage[i]).id + 1] |= EMPTIES;
             given |= is[callee.with[i] + 1];
         }
         for (size_t n = 0; n < is.size(); n++) {
@@ -388,6 +425,7 @@ struct LeadsTo : FlowWalk<Places> {
             if (name.level == 1 && name.param >= 0) is[n] = Of(o.args[name.param]);
             if (name.next >= 0) is[name.next] = In(is[n]);
         }
+        for (auto n : g.handed) for (auto here : is[n]) k->does[here] |= g.does[n];
         auto news = !g.called;
         g.callers.insert(fn);
         for (auto a : g.handed) for (auto b : g.handed)
@@ -448,8 +486,9 @@ struct LeadsTo : FlowWalk<Places> {
         return s.empty() ? "nowhere" : s;
     }
 
-    // A line for each two names that may be the same storage, for each value and for
-    // each place that is not in storage named there.
+    // A line for each two names that may be the same storage, for what is done to the
+    // storage of each name that the caller has, for each value and for each place that is
+    // not in storage named there.
     vector<Problem> List() {
         vector<Problem> all;
         for (size_t i = 0; i < known.size(); i++) {
@@ -458,6 +497,7 @@ struct LeadsTo : FlowWalk<Places> {
             op = nullptr;
             if (!k->called) continue;
             for (auto [a, b] : k->same) if (a < b) all.push_back(Here(cat(NameText(*f, *k, a), " may be ", NameText(*f, *k, b))));
+            for (auto n : k->handed) if (k->does[n]) all.push_back(Here(cat("does ", DoesText(k->does[n]), " to ", NameText(*f, *k, n))));
             List(f->body, all);
         }
         return all;
@@ -530,7 +570,7 @@ struct Watcher : Interpreter {
     }
     void Step(const Op &o) override {
         Interpreter::Step(o);
-        if ((o.kind == OP_STORE || o.kind == OP_PUSH) && leads.Depth(TypeOf(get<Val>(o.args[1])))) Compare();
+        if (leads.Puts(o, *fr->f)) Compare();
     }
     void Built(const Op &o, Building &b) override {
         Interpreter::Built(o, b);
@@ -575,6 +615,18 @@ struct Watcher : Interpreter {
 
     void Reached(const Spot &p) override {
         if (p.o->there && p.o->born <= p.when) Fits(p.o, Here().reached[op->id], "it is in ");
+    }
+    // Each function that runs has to know what is done to storage that was there before it. In a deep recursion
+    // only the last ones are asked.
+    static constexpr size_t ASKED = 8;
+    void Touched(const Object &o, uint8_t does) override {
+        if (o.text) return;     // The same bytes are one object, wherever they are from.
+        for (auto i = nframes; i-- > (nframes > ASKED ? nframes - ASKED : 0);) {
+            auto &k = leads.known[frames[i].f - m.functions.data()];
+            auto known = false, has = false;
+            for (auto n : k.handed) if (began[i][n].count({ &o, o.born })) { known = true; has |= (k.does[n] & does) == does; }
+            if (known && !has) Mistake(cat("what it does to ", o.name, ", which was not found for ", frames[i].f->name));
+        }
     }
     void Over(const Spot &p) override {
         auto place = get_if<Place>(&op->args[0]);

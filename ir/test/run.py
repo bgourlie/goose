@@ -574,7 +574,7 @@ def main():
     jobs.append(("--some leaves some out", leaves, ()))
     jobs += [(text, placed, (text, want, copied)) for text, want, copied in places.PLACES]
     jobs += [(text, taken, (text, want)) for text, want in places.TAKEN]
-    jobs += [("usage", refused, args) for args in (("functions", "x.hir"), ("print", "--functions", "x.hir"), ("run", "--types", "x.hir"), ("print", "--leads", "x.hir"))]
+    jobs += [("usage", refused, args) for args in (("print", "--all", "x.hir"), ("--table", "load route -x", "ops"), ("--table", "load 0 -w", "ops"), ("--table", "load route -1>0", "ops"), ("--table", "load flag -A", "ops"), ("functions", "x.hir"), ("print", "--functions", "x.hir"), ("run", "--types", "x.hir"), ("print", "--leads", "x.hir"))]
     jobs += [(wrong[0], right, wrong) for wrong in WRONG]
     jobs += [("modules damaged in known ways", shape, ()), ("modules damaged at random", shape, ("300", *programs, *translations, *singles))]
     with ThreadPoolExecutor() as pool:

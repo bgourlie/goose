@@ -443,6 +443,90 @@ fn main() {
     return
 }
 """),
+    ("what a function does to what it is handed, by what it calls too, though that never returns", """
+fn main() {
+    local @x: i64 store @x, 1:i64
+    local @z: i64 store @z, 0:i64
+    local @a: i64[>..] build init @a as $a { write $a, 4:i64 }
+    local @b: i64[>..] build init @b as $b { write $b, 5:i64 }
+    local @c: i64[1] build init @c as $c { write $c, 6:i64 }
+    local @s: i64[:]
+    %c = slice @c, 0:i64, 1:i64, 1:i64
+    store @s, %c
+    %x = ref @x
+    %a = ref @a
+    %b = ref @b
+    %s = ref @s
+    call f(3:i64, %x, %a, %b, %s) with @z !1
+    return
+}
+fn f(%n: i64, %x: i64&, %a: i64[>..]&, %b: i64[>..]&, %s: i64[:]&) with @z: i64 { //! does r to @z; does r to *%x; does + to *%a; does - to *%b; does r to *%s; does rw to **%s
+    for %e in %s.* { //! in *%s; over **%s
+    }
+    %v = load %x.*
+    push %a.*, %v
+    call g(%n, %b, %s) with @z !1
+    return
+}
+fn g(%n: i64, %b: i64[>..]&, %s: i64[:]&) with @z: i64 { //! does r to @z; does - to *%b; does r to *%s; does w to **%s
+    %more = gt %n, 0:i64
+    if %more {
+        %less = sub %n, 1:i64 !1
+        truncate %b.*, 0:i64
+        call g(%less, %b, %s) with @z !1
+        return
+    } else { }
+    %s2 = load %s.*
+    store %s2[0:i64 < 1:i64], 7:i64
+    call h() with @z !1
+    unreachable
+}
+fn h() with @z: i64 { //! does r to @z
+    %z = load @z
+    exit %z
+}
+"""),
+    ("a function that prints all that a parameter leads to", """
+fn main() {
+    local @x: i64[>..] build init @x as $x { write $x, 1:i64 }
+    %x = slice @x, 0:i64, 1:i64, 1:i64
+    local @y: i64[:][1] build init @y as $y { write $y, %x }
+    %y = slice @y, 0:i64, 1:i64, 1:i64
+    local @a: i64[:][:][>..] build init @a as $a { write $a, %y }
+    %a = ref @a
+    call show(%a) !1
+    return
+}
+fn show(%a: i64[:][:][>..]&) { //! does rn to *%a; does rn to **%a; does rn to ***%a
+    print as $t {
+        render $t, %a.* //! in *%a
+    }
+    return
+}
+"""),
+    ("a function that keeps a reference to what it is handed", """
+fn main() {
+    local @x: i64 store @x, 1:i64
+    call keep() with @x !1
+    return
+}
+fn keep() with @x: i64 { //! does a to @x
+    %r = ref @x //! @x
+    return
+}
+"""),
+    ("references that are copied from one array to another", """
+fn main() {
+    local @x: i64 store @x, 1:i64
+    local @y: i64 store @y, 2:i64
+    %x = ref @x
+    %y = ref @y
+    local @a: i64&[>..] build init @a as $a { write $a, %x }
+    local @b: i64&[>..] build init @b as $b { write $b, %y copy $b, @a }
+    %e = load @b[1:i64 < 2:i64] //! @x, @y
+    return
+}
+"""),
     ("a call that adds to what has been built before", """
 fn main() {
     local @x: i64 store @x, 1:i64
@@ -575,6 +659,56 @@ fn main() {
 fn f(%p: i64[>..]&, %q: i64[>..]&) { return }
 fn g(%p: i64[>..]&) { call f(%p, %p) !1 return }
 """),
+    ("what is printed before anything is in it, and then again", """
+fn g(b: i64[:]) { //! does rn to *%b
+    var rows: i64[:][>..] = [];
+    for i in 0..2 {
+        print([rows[..]]);
+        rows.push(b);
+    }
+}
+fn main() {
+    var bytes: i64[>..] = [104];
+    g(bytes[..]);
+}"""),
+    ("what has been read already is not where printing ends", """
+fn g(t: i64[:][>..]&[:]) { //! does r to *%t; does rn to **%t; does rn to ***%t
+    let n = t[0].len;
+    let row = t[0][0];
+    print(t);
+}
+fn main() {
+    var bytes: i64[>..] = [104];
+    var rows: i64[:][>..] = [bytes[..]];
+    var top: i64[:][>..]&[>..] = [rows];
+    g(top[..]);
+}"""),
+    ("text of its own that is what it was handed", """
+fn f(p: u8[:]) -> i64 {
+    let s = "abc";
+    print(s);
+    return p.len + s[1];
+}
+fn main() { print(f("abc")); }"""),
+    ("something else is in what has been printed before, when it is printed again", """
+fn main() {
+    local @c: i64[>..] build init @c as $c { write $c, 1:i64 }
+    local @d: i64[>..] build init @d as $d { write $d, 2:i64 }
+    local @b: i64[:][>..] build init @b as $b { %c = slice @c, 0:i64, 1:i64, 1:i64 write $b, %c }
+    local @a: i64[:][:][>..] build init @a as $a { %b = slice @b, 0:i64, 1:i64, 1:i64 write $a, %b }
+    %p = slice @a, 0:i64, 1:i64, 1:i64
+    %q = slice @d, 0:i64, 1:i64, 1:i64
+    call f(%p, %q) !1
+    return
+}
+fn f(%p: i64[:][:][:], %q: i64[:]) { //! does r to *%p; does rnw to **%p; does rn to ***%p; does rn to *%q
+    print as $s { render $s, %p }
+    %b = load %p[0:i64 < 1:i64]
+    store %b[0:i64 < 1:i64], %q
+    print as $t { render $t, %p }
+    return
+}
+"""),
 ]
 
 # How those of WRONG end where the checker's roots are wrong, by the number they have there.
@@ -608,7 +742,7 @@ def wanted(text, hir):
         code, _, notes = s.partition(" //! ")
         where = line if not hir else m[1] if (m := re.match(r"fn (\w+)", code)) else where
         for note in filter(None, notes.split("; ")):
-            if " may be " in note:
+            if " may be " in note or note.startswith("does "):
                 same.add((where, note))
                 continue
             op, places = (short(code, hir), note) if hir else note.rsplit(": ", 1)
@@ -621,7 +755,7 @@ def found(out, hir):
     for s in out.splitlines():
         function, line, rest = re.fullmatch(r"in ([\w.#]+)(?:, a\.goose:(\d+))?: (.*)", s).groups()
         where = function if hir else int(line)
-        if " may be " in rest:
+        if " may be " in rest or rest.startswith("does "):
             same.add((where, rest))
         else:
             op, places = rest.rsplit(": ", 1)
@@ -662,6 +796,9 @@ def main():
         got, really = found(out.decode(), hir)
         wrong = [f"{where}: {op}: expected {sorted(places)}, got {sorted(got.get((where, op), []))}"
                  for (where, op), places in want.items() if got.get((where, op)) != places]
+        # What a function does is only given in some.
+        told = {where for where, note in same if note.startswith("does ")}
+        really = {(where, note) for where, note in really if where in told or not note.startswith("does ")}
         if same != really:
             wrong.append(f"expected {sorted(same)}, got {sorted(really)}")
         return "\n     ".join(wrong)

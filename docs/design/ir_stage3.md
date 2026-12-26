@@ -478,11 +478,22 @@ were planted.
 **2. What an operation does, said once.** *About 300 lines, and about as many go.*
 Decision 8, for the operations that there are. The eight lists of today ask the table.
 *Done when* the C is the same to the byte, and the interpreter, which sees what an operation really does, finds
-each entry that was made to say too little. One that says too much is found by the pass that asks for it, or is
-on a list. A load that a pass moved in front of the test that its claim rests on is one of the planted
+each entry that was made to say too little. Where saying too much would do harm, and not only keep a pass from
+something, the entry is on a list as it has to be. A load that a pass moved in front of the test that its claim rests on is one of the planted
 mistakes: the interpreter finds it as a wrong claim. That the table was wrong about it, only a pass that moves
 something can show, which is step 14. A column that nothing can see or ask yet is added by the step that needs
 it.
+*As built:* the table in `hir.h` has three columns more: what is done to each operand, where references go, and
+what the operation claims, prints or ends. [does.h](../../ir/does.h) reads them for the verifier, both analyses,
+the lowering and the C, and what the interpreter does is compared with them in every run. `test/does.py` leaves
+out one letter at a time, and each is missed. `leads` now says of each function what it does to what it was
+handed, and a run compares that, too. About 300 lines came and as many were replaced, so it is not less code, but
+one place to look at for an operation that is new.
+
+What says too much cannot be found by a run, which only sees what happens. That was tried with each letter that
+could be added: of 559, 223 were noticed by some test, and nobody asks for the other 336 yet. So the six
+operations where more would be wrong are listed in `does.py`. Whether the program can notice an address, and
+whether equal calls are one, is not in the table yet: no pass asks that before step 14.
 
 **3. What belongs to the program.** *About 400 lines.*
 Globals, constants with data, the function that fills them, exported functions, and C functions that take and

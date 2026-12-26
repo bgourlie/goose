@@ -47,33 +47,6 @@ inline vector<Returning> ReturnsFrom(const Module &m) {
     return from;
 }
 
-// Whether an integer type has all numbers of another.
-inline bool HasAllOf(const Type &wide, const Type &narrow) {
-    return wide.sign == narrow.sign ? wide.bits >= narrow.bits : wide.sign && wide.bits > narrow.bits;
-}
-
-// Whether an operation can end the program with a message. Then it says where it is.
-inline bool CanAbort(const Module &m, const Function &f, const Op &o) {
-    auto Of = [&] {
-        auto v = get_if<Val>(&o.args[0]);
-        return v ? &m.types[v->Immediate() ? v->type : f.values[v->id].type] : nullptr;
-    };
-    switch (o.kind) {
-        case OP_ADD: case OP_SUB: case OP_MUL: case OP_NEG: case OP_DIV: {
-            auto t = Of();
-            return t && t->kind == T_INT && t->sign;
-        }
-        case OP_CONV: {
-            auto t = Of();
-            return t && t->kind == T_INT && m.types[o.type].kind == T_INT && !HasAllOf(m.types[o.type], *t);
-        }
-        case OP_ABORT:
-            return true;
-        default:
-            return o.kind >= OP_CHECK_BOUNDS && o.kind <= OP_CHECK_ASSERT;
-    }
-}
-
 // How many arrays a `return … from` brings, or at most one that can leave a call. -1: that
 // can go to a function that is not in the module.
 inline int Brings(const Module &m, const vector<Returning> &from, const Op &o) {
@@ -155,8 +128,6 @@ inline void NumberCycles(Module &m) {
         m.functions[i].cycle = it->second;
     }
 }
-
-template<typename T, typename U> bool InRange(const T &table, U id) { return id >= 0 && (size_t)id < table.size(); }
 
 // ---- Shape ------------------------------------------------------------------
 
@@ -1157,16 +1128,17 @@ struct Flow : FlowWalk<uint8_t> {
             auto p = get_if<Place>(&a);
             if (!p) continue;
             if (!p->onvalue) {
-                if (o.kind == OP_STORE && p->steps.empty()) at.has[p->base] = H_YES;
+                if (Defines(o, *p)) at.has[p->base] = H_YES;
                 else if (!InParts(o, *p)) Contents(p->base);
                 else Unbuilt(p->base);      // The rest is for the interpreter to look after.
             }
             Untouched(*p);
         }
         // To render a reference is to read what it refers to.
-        if (o.kind == OP_RENDER)
-            if (auto v = get_if<Val>(&o.args[1]); v && !v->Immediate() && m.types[f->values[v->id].type].kind == T_REF)
+        for (size_t i = 0; i < o.args.size(); i++)
+            if (auto v = get_if<Val>(&o.args[i]); v && DoesTo(o, i) & DEEP && !v->Immediate() && m.types[f->values[v->id].type].kind == T_REF)
                 Untouched({ true, v->id, { { S_DEREF } } });
+        if (DoesToPlace(o, LONGER | SHORTER)) Resized(o);
         switch (o.kind) {
             case OP_LOCAL:
                 at.has[get<StorageRef>(o.args[0]).id] = H_NO;
@@ -1185,11 +1157,6 @@ struct Flow : FlowWalk<uint8_t> {
                 at.has[id] = H_NO;
                 break;
             }
-            case OP_PUSH:
-            case OP_POP:
-            case OP_TRUNCATE:
-                Resized(o);
-                break;
             case OP_DROP:
                 for (auto &r : regions) {
                     if (r.op->blocks[0].sink != get<SinkRef>(o.args[0]).id || !at.reached) continue;
@@ -1218,7 +1185,6 @@ struct Flow : FlowWalk<uint8_t> {
                 Assign(o);
                 break;
             case OP_BUILD_APPEND: {
-                Resized(o);
                 auto known = Know();
                 InRegion(o, known);
                 Forget(known);
@@ -1301,7 +1267,6 @@ struct Flow : FlowWalk<uint8_t> {
     static constexpr const char *REPLACED = "its end is reached, though a region in it has taken its place";
 
     void Assign(const Op &o) {
-        Resized(o);
         auto known = Know();
         InRegion(o, known);
         First(known, REPLACED);

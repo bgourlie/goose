@@ -24,11 +24,7 @@ struct Reach {
         do { more = false; Walk(f.body, nullptr); } while (more);
     }
 
-    int Depth(TypeId t) const {
-        auto n = 0;
-        for (; t >= 0; t = m.types[t].sub) n += m.types[t].kind == T_REF || m.types[t].kind == T_SLICE;
-        return n;
-    }
+    int Depth(TypeId t) const { return hir::Depth(m, t); }
 
     bool Leads(const Operand &o) const { auto v = get_if<Val>(&o); return v && !v->Immediate() && leads[v->id]; }
 
@@ -71,23 +67,27 @@ struct Reach {
 
     void Walk(const Block &b, const Op *of) {
         for (auto &o : b.ops) {
-            switch (o.kind) {
-                case OP_LOAD: case OP_POP: if (!o.results.empty()) Gives(o.results[0], Holds(Where(get<Place>(o.args[0])).storage)); break;
-                case OP_REF: Gives(o.results[0], Where(get<Place>(o.args[0])).in); break;
-                case OP_SLICE: Gives(o.results[0], Elements(o.args[0]).in); break;
-                case OP_FOR: Gives(o.blocks[0].binders[0], Holds(Elements(o.args[0]).storage)); break;
-                case OP_FOR_REF: Gives(o.blocks[0].binders[0], Elements(o.args[0]).in); break;
-                case OP_STORE: Stores(Leads(o.args[1]), Where(get<Place>(o.args[0])).storage); break;
-                case OP_WRITE: Stores(Leads(o.args[1])); break;
-                case OP_COPY: case OP_MOVE:
-                    if (Depth(f.sinks[get<SinkRef>(o.args[0]).id].type)) Stores(Holds(Elements(o.args[1]).storage));
-                    break;
-                case OP_PUSH: {
-                    auto at = Where(get<Place>(o.args[0]));
-                    Stores(Leads(o.args[1]), at.storage);
-                    if (!o.results.empty()) Gives(o.results[0], at.in);
-                    break;
+            for (auto &route : Routes(o)) {
+                if (route.from == Route::LITERAL) continue;
+                auto &from = o.args[route.arg];
+                auto into = false;
+                switch (route.from) {
+                    case Route::PLACE:       into = Where(get<Place>(from)).in; break;
+                    case Route::INSIDE:      into = Holds(Where(get<Place>(from)).storage); break;
+                    case Route::ELEMENTS:    into = Elements(from).in; break;
+                    case Route::IN_ELEMENTS: into = Holds(Elements(from).storage); break;
+                    default:                into = Leads(from);
                 }
+                if (route.to == Route::RESULT) {
+                    auto &to = Loops(o) ? o.blocks[0].binders : o.results;
+                    if (!to.empty()) Gives(to[0], into);
+                } else if (auto p = get_if<Place>(&o.args[route.to])) {
+                    Stores(into, Where(*p).storage);
+                } else if (Depth(f.sinks[get<SinkRef>(o.args[route.to]).id].type)) {
+                    Stores(into);
+                }
+            }
+            switch (o.kind) {
                 case OP_CALL: {
                     if (!Handed(o)) break;
                     for (auto v : o.results) Gives(v, true);
@@ -137,12 +137,9 @@ struct Reach {
         return false;
     }
     bool Changes(const Op &o) const {
-        switch (o.kind) {
-            case OP_STORE: case OP_PUSH: case OP_POP: case OP_TRUNCATE: case OP_CALL:
-            case OP_BUILD_INIT: case OP_BUILD_ASSIGN: case OP_BUILD_APPEND:
-                if (Handed(o)) return true;
-            default: break;
-        }
+        auto changes = o.kind == OP_CALL;
+        for (size_t i = 0; i < o.args.size(); i++) changes |= !holds_alternative<SinkRef>(o.args[i]) && DoesTo(o, i) & (WRITES | LONGER | SHORTER);
+        if (changes && Handed(o)) return true;
         for (auto &b : o.blocks) for (auto &inner : b.ops) if (Changes(inner)) return true;
         return false;
     }

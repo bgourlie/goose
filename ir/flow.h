@@ -4,6 +4,7 @@
 //
 // To this, a loop may run any number of times, and an `if` go either way.
 #pragma once
+#include "does.h"
 
 namespace goose::hir {
 
@@ -283,6 +284,11 @@ template<typename T> struct FlowWalk : Checks {
         at = head;
         if (o.kind == OP_LOOP) at.reached = false;
         Join(at, to.broken, known);
+    }
+
+    // Whether this gives storage contents, and needs none that are there.
+    static bool Defines(const Op &o, const Place &p) {
+        return !p.onvalue && p.steps.empty() && any_of(o.args.begin(), o.args.end(), [&](auto &a) { return get_if<Place>(&a) == &p && DoesTo(o, &a - o.args.data()) == WRITES; });
     }
 
     // An array of a fixed size can be filled an element at a time, so its parts
