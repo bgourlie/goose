@@ -60,7 +60,7 @@ not the call `exit`.
 | [5](#5-a-functions-name-is-no-statement) | A function's name is no statement | error |
 | [6](#6-no-recursive-call-in-an-argument-that-is-being-built) | No recursive call in an argument that is being built | error |
 | [7](#7-the-constant-that-a-passed-block-gives) | The constant that a passed block gives | error |
-| [8](#8-an-array-of-a-fixed-size-gets-its-first-value-as-a-whole) | An array of a fixed size gets its first value as a whole | error |
+| [8](#8-a-local-array-or-struct-gets-its-first-value-as-a-whole) | A local array or struct gets its first value as a whole | error |
 | **What a program does** | | |
 | [9](#9-what-can-be-seen-and-which-failure-comes-first) | What can be seen, and which failure comes first | gap |
 | [38](#38-which-element-fails-first) | Which element fails first | gap |
@@ -148,19 +148,19 @@ Refines [§7.3](../docs/goose_spec.md#73-return-values-and-result-placement).
 
 > A `return`, `break` or `continue`, a call of a function that never comes back and declares no
 > result, or a construct that has no way to its end and no type may stand where a value of a known
-> type is initialized, assigned or built: `let n: i64 = fail();`, `n += block { return; };`,
-> `v.push(block { return; })`, `[1, fail()]`. A `break` out of a block or loop is a way to its end,
-> so `let n: i64 = block { break; };` is an error.
+> type is initialized or assigned, or as an element: `let n: i64 = fail();`,
+> `n += block { return; };`, `v.push(block { return; })`, `[1, fail()]`. A `break` out of a block or
+> loop is a way to its end, so `let n: i64 = block { break; };` is an error.
 >
 > Since it has no type, it cannot initialize a `let` without one, and it can be no condition, no
-> operand but the right side of a compound assignment, no argument but the element of a `push`, and
-> not the value of a `return`.
+> operand but the right side of a compound assignment, and not the value of a `return`. As an
+> argument, it can only be the element of a `push`, an `alloc_index` or an `alloc_ref`, or the value
+> that a `resize` fills with.
 
 *Today:* `v.push(return)` and `[1, break]` are syntax errors, since the parser wants a value before
 the bracket. Otherwise, in `goose`, `push` and `+=` work with a bare exit, such as `n += continue;`.
-With a block, an `if` or a call, the C does not compile, or `goose` crashes. The IR does it. The
-checker also accepts such an expression as the value that a `resize` fills with, and as the element
-of an `alloc_index` or `alloc_ref`.
+With a block, an `if` or a call, the C does not compile, or `goose` crashes, also for a `resize`.
+The IR does these three. It does not have pools yet.
 
 ### 3. An array can be made from an array of another kind
 
@@ -224,10 +224,11 @@ has no place for it, so such a function stays HIR.
 Refines [§6.3](../docs/goose_spec.md#63-conversions),
 [§7.6](../docs/goose_spec.md#76-static-function-values).
 
-> If a passed block's value is a constant without a type, `~c` of one, or a construct whose branches
-> all give one, it takes the type that is wanted at each call, as if it were written there. With
-> `fn narrow<F>() -> u8 { F() }`, `narrow() { ~4 }` is 251, and `narrow() { 300 }` is an error.
-> Where nothing wants a type, it takes the one that it has by default. A function that is passed by
+> If a passed block's value is a constant without a type, `~c` of one, `null`, or a construct whose
+> branches all give one, it takes the type that is wanted at each call, as if it were written there.
+> With `fn narrow<F>() -> u8 { F() }`, `narrow() { ~4 }` is 251, and `narrow() { 300 }` is an error.
+> Where nothing wants a type, a number takes the one that it has by default. `null` has none, so it
+> is an error where a type has to come from it, as in `let x = F();`. A function that is passed by
 > name gives the type that it returns.
 >
 > An expression that adapts without being a constant (§6.1, §6.3), such as `1 << k` or `n * 0.1`,
@@ -239,18 +240,25 @@ Refines [§6.3](../docs/goose_spec.md#63-conversions),
 `narrow() { 1 << k }` without an `as`. With `-O1` and `-O2`, `print(narrow() { ~4 })` prints -5, and
 `print(narrow() { 1 << k })` prints 512. With `-O0` and in the IR, they print 251 and 0.
 
-### 8. An array of a fixed size gets its first value as a whole
+### 8. A local array or struct gets its first value as a whole
 
 Refines [§4.4](../docs/goose_spec.md#44-assignability).
 
-> Only an assignment of the whole array gives it a value. Before that, storing an element is a use
-> of the array, and an error, also in a loop that would store all of them. So is reading an element,
-> or taking a reference or a slice. `[v; n]` makes large ones cheap.
+> A local array or struct that is declared without a value gets one only if it is assigned as a
+> whole. Before that, storing an element or a field is a use of it, and an error, also in a loop
+> that would store all of them. So is reading one, or taking a reference or a slice. `[v; n]` makes
+> large arrays cheap. A global `var` that is declared without a value has the default one of its
+> type, and if there is none, that is an error
+> ([§11.1](../docs/goose_spec.md#111-modules-and-globals)).
 
-*Today:* the checker allows it for arrays of numbers, on purpose, and two of Goose's tests do it
-(`large_fixed_uninit`, `stdlib_std`). `goose-ir check` reports it ([variables without a
-value](README.md#variables-without-a-value)). Such a program runs. If it reads an element that has
-no value, the interpreter reports a mistake, and in C nothing is promised.
+*Today:* the checker allows it, on purpose, for a `var` that is made of plain numbers: an array of
+them, a struct of them, or one of such things. Two of Goose's tests do that (`large_fixed_uninit`,
+`stdlib_std`). It only refuses to read a field of a struct itself. Through a reference that works,
+and so does reading an element of an array in the struct. `goose-ir check` reports it for arrays
+([variables without a value](README.md#variables-without-a-value)), in a program that HIR has all
+of, which goes for neither of these two. Such a program runs. If it reads an element that has no
+value, the interpreter reports a mistake, and in C nothing is promised. The IR does not have structs
+yet.
 
 ## What a program does
 
@@ -271,7 +279,9 @@ no value, the interpreter reports a mistake, and in C nothing is promised.
 > If several operations of a thread would fail, the first one in evaluation order counts. It ends
 > the program, or only the worker if that is a contained one
 > ([§11.2](../docs/goose_spec.md#112-concurrency)). What can be seen of all that comes before has
-> happened, and nothing that comes after. That includes an operation whose result nobody uses.
+> happened, and nothing that comes after. That includes an operation whose result nobody uses. Only
+> calls of `pure` C functions can be fewer than it says, by
+> [§7.10](../docs/goose_spec.md#710-extern-fn), and all this goes for those that are left.
 
 So a check may only be left out if it cannot fail. It may be moved, or made one with others, as long
 as the program still ends with the same failure, after all that can be seen before it, and before
@@ -371,8 +381,8 @@ not (§11.3). As long as we run such loops one iteration after the other, that d
 
 > A loop that never ends is not left out, even if it does nothing and nobody uses what it gives.
 > Nothing that comes after it happens. A loop or a call that nobody needs may only be left out if it
-> is shown to end. (A recursion that never ends may run out of stack instead, by reading 10. It is
-> not left out either.)
+> is shown to end, but for a call of a C function that is declared `pure`. (A recursion that never
+> ends may run out of stack instead, by reading 10. It is not left out either.)
 
 *Why:* what follows `while i != n { … }` is compiled as if `i` and `n` were equal. If a loop that
 never ends were left out, that code would run although they are not. With such a `while` written in
@@ -381,9 +391,11 @@ C, `clang -O2` made a program that crashes.
 So a `loop` or `while` is `for (;;)` in C, with the condition inside, unless it is shown to end: C
 compilers may take for granted that a loop with a condition in its head ends. Whether an operation
 might never end is one of the things to be known about it, besides whether it can fail. For a C
-function that is declared `pure`, nobody promises that it ends.
+function that is declared `pure`, nobody promises that it ends. The spec lets a call of it be left
+out all the same if nobody uses the result ([§7.10](../docs/goose_spec.md#710-extern-fn)), and C
+compilers do that when they optimize.
 
-*Today:* both do it.
+*Today:* both keep such a loop. HIR does not have C functions yet.
 
 ### 13. When a result does not fit, and which line is named
 
@@ -1074,17 +1086,18 @@ have a `goose_exit` of its own.
 
 *gap.* Refines [§7.16](../docs/goose_spec.md#716-coro-fn-coroutines-experimental).
 
-> When a `resume` comes to the end of the body, the value beside `false` is zero, as for a `qpoll`
-> that finds nothing: numbers are 0, `bool`s are `false`, limited arrays and slices are empty,
-> optionals are null, and an enum is its first variant. A struct or a `T[k]` has zero in each field
-> or element. The frame of another coroutine stands at its start, with zero in each parameter.
+> When a `resume` comes to the end of the body, the value beside `false` is zero: numbers are 0,
+> `bool`s are `false`, limited arrays and slices are empty, optionals are null, and an enum is its
+> first variant. That goes for a `uN in? a` as well, though its null is the highest value and not 0
+> ([§3.11](../docs/goose_spec.md#311-index-and-bound-types)). A struct or a `T[k]` has zero in each
+> field or element. The frame of another coroutine stands at its start, with zero in each parameter.
 > Defaults that are declared do not count.
 >
 > If zero is no value of the type that is yielded, because it would be a null in a reference that is
 > not optional, or a 0 in an index type whose array can be empty, it is an error to `resume` the
 > coroutine, unless its body cannot come to its end. Another coroutine may call it, since nobody
 > gets a value at its end then. Of an enum, only the first variant counts, and what a limited array
-> could hold does not. The coroutine can yield the optional one, `T&?`.
+> could hold does not. The coroutine can yield the optional one, `T&?` or `uN in? a`.
 >
 > A body cannot come to its end if no way leads there, by the rules of
 > [§7.3](../docs/goose_spec.md#73-return-values-and-result-placement) for a function that never
@@ -1098,7 +1111,9 @@ Goose has a type for that: `T&?`.
 
 *Today:* the checker accepts it, so the translator has to refuse it. That also hits programs that
 work, for example with a struct that holds a reference, since they never use the value. No test and
-no sample of Goose does this.
+no sample of Goose does this. For a `uN in? a`, `goose` gives 0 and not null, and a test takes that
+for an index. If `a` is an empty `T[>..]`, `if x { a[x] }` reaches outside of it: the check is left
+out, since the type promises an index.
 
 ### 36. The frame of a coroutine is fixed before optimizing
 
@@ -1198,5 +1213,9 @@ Nothing needs these before the step that brings them.
   it. If it is ever allowed, somebody has to say where the frame is afterwards. With coroutines.
 * **Threads that start while globals are being filled.** §11.2 says that all globals are there
   before any worker is. §11.1 lets what fills a global call any function. With threads.
+* **What a `qpoll` or a timed `qget` that finds nothing gives for a `uN in? a`.** §4.2 and §11.2 say
+  all zeros. That is an index and not null, and for a `T[0]` it is neither. §4.2 also says that this
+  is the default value, but for defaults that are declared, and here the default is null. Today it
+  is 0. With threads.
 * **What our analysis of bounds can show**, for reading 15. With that analysis.
 * **More data stacks than we can number**, for reading 15. With threads.

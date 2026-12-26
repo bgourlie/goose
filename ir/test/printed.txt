@@ -147,7 +147,7 @@ test/gfx/gfx_render.goose min gfx.texel_size count abs
 test/gfx/gfx_shader_dialect.goose min gfx.texel_size sort sort_insertion sort_run reverse swap_at sort_pivot sort_median3 sort_median3#2 sort_median3#3 sort_median3#4 sort_median3#5 sort_partition sort_partition#2 sort_heap sift_down sift_down#2 sort_insertion#2 contains any sort#3 sort_insertion#3 sort_run#2 reverse#2 swap_at#2 sort_pivot#2 sort_median3#6 sort_median3#7 sort_median3#8 sort_median3#9 sort_median3#10 sort_partition#3 sort_partition#4 sort_heap#2 sift_down#3 sift_down#4 sort_insertion#4
 test/gfx/gfx_shader_sources.goose describe
 test/gfx/gfx_textures.goose min gfx.texel_size same same#2 abs
-test/goose_in_goose/main.goose main runtime_source
+test/goose_in_goose/main.goose main normalized lex.peek lex.advance alpha digit hex_digit reserved assignment_op precedence directory normalized#2 runtime_source save_text c_literal c_literal#2
 test/lifetimes/append_copied_refs.goose add_all
 test/lifetimes/assign_path_after.goose mk
 test/lifetimes/assign_through_ref_field.goose twice twice#2 encode
@@ -237,6 +237,7 @@ test/lsp/hover_module/main.goose main parse_it
 test/lsp/source_index.goose scale g f one pick
 test/lsp/two_a.goose main two_shared.twice
 test/lsp/two_b.goose two_shared.twice
+test/optimizer/abort_elision.goose filled implied stated_once after_write wrapped short_count shrink divisors
 test/optimizer/adapted_mask_range.goose peek
 test/optimizer/assert_ufcs.goose at last
 test/optimizer/basecase_argument_lifetime.goose make sum churn sum_tail label letters
@@ -246,6 +247,7 @@ test/optimizer/basecase_format_returns.goose main
 test/optimizer/bce.goose fixed_const fixed_loop fixed_guarded fixed_match fixed_shifting_index grow_loops grow_during_loop last_elem asserted unsigned_idx early_out two_arrays slice_whole slice_guarded slice_unknown slice_word_scan slice_span_len slice_head_len slice_len_untracked row_major row_slices product_signed sum_two_counters product_unbounded sum_unbounded growshrink_loop append_bridge grow_clear_invalidates grow_pop_invalidates whole_assign_kills modulo_index modulo_negative_const modulo_negative mask_index unsigned_modulo call_local_loop pure_call call_shrink_loop reset_it grown_then_scanned sum_through_ref scale_shift grow_by nested_effects nested_effects.sum_v nested_effects.grow_v carried_lengths stencil stencil_unknown fill_to at_least_eight rec_sum keep_unknown keep_upper_only keep_lower_only keep_off_by_one keep_cross_array plus_one_condition plus_one_unbounded plus_one_provable
 test/optimizer/bce_argument_lengths.goose main first
 test/optimizer/bce_block_continue.goose main
+test/optimizer/bce_call_growth.goose min
 test/optimizer/bce_callback_steps.goose main calculate run
 test/optimizer/bce_checked_facts.goose main after_index after_slice after_offset branch_only
 test/optimizer/bce_compound_step.goose main scan_back bump
@@ -290,7 +292,7 @@ test/optimizer/bce_slice_index_step.goose main
 test/optimizer/bce_slice_slot_store.goose store_keeps through_explicit_ref through_bound_ref into_variable_with_ref in_callees shorten pass_on in_nested_bodies in_nested_bodies.cut twice iterated shorten#2
 test/optimizer/bce_step_counters.goose main partition_select partition_branch compact_odd ahead_by_one step_after_continue two_steps nested_step reset_counter unknown_start redeclared self_writing_step captured_counter each_rev while_counter
 test/optimizer/bce_step_counters_abort.goose main
-test/optimizer/bce_typed_kills.goose fresh other_type callee_other drain_u other_kind same_type callee_same drain
+test/optimizer/bce_typed_kills.goose fresh other_type callee_other drain_u other_kind same_type callee_same drain inlined
 test/optimizer/bce_u64_mask_and_inline_minmax.goose next_pow2 max hash_key sum_u64_loop clamp_and_slice_tail clamp min unbounded_u64_kept
 test/optimizer/bce_while_break_exit.goose main find_zero trim guarded first_check find_zero#2
 test/optimizer/bce_widened_cast.goose main at
@@ -302,6 +304,7 @@ test/optimizer/checkfree_bfs.goose fill
 test/optimizer/checkfree_callees.goose each min max twice total min_by max_by sq sq_inline
 test/optimizer/checkfree_same_line.goose main id
 test/optimizer/checkfree_std_leaves.goose hash_mix hash hash_combine hash#2 hash#3 sign rem div_euclid clamp min max abs next_pow2
+test/optimizer/claims_report.goose share scale
 test/optimizer/dividend_order.goose main divide
 test/optimizer/divisor_adaptive_width.goose peek
 test/optimizer/format_divisor_receiver.goose main
@@ -313,6 +316,7 @@ test/optimizer/inline_format_returns.goose main
 test/optimizer/inline_mixed_width.goose cf_u8 cf_i8
 test/optimizer/inline_nested_calls.goose main tally tally.note twice twice.add outer inner inner.add2 look look.bump look.peek after after.move_to weigh weigh.add
 test/optimizer/linear_divisor_writes.goose main make close
+test/optimizer/loop_indep.goose blend shift claimed hash one_array elements bytes max from_slot
 test/optimizer/loop_shapes.goose shape_strip_lanes ref_lanes check shape_strip_count ref_count shape_strip_range ref_range shape_strip_u8 ref_u8 shape_strip_return ref_return shape_strip_div ref_strip_div shape_down ref_down shape_down_jumps ref_down_jumps keep_down_twice ref_down_twice shape_strip_fixed ref_fixed count any all shape_down_u8 shape_down_i8 shape_down_u64 shape_chain_while ref_chain_while check_skip shape_chain_skip ref_chain_skip check_call shape_chain_call clean ref_chain_call shape_chain_if ref_chain_if shape_chain_guard ref_chain_guard ref_chain_order keep_chain_value keep_chain_spec keep_chain_spec#2
 test/optimizer/loop_shapes_countdown_abort.goose main walk
 test/optimizer/loop_shapes_strip_abort.goose main lanes
@@ -552,6 +556,7 @@ test/typing/for_end_local_names.goose tenths apply apply#2 main.upto
 test/typing/funval_reference_params.goose run add_one run#2 run#3 run#4 run_ref run_ref#2 run_copy add_one#2 run_copy#2 run_fixed show show#2
 test/typing/generic_ref_argument.goose main
 test/typing/generic_return_from.goose echo echo.leave pair pair.leave via_block invoke recursive_echo recursive_echo.leave choose relay finish choose#2 relay#2 finish#2 resizable echo#2 echo.leave#2
+test/typing/index_type_optional_uses.goose hash hash_mix dict_tag
 test/typing/inferred_const_bindings.goose trim trim_start is_space trim_end main trim_twice bump_tail bump_tail#2 bump_buf split_halves halves rebind pick rebind#2 pick#2
 test/typing/inferred_integer_generics.goose duplicate duplicate#2
 test/typing/inferred_reference_bindings.goose viaparam untyped

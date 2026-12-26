@@ -119,6 +119,8 @@ bool EmitFromIr(CodeGen &cg, FnSpec *sp, bool er) {
         if (why.empty()) why = "no HIR";
     } else if (cg.linedirs) {
         why = "-g";
+    } else if (cg.reportaborts) {
+        why = "--claims";           // The report knows where in the source the generator puts each check.
     } else if (choice->how == "none") {
         why = "not chosen";         // Nothing of c.h is in play then.
     } else {

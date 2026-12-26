@@ -620,7 +620,7 @@ rule may be broken:
 | `x may be used …` | |
 |---|---|
 | `… before it is assigned` | |
-| `… in part before it is assigned` | An element of an array of a fixed size is stored, read or referred to, or a slice is taken. The spec says that such an array has to be complete before that. With `, which the checker allows` after it, the type checker does not object: it lets a `var` be filled in parts if its elements are numbers. |
+| `… in part before it is assigned` | An element of an array of a fixed size is stored, read or referred to, or a slice is taken. By [reading 8](readings.md#8-a-local-array-or-struct-gets-its-first-value-as-a-whole), such an array has to be complete before that. With `, which the checker allows` after it, the type checker does not object: it lets a `var` be filled in parts if its elements are numbers. |
 
 | `let x …` | |
 |---|---|
@@ -954,7 +954,7 @@ Not made into MIR so far:
 `goose-with-ir` is `goose`, but the body of a function comes from the IR if [c.h](c.h)
 can print all of it: its HIR is made into [MIR](#mir), and that is printed. The other
 functions, and everything around them, come from the compiler's own generator, into the
-same C file. So does all of a program that is compiled with `-g`. The optimizer and the
+same C file. So does all of a program that is compiled with `-g` or `--claims`. The optimizer and the
 removal of bounds checks are off, for all functions: both would change the tree that HIR
 was made from.
 

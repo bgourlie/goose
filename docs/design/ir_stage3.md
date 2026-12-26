@@ -658,7 +658,7 @@ when the IR can judge that itself is the backend independent as a whole.
 compiler proves more: `blur` is `checkfree`, and only the lengths at its calls show that it can be. So each
 `checkfree` function in `test/`, `samples/` and `bench/` that is rightly accepted today has to be accepted then. For
 others the verdict may differ. A trial on HIR as it is took away 2,083 of 4,201 checks in the tests, without
-SSA. Of 533 lines where today's BCE removes every check, it did so in 368. One of its rules was wrong, for
+SSA. Of 533 lines where the BCE of that time removed every bounds check, it did so in 368. One of its rules was wrong, for
 conversions from `u64`, and neither the tests nor 1,299 random programs showed that. So the random programs need
 the shapes that BCE is about first.
 

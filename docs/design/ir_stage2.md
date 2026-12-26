@@ -574,8 +574,11 @@ and up to twice as deep.
   and the translator grew by, and the rest for `goose-with-ir` and `goose-ir`. On top of that, 7,000
   lines of tests and their programs.
 * `src/` is unchanged. Four places in three of its files are patched in the build.
-* **What upkeep costs is still not known.** Master has not moved since the branch was made, so
-  there has been nothing to merge. The first merge after a change to `codegen*.h` will show it.
+* **What upkeep costs** showed first after stage 2, when the branch was put on top of 43 new commits
+  of master. 10 of them had changed 12 of the files `codegen*.h`. Nothing was in conflict, all of it
+  built, and the tests in `ir/test` passed. Two places had to follow by hand, in `with_goose.cpp` and
+  `with_ir.cmake`, both only for the report of `goose check --claims`, which was new. No test had
+  noticed that, so `mixed.py` now looks at that report. Readings 12 and 35 changed, too.
 
 ### What to do next
 

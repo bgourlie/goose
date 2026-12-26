@@ -182,8 +182,9 @@ def written(args, small, file):
                          *((f"range:{i}:{i + 1}", like([name])) for i, name in enumerate(names))]:
         if (got := some(choice)) != want:
             return f"FAIL {file}\nchosen: {choice}, but these come from the IR: {' '.join(got)}"
-    if some("all", "-g") or not set(names) <= set(some("all", "-g", says="-g")):
-        return f"FAIL {file}\nsome of it comes from the IR with -g, or there is no C of it"
+    for flag in "-g", "--claims":
+        if some("all", flag) or not set(names) <= set(some("all", flag, says=flag)):
+            return f"FAIL {file}\nsome of it comes from the IR with {flag}, or there is no C of it"
     for debug in ((), ("--debug",)):
         want = goose(args, "none", *debug, file)
         for how in (), ("--mir",):
@@ -300,6 +301,15 @@ def failing(args, file):
             got = goose(args, choice, *debug, file)
             if got != want:
                 return differ(choice, got, want, file, *debug)
+    return None
+
+
+def claims(args):
+    """`--claims` must not take it that bounds checks were looked at: goose-with-ir leaves that out."""
+    file = ROOT / "test/optimizer/claims_report.goose"
+    got, want = ((*goose(args, "all", "check", "--claims", *flags, file)[:2], b"") for flags in ((), ("--no-bce",)))
+    if got != want or got[0] != MADE or b"--no-bce keeps all bounds checks" not in got[1]:
+        return f"FAIL {file} --claims\n" + difference("as it is", got, "with --no-bce", want)
     return None
 
 
@@ -472,7 +482,7 @@ def main():
             second = pool.map(lambda f: failing(args, f), files)
             known = [f.relative_to(ROOT) for d in ("test", "samples", "bench/goose", "ir/test/mixed") for f in sorted((ROOT / d).rglob("*.goose"))]
             third = list(pool.map(lambda f: existing(args, small, f), known))
-            bad = [*filter(None, first), *filter(None, second), *(r[0] for r in third if r[0])]
+            bad = [*filter(None, [claims(args)]), *filter(None, first), *filter(None, second), *(r[0] for r in third if r[0])]
             printed = {f.as_posix(): names for f, (_, names, *_) in zip(known, third) if names}
             for _, _, why, _ in third:
                 reasons.update(re.sub(r"\b(type|that|an) .*", r"\1 …", w) for w in why)

@@ -8,7 +8,7 @@ patched_file(goose-with-ir main.cpp
     [[        hir::MakeForC(ast);
         Optimizer opt(ast, optlevel);]]
     [[            bce.RunAll();]]
-    [[]])
+    [[            bce.explain = false;]])
 
 patched_file(goose-with-ir optimize.h
     [[        // Reachability and use counts from the roots.

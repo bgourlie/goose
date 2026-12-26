@@ -446,8 +446,10 @@ to those identities.
   argument held (`heldparam`). That comes with the first pass or feature that
   needs it. Until then, HIR says less, and never something else.
 * Each transformation says what it does to roots. Inlining replaces a
-  parameter's class with the argument's roots. Today that class is kept, and
-  BCE has to assume such storage may be anything reachable.
+  parameter's class with the argument's roots. Today that class is kept. For
+  a reference or slice that is never set to something else, BCE can often find
+  the argument's storage by way of what it was initialized with. Where it
+  cannot, it has to assume that such storage may be anything reachable.
 * Storage the compiler introduces has no root from the checker, and says so.
 * Merging identical functions happens last. The merged function records which
   specializations it stands for.
@@ -750,7 +752,8 @@ optimizer and BCE to judge `checkfree` functions, so once BCE works on HIR they
 will build HIR on demand for programs that use them. For a program with outlined
 loops, `goose check` also has codegen plan the stacks today. The IR needs neither
 stacks nor MIR for that, since the spec goes by types
-([question 6](#15-open-questions)).
+([question 6](#15-open-questions)). Only its reports need more: `--claims` makes
+all of the C, to see which checks it has.
 
 ### 8.2 Ideally: lifetimes after type checking
 
@@ -1032,10 +1035,10 @@ lifetimes are checked ([8.3](#83-when-to-look-at-it-again)).
 **Stage 4: the rest of the language**, in the order in which it is wanted
 ([what comes after stage 3](ir_stage3.md#9-what-comes-after)). This is by far the
 largest stage. Whether to go on is decided again after each feature. The last part
-is BCE. Today's is about 5,500 lines, and the `checkfree` errors it reports are
-part of the language. So the new one must accept each `checkfree` function in
-`test/`, `samples/` and `bench/` that is rightly accepted today. For others its
-verdict may differ.
+is BCE. Today's is about 6,400 lines with `loopdep.h`, and the `checkfree` errors
+it reports are part of the language. So the new one must accept each `checkfree`
+function in `test/`, `samples/` and `bench/` that is rightly accepted today. For
+others its verdict may differ.
 
 **Stage 5: optimizing.** What is worth inlining, and what else measurements ask
 for. After it, today's generator, optimizer and BCE can go, if the limits in
@@ -1082,7 +1085,7 @@ Later stages need more. This part is a guess, not yet tried:
 | Analysis trial | none |
 | 2 | none: a program of its own from patched copies ([plan](ir_stage2.md#3-decisions)) |
 | 3 | none |
-| 4 | large: the old generator, optimizer and BCE are replaced |
+| 4 and 5 | large: in the end, the old generator, optimizer and BCE are replaced |
 
 Two costs come with this. Rules that live inside codegen, such as evaluation
 order, are stated a second time rather than shared. And a change on master can
@@ -1294,7 +1297,7 @@ generation.
 4. **Does BCE need real SSA?** Decide when it moves. If a shared numbering of
    mutable locals leaves BCE with its own version tracking, add loop-carried
    values to HIR. As far as anyone has seen, it does not: a trial on HIR as it is
-   took away half of the checks in the tests ([stage 3, section
+   took away half of the bounds checks in the tests ([stage 3, section
    9](ir_stage3.md#9-what-comes-after)). So stage 3 does without.
 5. **How is merging done on MIR?** `MergeSpecs` compares text with names
    blanked out. The same comparison on operations should be simpler, but it
@@ -1306,7 +1309,8 @@ generation.
    program ([decision 2](ir_stage3.md#4-decisions)). Where a worker keeps large
    values of a fixed size is open until there are threads.
 7. **How do results of an analysis on HIR reach a pass on MIR?** BCE decides
-   today which views to hoist and which loops to restate. Those facts have to
+   today which views to hoist, and which loops have independent iterations. The
+   optimizer marks the loops that are worth restating. Those facts have to
    survive the lowering steps, or be worked out again after them.
 8. **How does the lowering find named results?** The spec guarantees that some
    returned locals are built in the caller's destination. HIR has a `move` for
