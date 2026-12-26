@@ -9,6 +9,8 @@
 // block after another, each of which first runs its defers.
 #pragma once
 
+#include "plan.h"
+
 namespace goose::hir {
 
 struct Outcome {
@@ -179,7 +181,7 @@ struct Interpreter {
     // A failure in a library file is reported where the program called it.
     [[noreturn]] void Fail(const string &message, bool placed = true) {
         auto pos = op->pos;
-        for (auto i = nframes; --i > 0 && pos >= 0 && m.files[m.positions[pos].file].library;) pos = frames[i].call->pos;
+        for (auto i = nframes; --i > 0 && frames[i].f->name != "main" && pos >= 0 && m.files[m.positions[pos].file].library;) pos = frames[i].call->pos;
         auto s = cat("goose runtime error: ", message);
         if (placed && pos >= 0) Append(s, " (", m.files[m.positions[pos].file].name, ":", m.positions[pos].line, ")");
         throw Stop { { Outcome::FAILED, 1, s } };
@@ -200,6 +202,12 @@ struct Interpreter {
     Cell *Slot(int value) { return fr->values.data() + fr->layout->at[value]; }
     int64_t Num(const Val &v) { return (int64_t)(v.Immediate() ? v.bits : Slot(v.id)->bits); }
     int64_t Num(const Operand &o) { return Num(get<Val>(o)); }
+    // A length that a check is given.
+    int64_t Below(const Operand &o) {
+        auto n = Num(o);
+        if (n < 0) Mistake(cat("it claims that ", n, " is a length"));
+        return n;
+    }
 
     void Alive(const Cell &c) {
         if (c.to && (!c.to->there || c.to->born > c.when)) Mistake("the storage that it refers to has ended");
@@ -240,6 +248,7 @@ struct Interpreter {
         auto &o = *p.o;
         if (!o.there || o.born > p.when) Mistake("the storage that it refers to has ended");
         if (o.assigning) Mistake(cat(o.name, " is being assigned to"));
+        if (o.open && !o.filled && Ty(o.type).kind == T_FIXED) Mistake(cat(o.name, " is being built"));
         if (Ty(o.type).kind == T_GROW && Ty(p.type).kind != T_GROW) {
             auto size = (size_t)sizes[Ty(o.type).sub], i = (size_t)p.at / size;
             if (i >= o.added.size() || o.added[i] > p.when) Mistake("the element that it refers to has been removed");
@@ -435,12 +444,18 @@ struct Interpreter {
 
     // ---- Data stacks ----
 
+    vector<Plan::Of> planned;   // If all of the program is MIR.
+    int64_t most = 0;           // How many stacks it needs at once.
+
     // Where the elements of a T[>..] that count end, or the room of a T[n].
     int64_t EndOf(const Object &o) const { return o.base + (Ty(o.type).kind == T_GROW ? (int64_t)o.added.size() * bytes[Ty(o.type).sub] : bytes[o.type]); }
 
     // One that something takes.
     Stack &Free(size_t number) {
         auto at = fr->stack + number;
+        // What the C and the interpreter go by has to be the same.
+        if (!planned.empty() && (number >= (size_t)planned[fr->f - m.functions.data()].stacks || at >= (size_t)most)) Mistake("nobody planned that it needs this data stack");
+        if (at > (size_t)LARGE) Limit("too many data stacks");
         while (stacks.size() <= at) stacks.emplace_back();
         auto &s = stacks[at];
         if (!s.on.empty()) Mistake(cat(s.on.back()->name, " has its place on this stack"));
@@ -1316,12 +1331,12 @@ struct Interpreter {
                 break;
             }
             case OP_CHECK_BOUNDS: {
-                auto i = Num(o.args[0]), n = Num(o.args[1]);
+                auto i = Num(o.args[0]), n = Below(o.args[1]);
                 if (i < 0 || i >= n) Fail(cat("index ", i, " out of bounds (length ", n, ")"));
                 break;
             }
             case OP_CHECK_SLICE: {
-                auto lo = Num(o.args[0]), hi = Num(o.args[1]), n = Num(o.args[2]);
+                auto lo = Num(o.args[0]), hi = Num(o.args[1]), n = Below(o.args[2]);
                 if (lo < 0 || lo > hi || hi > n) Fail("slice bounds out of range");
                 break;
             }
@@ -1332,7 +1347,7 @@ struct Interpreter {
                 if (Num(o.args[0]) <= 0) Fail("pop on empty array");
                 break;
             case OP_CHECK_POP_N: {
-                auto k = Num(o.args[0]), n = Num(o.args[1]);
+                auto k = Num(o.args[0]), n = Below(o.args[1]);
                 if (k < 0 || k > n) Fail("pop_n count negative or beyond the array's length");
                 break;
             }
@@ -1462,6 +1477,11 @@ struct Interpreter {
         if (main < 0) return { Outcome::MISTAKE, 0, "there is no main" };
         auto &f = m.functions[main];
         if (f.declared) return { Outcome::STOPPED, 0, "main has no body here" };
+        if (all_of(m.functions.begin(), m.functions.end(), [](auto &f) { return f.mir; }))
+            if (Plan plan(m); plan.wrong.empty()) {
+                most = plan.of[main].all;
+                planned = std::move(plan.of);
+            }
         try {
             Push(f, nullptr);
             Enter(f.body, nullptr);

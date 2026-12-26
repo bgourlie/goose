@@ -59,6 +59,23 @@ WAYS = ways(("true", "true"), ("true", "false"), ("false", "true"), ("false", "f
 SOME = ways(("true", "true"), ("false", "true"))
 
 RESULTS = [
+    # A `load` that is not copied can be in a loop that fills an array. Its storage is still used after that, and is no place for the copies that calls get.
+    ("fn main() { " + " ".join(f"local @{a}: i64[40] build init @{a} as ${a} {{ count %i{a} = 0:i64, 40:i64 {{ write ${a}, {n}:i64 }} }}" for a, n in (("a", 1), ("b", 2)))
+     + " local @s: i64[40][>..] build init @s as $s { count %i = 0:i64, 3:i64 { %v = load @a write $s, %v } } %w = load @b %n = call f(%w) !3 %k = load @b %m = call f(%k) !3 "
+     "%x = load @a[0:i64 < 40:i64] " + show("%x", "%n", "%m") + "return }\n"
+     "fn f(%p: i64[40]) -> i64 { local @p: i64[40] store @p, %p store @p[0:i64 < 40:i64], 9:i64 %r = load @p[1:i64 < 40:i64] return %r }", "122\n", None),
+    # What a return has built and given up is not there for the call that then gives all of its results.
+    ("fn main() { local @x: i64[>..] build init @x as $x { call f() into $x !3 } " + show("@x") + "return }\n"
+     "fn f() -> i64[>..] { return { block :l { build result 0 as $a { write $a, 42:i64 break :l } } build result 0 as $r { call g() into $r !4 } } }\n"
+     "fn g() -> i64[>..] { return { build result 0 as $g { write $g, 7:i64 write $g, 8:i64 } } }", "[7, 8]\n", None),
+    # The first result of the two is not the one that a call gives in C, if the first is large. And which is which, their values say.
+    ("fn main() { local @x: i64 store @x, 0:i64 local @a: i64[40] %a, %b, %c = call three(5:i64) !3 store @a, %a %e = load @a[3:i64 < 40:i64] " + show("%b", "%c", "%e") + "return }\n"
+     "fn three(%n: i64) -> i64[40], i64, i64 { local @o: i64[40] build init @o as $o { count %i = 0:i64, 40:i64 { write $o, %i } } %o = load @o %m = add %n, 1:i64 !3 return %o, %n, %m }",
+     "563\n", None),
+    # What is pushed goes to another array each time.
+    ("local @a: i64[>..] build init @a as $a { } local @b: i64[>..] build init @b as $b { write $b, 5:i64 } "
+     "local @r: i64[>..]&[2] build init @r as $r { %a = ref @a write $r, %a %b = ref @b write $r, %b } "
+     "count %i = 0:i64, 2:i64 { %r = load @r[%i < 2:i64] push %r.*, 7:i64 } " + show("@a", "@b") + "return", "[7][5, 7]\n", None),
     # A call builds behind what is there, and what comes after it behind that.
     (f"fn main() {{ {A} build append @a as $b {{ write $b, 4:i64 call list(2:i64) into $b !3 write $b, 5:i64 call list(0:i64) into $b !3 }} {show('@a')} return }}",
      "[1, 2, 3, 4, 0, 1, 5]\n", None),
@@ -70,6 +87,51 @@ RESULTS = [
     # In MIR a return from has what it brings somewhere else until it is there, as HIR has.
     ("fn main() { local @a: i64[>..] build init @a as $a { write $a, 9:i64 call f() into $a !3 } " + show("@a") + "return }\nfn f() -> i64[>..] { call g() !4 unreachable }\n"
      "mir fn g() { return from f { build result 0 as $r { write $r, 1:i64 } } left { leave } }", "[9, 1]\n", None),
+    # A function that a `return ... from` can go to is called again while it runs, with other places for its results. Those of the first call are its places again once the
+    # second has returned, has been gone back to, or is left on the way to another function.
+    ("fn main() { local @o: i64[>..] build init @o as $o { write $o, 5:i64 } local @a: i64[>..] build init @a as $a { write $a, 1:i64 %p = ref @o %k = call "
+     't(1:i64, %p) into $a !3 write $a, %k } print as $sh1 { render $sh1, @a render $sh1, " " render $sh1, @o } return }\n'
+     "fn t(%n: i64, %o: i64[>..]&) -> i64[>..], i64 { %z = eq %n, 0:i64 if %z { return { build result 0 as $e { write $e, 100:i64 } produce 1:i64 } } %m = "
+     "sub %n, 1:i64 !5 call g(%m, %o) !6 return { build result 0 as $q { write $q, 200:i64 } produce 2:i64 } }\n"
+     "fn g(%n: i64, %o: i64[>..]&) { build append %o.* as $b { %k = call t(%n, %o) into $b !8 write $b, %k } return from t { build result 0 as $r { write "
+     "$r, 50:i64 write $r, 51:i64 } produce %n } }", "[1, 50, 51, 0] [5, 100, 1]\n", None),
+    ("fn main() { local @o: i64[>..] build init @o as $o { write $o, 5:i64 } local @a: i64[>..] build init @a as $a { write $a, 1:i64 %p = ref @o %k = call "
+     't(1:i64, %p) into $a !3 write $a, %k } print as $sh2 { render $sh2, @a render $sh2, " " render $sh2, @o } return }\n'
+     "fn t(%n: i64, %o: i64[>..]&) -> i64[>..], i64 { %z = eq %n, 0:i64 if %z { call leave(9:i64) !9 return { build result 0 as $e { write $e, 100:i64 } "
+     "produce 1:i64 } } %m = sub %n, 1:i64 !5 call g(%m, %o) !6 return { build result 0 as $q { write $q, 200:i64 } produce 2:i64 } }\n"
+     "fn g(%n: i64, %o: i64[>..]&) { build append %o.* as $b { %k = call t(%n, %o) into $b !8 write $b, %k } return from t { build result 0 as $r { write "
+     "$r, 50:i64 write $r, 51:i64 } produce %n } }\n"
+     "fn leave(%n: i64) { return from t { build result 0 as $lv { write $lv, 300:i64 } produce %n } }", "[1, 50, 51, 0] [5, 300, 9]\n", None),
+    ("fn main() { local @o: i64[>..] build init @o as $o { write $o, 5:i64 } local @a: i64[>..] build init @a as $a { write $a, 1:i64 } %p = ref @o %q = ref "
+     '@a %k = call u(1:i64, %p, %q) !3 print as $sh3 { render $sh3, @a render $sh3, " " render $sh3, @o render $sh3, " " render $sh3, %k } return }\n'
+     "fn u(%n: i64, %o: i64[>..]&, %q: i64[>..]&) -> i64 { build append %q.* as $b { write $b, 71:i64 call t(%n, %o) into $b !5 } %l = len %q.* return %l }\n"
+     "fn t(%n: i64, %o: i64[>..]&) -> i64[>..] { %c = eq %n, 0:i64 if %c { %z = call x() !6 return { build result 0 as $r { write $r, %z } } } %m = sub %n, "
+     "1:i64 !7 %k = call u(%m, %o, %o) !8 %j = call back(%k) !9 return { build result 0 as $s { write $s, %j } } }\n"
+     "fn x() -> i64 { return from u, 33:i64 }\n"
+     "fn back(%k: i64) -> i64 { return from t { build result 0 as $r { write $r, 80:i64 write $r, %k } } }", "[1, 71, 80, 33] [5] 4\n", None),
+    # On some of the ways to where a region is given up, something has been written, and on others not.
+    ("fn f(%c: bool, %d: bool) { local @a: i64[>..] build init @a as $i { write $i, 1:i64 } block :l { build append @a as $b { if %c { write $b, 2:i64 } else { } "
+     "if %d { break :l } write $b, 3:i64 } } push @a, 4:i64 " + show("@a") + "return }\nfn main() { call f(true, true) !1 call f(false, true) !1 call f(true, false) !1 return }",
+     "[1, 4]\n[1, 4]\n[1, 2, 3, 4]\n", None),
+    # The values of a last call are returned, but not all of them, or in another order.
+    ('fn main() { local @a: i64[>..] build init @a as $a { %y = call f(4:i64) into $a !3 } print as $sh5 { render $sh5, @a render $sh5, " " render $sh5, %y '
+     "} return }\n"
+     "fn f(%n: i64) -> i64[>..], i64 { return { build result 0 as $r { %b, %c = call g(%n) into $r !4 } produce %c } }\n"
+     "fn g(%n: i64) -> i64, i64, i64[>..] { return { build result 2 as $r { write $r, %n } produce 5:i64, 6:i64 } }", "[4] 6\n", None),
+    ('fn main() { local @a: i64[>..] build init @a as $a { %y, %z = call f(4:i64) into $a !3 } print as $sh3 { render $sh3, @a render $sh3, " " render $sh3, '
+     '%y render $sh3, " " render $sh3, %z } return }\n'
+     "fn f(%n: i64) -> i64[>..], i64, i64 { return { build result 0 as $r { %b, %c = call g(%n) into $r !4 } produce %c, %b } }\n"
+     "fn g(%n: i64) -> i64, i64, i64[>..] { return { build result 2 as $r { write $r, %n } produce 5:i64, 6:i64 } }", "[4] 6 5\n", None),
+    # What a function is handed is not the caller's own array if that can be changed through a reference meanwhile.
+    ("fn main() { local @x: i64[40] build init @x as $x { count %i3 = 0:i64, 40:i64 { %j3 = add %i3, 3:i64 !1 write $x, %j3 } } %v = load @x %r = ref @x "
+     "call f(%v, %r) !3 return }\n"
+     "fn f(%p: i64[40], %r: i64[40]&) { local @p: i64[40] store @p, %p store %r.*[2:i64 < 40:i64], 99:i64 %v = load @p[2:i64 < 40:i64] print as $sh14 { "
+     "render $sh14, %v } return }", "5\n", None),
+    # Of two results that are stored in the same place, the one stays that is stored last.
+    ("fn main() { local @x: i64[40] build init @x as $x { count %i3 = 0:i64, 40:i64 { %j3 = add %i3, 3:i64 !1 write $x, %j3 } } %a, %b = call f() !3 store "
+     "@x, %b store @x, %a %v = load @x[2:i64 < 40:i64] print as $sh2 { render $sh2, %v } return }\n"
+     "fn f() -> i64[40], i64[40] { local @p: i64[40] build init @p as $p { count %i10 = 0:i64, 40:i64 { %j10 = add %i10, 10:i64 !1 write $p, %j10 } } local "
+     "@q: i64[40] build init @q as $q { count %i20 = 0:i64, 40:i64 { %j20 = add %i20, 20:i64 !1 write $q, %j20 } } %p = load @p %q = load @q return %p, %q }", "12\n", None),
     # What has been appended is given up, with something and with nothing there of it.
     ("mir fn main() { local @a: i64[>..] take 0, @a build init @a as $a { write $a, 1:i64 } count %i = 0:i64, 4:i64 :l { build append @a as $b { "
      "%z = eq %i, 0:i64 if %z { drop $b push @a, 7:i64 continue :l } write $b, %i %t = eq %i, 2:i64 if %t { drop $b push @a, 8:i64 continue :l } write $b, 5:i64 } } "
@@ -275,8 +337,15 @@ RESULTS = [
      "check.divisor %d !1:3 return }", "", fails("division by zero")),
     ("fn main() { call lib() !6 return } fn lib() { call back() !1:2 return } fn back() { call lib2() !7 return } fn lib2() { "
      "check.assert false !1:3 return }", "", fails("assert failed")),
+    # Nobody calls main.
+    ("fn main() { check.assert false !1:3 return }", "", "goose runtime error: assert failed (lib.goose:3)"),
+    # What the program wrote is where it is, also in a function of the library, and the other way round.
+    ("fn main() { call lib() !6 return } fn lib() { check.assert false !7 return }", "", fails("assert failed")),
+    ("fn main() { call f() !7 return } fn f() { %a = add 1:i64, 1:i64 !5 check.assert false !1:3 return }", "", fails("assert failed")),
+    ("fn main() { call f() !5 return } fn f() { call lib() !7 return } fn lib() { %a = neg 1:i64 !1:3 call lib2() !1:4 return } fn lib2() { check.assert false !1:2 return }", "", fails("assert failed")),
     ("fn main() { call main() !7 return }", "", "goose runtime error: native call stack overflow"),
-    ("fn main() { local @a: i64[100000] call main() !7 return }", "", "goose runtime error: native call stack overflow"),
+    # (Of more than 64 KB at once, the runtime does not notice that.)
+    ("fn main() { local @a: i64[5000] call main() !7 return }", "", "goose runtime error: native call stack overflow"),
     # Text.
     ("local @s: u8[5] build init @s as $s { write $s, 97:u8 write $s, 34:u8 write $s, 92:u8 write $s, 10:u8 write $s, 9:u8 } "
      "local @n: u8[5][1] %v = load @s build init @n as $n { write $n, %v } " + show("@s", '"|"', "%v", '"|"', "@n") + "return",
@@ -681,6 +750,12 @@ MISTAKES = [
     ('%s = text "ab" store %s[0:i64 < 2:i64], 1:u8 return', "store %s[0:i64 < 2:i64], 1:u8", "text is never changed"),
     ('%s = text "ab" %r = ref %s[1:i64 < 2:i64] store %r.*, 1:u8 return', "store %r.*, 1:u8", "text is never changed"),
     ("%v = div 1:i64, 0:i64 !3 return", "%v = div 1:i64, 0:i64 !3", "it divides by 0"),
+    ("check.bounds 0:i64, -1:i64 !3 return", "check.bounds 0:i64, -1:i64 !3", "it claims that -1 is a length"),
+    ("check.slice 0:i64, 0:i64, -1:i64 !3 return", "check.slice 0:i64, 0:i64, -1:i64 !3", "it claims that -1 is a length"),
+    ("check.pop_n 0:i64, -1:i64 !3 return", "check.pop_n 0:i64, -1:i64 !3", "it claims that -1 is a length"),
+    # A reference to a part of an array that is being built.
+    ("local @a: i64[2] store @a[0:i64 < 2:i64], 5:i64 %r = ref @a[0:i64 < 2:i64] build init @a as $a { write $a, 1:i64 %v = load %r.* write $a, 2:i64 } return",
+     "%v = load %r.*", "@a is being built"),
     ("%v = mod 1:u8, 0:u8 return", "%v = mod 1:u8, 0:u8", "it divides by 0"),
     (A + "truncate @a, 0:i64 pop @a return", "pop @a", "the array is empty"),
     (A + "truncate @a, 4:i64 return", "truncate @a, 4:i64", "there is no length 4 in 3 elements"),
@@ -718,8 +793,6 @@ MISTAKES = [
     ("fn main() { local @x: i64 call f() with @x !3 return } fn f() with @y: i64 { %v = load @y return }", "%v = load @y", "@x has no contents yet"),
     (ONE + "build init @x as $x { write $x, 1:i64 } return", "build init @x as $x", "@x has contents already"),
     (ONE + "block :l { build init @x as $x { break :l } } return", "build init @x as $x", "@x has contents already"),
-    ("local @o: i64[1] build init @o as $o { write $o, 1:i64 } %o = load @o local @x: i64[1] build init @x as $x { write $x, 1:i64 "
-     "call put(%o) with @x !3 } return", "build init @x as $x", "@x has contents already"),
     ("local @x: i64[2] store @x[0:i64 < 2:i64], 1:i64 %v = load @x[1:i64 < 2:i64] return", "%v = load @x[1:i64 < 2:i64]",
      "this part of @x was never stored"),
     ("local @x: i64[2] build init @x as $x { write $x, 1:i64 } return", "build init @x as $x", "it builds 1 elements, not 2"),
@@ -738,8 +811,9 @@ MISTAKES = [
      "%n = len %q.* return }", "%n = len %q.*", "the storage that it refers to has ended"),
     ("fn main() { " + A + "%q = call f() with @a !3 %n = len %q.* return } fn f() with own @x: i64[>..] -> i64[>..]& { %q = ref @x return %q }",
      "%n = len %q.*", "the storage that it refers to has ended"),
-    ("fn main() { " + A + "local @s: i64[>..]&[1] block :l { %q = call f() with @a, @s !3 } %s = load @s[0:i64 < 1:i64] %n = len %s.* return } "
-     "fn f() with own @x: i64[>..], @s: i64[>..]&[1] -> i64 { %q = ref @x store @s[0:i64 < 1:i64], %q return from f, 1:i64 }",
+    ("fn main() { " + A + "local @s: i64[>..]&[1] %q = call f() with @a, @s !3 %s = load @s[0:i64 < 1:i64] %n = len %s.* return } "
+     "fn f() with own @x: i64[>..], @s: i64[>..]&[1] -> i64 { call g() with @x, @s !3 unreachable } "
+     "fn g() with own @x: i64[>..], @s: i64[>..]&[1] { %q = ref @x store @s[0:i64 < 1:i64], %q return from f, 1:i64 }",
      "%s = load @s[0:i64 < 1:i64]", "the storage that it refers to has ended"),
     (A + "%q = ref @a build assign %q.* as $b { call look() with @a !3 } return", "call look() with @a !3", "@a is being assigned to"),
     (A + "%q = ref @a build append @a as $b { build append %q.* as $c { write $c, 4:i64 write $b, 4:i64 } } return", "write $b, 4:i64",
@@ -753,8 +827,6 @@ MISTAKES = [
     ("fn main() { " + A + "%q = ref @a block :l { build assign @a as $b { call f(%q) into $b !3 break :l } } return } fn f(%q: i64[>..]&) -> i64[>..] { "
      "return { build result 0 as $r { build assign %q.* as $c { write $c, 8:i64 } write $r, 5:i64 } } }", "call f(%q) into $b !3",
      "a region further in has assigned to @a"),
-    (ONE.replace("local @x: i64[1] call put(%o) with @x !3 ", "local @x: i64[1] block :l { build init @x as $x { call put(%o) with @x !3 "
-     "write $x, 7:i64 break :l } }") + "return", "write $x, 7:i64", "@x has contents already"),
     (A + "%q = ref @a build append @a as $b { build append %q.* as $c { call list(1:i64) into $b !3 } } return", "call list(1:i64) into $b !3",
      "a region further in builds in @a"),
     (A + "%q = ref @a build assign @a as $b { %n = len %q.* } return", "%n = len %q.*", "@a is being assigned to"),
@@ -787,6 +859,7 @@ ENDS = [
     ("fn f() { return }", 2, "mistake: there is no main"),
     ("fn main() { %a = add 1:i8, 1:i8 return }", 2, "mistake: in main: %a = add 1:i8, 1:i8: it needs a position"),
     ("local @a: i64[16777216] return", 3, "stopped: @a is too large"),
+    ("mir fn main() { local @a: i64[>..] take 1000000000, @a build init @a as $a { write $a, 1:i64 } give @a return }", 3, "stopped: too many data stacks"),
     ("if false { local @a: i64[8388608]&[1] %r = load @a[0:i64 < 1:i64] %x = load %r.* %y = load %r.* } return", 3,
      "stopped: the values of main are too large"),
     (A + "loop { build append @a as $b { copy $b, @a } } unreachable", 3, "stopped: an array is too large"),

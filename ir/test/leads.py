@@ -729,7 +729,7 @@ def main():
                 return None
             return both([*STDLIB, str(file)], None, what, endless=random)
 
-    jobs += [(text, goose, (text, "programs of failures.py")) for text in failures.PROGRAMS]
+    jobs += [(text, goose, (text, "programs of failures.py")) for text in failures.PROGRAMS + failures.WRAPS]
     jobs += [(f"randoms.py {seed}", lambda seed: goose(randoms.program(seed), "programs of randoms.py", True), (seed,)) for seed in seeds]
     with ThreadPoolExecutor(args.jobs) as pool:
         results = list(pool.map(lambda j: j[1](*j[2]), jobs))

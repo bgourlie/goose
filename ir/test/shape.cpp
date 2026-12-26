@@ -167,6 +167,7 @@ static const Damage damages[] = {
     { "its block's number 0 is taken", [](auto &, auto &f) { At(f, LOOP).blocks[0].id = 0; } },
     // Operations.
     { "no operation that there is", [](auto &, auto &f) { At(f, STORE_X).kind = OP_COUNT_; } },
+    { "only a copy says whether the program asks for it", [](auto &, auto &f) { At(f, STORE_X).why = Op::UNASKED; } },
     { "no operation that there is", [](auto &, auto &f) { At(f, STORE_X).kind = (OpKind)200; } },
     { "its position is out of range", [](auto &, auto &f) { At(f, ABORT).pos = 99; } },
     { "something follows, though this ends its block", [](auto &, auto &f) { swap(At(f, COUNT), At(f, ABORT)); } },

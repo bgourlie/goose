@@ -55,7 +55,6 @@ struct Translator {
     struct Source {
         FnSpec *spec = nullptr;
         vector<VarDef *> with;
-        bool copies = false;    // Something new is built in a temporary, and copied to where it belongs.
     };
     vector<Source> table;
     unordered_map<const FnSpec *, int> indices;
@@ -144,7 +143,6 @@ private:
     unordered_map<const VarDef *, Home> homes;
     deque<Target> targets;          // One stays where it is while others are put behind it.
     vector<int> temps;              // Storage for the statement that is being made.
-    bool copies = false;            // As in Source.
 
     // What was found on a path that is followed again and stays the same: its
     // indices, and what it starts with if that is no variable.
@@ -293,7 +291,10 @@ private:
         return { (int)fn.values.size() - 1, NOTYPE, 0 };
     }
 
-    void Do(OpKind kind, vector<Operand> args, Line l) { to->ops.push_back(Start(kind, std::move(args), l)); }
+    void Do(OpKind kind, vector<Operand> args, Line l, Op::Why why = Op::ASKED) {
+        to->ops.push_back(Start(kind, std::move(args), l));
+        to->ops.back().why = why;
+    }
 
     // An operation that gives a value.
     Val Give(OpKind kind, vector<Operand> args, Line l, TypeId type = NOTYPE) {
@@ -409,7 +410,6 @@ private:
         temps.clear();
         homes.clear();
         Source source { sp, {} };
-        copies = false;
         for (auto &n : names) n.clear();
         vector<pair<VarDef *, Val>> values;
         for (size_t i = 0; i < sp->params.size(); i++) {
@@ -435,6 +435,7 @@ private:
             homes[vd] = { fn.with.back(), {} };
         }
         fn.declared = !body;
+        fn.checkfree = sp->sf->checkfree;
         if (body) fn.body = In([&] {
             for (auto &[p, v] : values) Bind(p, v, p->line);
             for (auto s : sp->body->stmts) Statement(s);
@@ -450,7 +451,6 @@ private:
         Claims();
         m.functions[index] = std::move(fn);
         table.resize(std::max(table.size(), (size_t)index + 1));
-        source.copies = copies;
         table[index] = std::move(source);
     }
 
@@ -1221,9 +1221,8 @@ private:
             // An i64[2] stays one: a T[>..] has a data stack, which no function
             // may hold when it calls itself.
             auto id = Temporary(Gives(n));
-            copies = copies || IsKind(Gives(n), T_GROW);
             Construct(n, Init(id));
-            Region(want, [&](int sink) { Do(OP_COPY, { SinkRef { sink }, Spot(id) }, l); }, l);
+            Region(want, [&](int sink) { Do(OP_COPY, { SinkRef { sink }, Spot(id) }, l, Op::UNASKED); }, l);
         } else {
             Construct(n, want);
         }

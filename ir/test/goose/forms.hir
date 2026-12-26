@@ -1,63 +1,93 @@
 module debug
 file 0 "forms.goose"
 
-fn main() !114 {
-    print as $l !115 {
-        %v = call late(false) !115
-        render $l, %v !115
-    }
-    scope !116 {
-        local @tmp: i64[>..] !116
-        local @tmp#2: i64[>..] !116
-        print as $l#2 !116 {
-            %v#2 = call values(3:i32, 4:i64) !116
-            render $l#2, %v#2 !116
-            %v#3 = call arms(7:i64) !116
-            render $l#2, %v#3 !116
-            build init @tmp#2 as $tmp_2 !116 {
-                write $tmp_2, 8:i64 !116
-                write $tmp_2, 9:i64 !116
+fn main() !121 {
+    scope !122 {
+        local @tmp: i64[4] !122
+        print as $l !122 {
+            build init @tmp as $tmp !122 {
+                write $tmp, 1:i64 !122
+                write $tmp, 2:i64 !122
+                write $tmp, 3:i64 !122
+                write $tmp, 4:i64 !122
             }
-            build init @tmp as $tmp !116 {
-                call arrays(1:i64) with @tmp#2 into $tmp !116
-            }
-            render $l#2, @tmp !116
+            %v = load @tmp !122
+            %v#2 = call proven(%v) !122
+            render $l, %v#2 !122
         }
     }
-    call loops(2:i64) !117
-    local @x: i64 !118
-    store @x, 1:i64 !118
-    local @xs: i64[>..] !118
-    build init @xs as $xs !118 {
-        write $xs, 2:i64 !118
-        write $xs, 3:i64 !118
+    print as $l#2 !123 {
+        %v#3 = call late(false) !123
+        render $l#2, %v#3 !123
     }
-    scope !119 {
-        local @tmp#3: i64[3] !119
-        %v#4 = ref @x !119
-        %v#5 = ref @xs !119
-        build init @tmp#3 as $tmp_3 !119 {
-            write $tmp_3, 4:i64 !119
-            write $tmp_3, 5:i64 !119
-            write $tmp_3, 6:i64 !119
+    scope !124 {
+        local @tmp#2: i64[>..] !124
+        local @tmp#3: i64[>..] !124
+        print as $l#3 !124 {
+            %v#4 = call values(3:i32, 4:i64) !124
+            render $l#3, %v#4 !124
+            %v#5 = call arms(7:i64) !124
+            render $l#3, %v#5 !124
+            build init @tmp#3 as $tmp_3 !124 {
+                write $tmp_3, 8:i64 !124
+                write $tmp_3, 9:i64 !124
+            }
+            build init @tmp#2 as $tmp_2 !124 {
+                call arrays(1:i64) with @tmp#3 into $tmp_2 !124
+            }
+            render $l#3, @tmp#2 !124
         }
-        %v#6 = slice @tmp#3, 0:i64, 3:i64, 3:i64 !119
-        call references(%v#4, %v#5, %v#6) !119
     }
-    print as $l#3 !120 {
-        %v#7 = load @x !120
-        %v#8 = call captures(%v#7) !120
-        render $l#3, %v#8 !120
+    call loops(2:i64) !125
+    local @x: i64 !126
+    store @x, 1:i64 !126
+    local @xs: i64[>..] !126
+    build init @xs as $xs !126 {
+        write $xs, 2:i64 !126
+        write $xs, 3:i64 !126
     }
-    local @ys: i64[>..] !121
-    build init @ys as $ys !121 {
-        %v#9 = ref @xs !121
-        %v#10 = call leaving(%v#9) into $ys !121
+    scope !127 {
+        local @tmp#4: i64[3] !127
+        %v#6 = ref @x !127
+        %v#7 = ref @xs !127
+        build init @tmp#4 as $tmp_4 !127 {
+            write $tmp_4, 4:i64 !127
+            write $tmp_4, 5:i64 !127
+            write $tmp_4, 6:i64 !127
+        }
+        %v#8 = slice @tmp#4, 0:i64, 3:i64, 3:i64 !127
+        call references(%v#6, %v#7, %v#8) !127
     }
-    local @k: i64 !121
-    store @k, %v#10 !121
-    call never() !122
-    unreachable !122
+    print as $l#4 !128 {
+        %v#9 = load @x !128
+        %v#10 = call captures(%v#9) !128
+        render $l#4, %v#10 !128
+    }
+    local @ys: i64[>..] !129
+    build init @ys as $ys !129 {
+        %v#11 = ref @xs !129
+        %v#12 = call leaving(%v#11) into $ys !129
+    }
+    local @k: i64 !129
+    store @k, %v#12 !129
+    call never() !130
+    unreachable !130
+}
+
+checkfree fn proven(%xs: i64[4]) -> i64 !115 {
+    local @xs: i64[4] !115
+    store @xs, %xs !115
+    local @sum: i64 !116
+    store @sum, 0:i64 !116
+    count %i = 0:i64, 4:i64 !117 {
+        %v = load @sum !117
+        check.bounds %i, 4:i64 !117
+        %v#2 = load @xs[%i < 4:i64] !117
+        %v#3 = add %v, %v#2 !117
+        store @sum, %v#3 !117
+    }
+    %v#4 = load @sum !118
+    return %v#4 !118
 }
 
 fn late(%c: bool) -> i64 !106 {
@@ -233,7 +263,7 @@ fn arrays(%n: i64) with own @xs: i64[>..] -> i64[>..] !35 {
             }
         }
         build append @ys as $ys#2 !41 {
-            copy $ys#2, @tmp#4 !41
+            copy $ys#2, @tmp#4 unasked !41
         }
     }
     scope !42 {
@@ -247,7 +277,7 @@ fn arrays(%n: i64) with own @xs: i64[>..] -> i64[>..] !35 {
             }
         }
         build append @ys as $ys#3 !42 {
-            copy $ys#3, @tmp#5 !42
+            copy $ys#3, @tmp#5 unasked !42
         }
     }
     scope !44 {
@@ -634,7 +664,7 @@ fn leaving(%xs: i64[>..]& in #1 distinct) -> i64[>..], i64 !92 {
             }
         }
         build append %xs.* as $a !101 {
-            copy $a, @tmp !101
+            copy $a, @tmp unasked !101
         }
     }
     scope !102 {

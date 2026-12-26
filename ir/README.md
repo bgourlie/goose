@@ -21,10 +21,13 @@ open.
 | [exits.h](exits.h) | writes out [what an exit does](#what-an-exit-does), for lower.h |
 | [named.h](named.h) | which of a function's own arrays are [built where the caller wants a result](#mir), for that |
 | [main.cpp](main.cpp) | `goose-ir`, the program that works on it |
-| [c.h](c.h) | prints a function in MIR as [C](#c-from-hir), and chooses which ones |
+| [plan.h](plan.h) | how the functions of a program are called, and [how many data stacks it needs](#a-whole-program) |
+| [c.h](c.h) | prints a function in MIR as [C](#c-from-hir) |
+| [whole.h](whole.h) | prints [a whole program](#a-whole-program) with that |
+| [mixed.h](mixed.h) | what a function has to keep to [among those of the compiler's own generator](#beside-the-other-generator) |
 | [inplace.h](inplace.h) | which arrays of a fixed size [need no variable of their own](#arrays-of-a-fixed-size) in that |
 | [fold.h](fold.h) | which values [need no variable](#values-that-stand-where-they-are-used) in that |
-| [with_goose.cpp](with_goose.cpp) | `goose-with-ir`, the compiler with that in it |
+| [with_goose.cpp](with_goose.cpp) | `goose-with-ir`, the compiler with that in it. It chooses which functions |
 | [patched.cmake](patched.cmake) | makes changed copies of the compiler's files, for `goose-with-ir` ([with_ir.cmake](with_ir.cmake)) and `goose-ir-past` ([past.cmake](test/past.cmake)) |
 | [test/](test) | programs written in HIR by hand and in Goose, and the test scripts |
 
@@ -36,6 +39,7 @@ build/ir/goose-ir run ir/test/programs/receiver_push.hir       # does what the p
 build/ir/goose-ir check ir/test/programs/receiver_push.hir     # which variables may have no value
 build/ir/goose-ir leads ir/test/programs/receiver_push.hir     # where references may lead
 build/ir/goose-ir mir ir/test/programs/receiver_push.hir       # as MIR. --mir verifies or runs that
+build/ir/goose-ir c ir/test/programs/receiver_push.hir         # as C
 build/ir/goose-ir print --debug ir/test/goose/forms.goose      # the same with a Goose program
 build/ir/goose-ir functions ir/test/single/parts.goose         # which of its functions are covered
 build/ir/goose-ir print --functions ir/test/single/parts.goose # each of these by itself
@@ -45,7 +49,10 @@ python ir/test/assigned.py --goose-ir build/ir/goose-ir-past
 python ir/test/leads.py --goose-ir build/ir/goose-ir
 python ir/test/compare.py --goose-ir build/ir/goose-ir --goose build/goose    # every test, both ways
 python ir/test/compare.py --goose-ir build/ir/goose-ir --goose build/goose --random 2000 --seed 1
-python ir/test/mixed.py --goose-ir build/ir/goose-ir --goose build/ir/goose-with-ir    # C from HIR
+python ir/test/whole.py --goose-ir build/ir/goose-ir --goose build/goose               # C from HIR alone
+python ir/test/whole.py --goose-ir build/ir/goose-ir --goose build/goose --random 2000 --seed 1
+python ir/test/whole.py --goose-ir build/ir/goose-ir --goose build/goose --native
+python ir/test/mixed.py --goose-ir build/ir/goose-ir --goose build/ir/goose-with-ir    # C from HIR beside other C
 python ir/test/mixed.py --goose-ir build/ir/goose-ir --goose build/ir/goose-with-ir --random 2000 --seed 1
 python ir/test/mixed.py --goose-ir build/ir/goose-ir --goose build/ir/goose-with-ir --native
 python ir/test/measure.py --goose build/ir/goose-with-ir      # speed, size, and depth of recursion
@@ -66,6 +73,7 @@ A test goes where it fits first:
 | `single/*` | programs with the HIR of [each function by itself](#each-function-by-itself): one that is not covered as a whole, one with functions that C can call, and one in which some are never reached |
 | [functions.txt](test/functions.txt) | the functions in all of the compiler's tests, samples and benchmarks, and in `goose/` and `single/`, that have to be covered. [functions.py](test/functions.py) tests them, and writes that file |
 | [randoms.py](test/randoms.py) | writes random programs |
+| [whole.txt](test/whole.txt) | the programs in the compiler's own tests, samples and benchmarks and in `test/` here that have to become [C as a whole](#a-whole-program). [whole.py](test/whole.py) tests them, and writes that file. It runs the texts of `runs.py` and `programs/*.hir` as C as well |
 | `mixed/*` | programs for [C from HIR](#c-from-hir): each is run with many choices of which functions come from HIR |
 | [printed.txt](test/printed.txt) | the functions in all of the compiler's tests, samples and benchmarks whose C has to come from HIR. [mixed.py](test/mixed.py) tests them, and writes that file |
 | `speed/*` | programs that take about a second, for [measure.py](test/measure.py), which says how the C from HIR compares with the other one. It is no test: only `mixed.py` can fail |
@@ -181,6 +189,9 @@ A function that is **exported** can also be called by what is not in the module:
 a new thread, by a function that is not covered, or by what gives a global variable its value. If C or a new thread can get to a
 function, also by way of others, there are no roots in it: the checker has not seen what
 such a call gives it.
+
+A `checkfree fn` is one that the program declares so ([spec §7.14](../docs/goose_spec.md#714-checkfree-fn-no-bounds-check-left)).
+Nothing here judges that: it says what the program has claimed.
 
 `--functions` makes each function of a program into HIR that can be, with declarations of
 what those need of the others, and `goose-ir functions` lists them. A function whose own
@@ -404,7 +415,7 @@ build and wraps in a release build. Unsigned arithmetic wraps in both
 
 Each aborts, or does nothing. A check can be removed once it is proven. The
 operands are `i64`, but `check.divisor` takes any integer and `check.assert` a
-`bool`.
+`bool`. The length %n is a length: that it is not below 0 is claimed, and not checked.
 
 | | Aborts unless | Message |
 |---|---|---|
@@ -452,7 +463,7 @@ build init @a as $a {
 | In the region | |
 |---|---|
 | `write $d, %v` | Adds an element. |
-| `copy $d, A` | Adds the elements of an array or slice. |
+| `copy $d, A` | Adds the elements of an array or slice. After that can be `unasked`: the program does not ask for this copy, and HIR has no other way yet to have the elements there. In MIR, `moved` is what a `move` has become. |
 | `move $d, @x` | The same, and all that is in a `build result`, for a `T[>..]` that the program returns by its name: `return x`, and not `return copy(x)`. It may have been built there from the start ([spec §7.3](../docs/goose_spec.md#73-return-values-and-result-placement)). `@x` stays as it is. |
 | `call f() into $d` | Adds the elements of an array that a call returns. |
 
@@ -479,7 +490,8 @@ be appended to `xs` where `f` is called, because `xs` is being assigned to.
 gives up another.)
 
 * `build init` is also how a fixed-size array is made, with exactly as many
-  elements as its type says. The others are for a `T[>..]`.
+  elements as its type says. The others are for a `T[>..]`. While it is being built, nothing may use it
+  or a part of it, also not by a reference: its elements may be there one after the other, or all at the end.
 * While a `build assign` is open, nothing but another such region in the same call of
   the same function may use P, under this name or another, in a function that is called
   or in a defer. Nor may P be handed to a call.
@@ -536,8 +548,7 @@ return from f, %x                   // both forms, for another function
 ```
 
 `return from f` leaves the innermost active call of `f`, and gives that call its
-results. In `f` itself it is an ordinary `return`, also for the rules on
-[declared functions](#each-function-by-itself) and on `defer`.
+results. In `f` itself there is none: that is a `return`.
 
 **A return owns its results.** Those built in its region are for that return
 alone. If another exit leaves the region, they are dropped, finished or not. In
@@ -794,7 +805,7 @@ mir fn last(%xs: i64[:]) -> i64[>..], i64 {
     %k = len @a
     return {
         build result 0 as $r {
-            copy $r, @a
+            copy $r, @a moved
         }
         give @a
         produce %k
@@ -804,7 +815,7 @@ mir fn last(%xs: i64[:]) -> i64[>..], i64 {
 
 **An array that a function returns by its name** is `move` in HIR. If it can be built where
 the result goes, from its declaration on, that is what `take result` and `keep result` are
-for, and nothing is copied. Otherwise it is a `copy` in MIR.
+for, and nothing is copied. Otherwise it is a `copy … moved` in MIR.
 
 ```
 mir fn upto(%n: i64) -> i64[>..] {
@@ -954,8 +965,51 @@ Not made into MIR so far:
 
 ## C from HIR
 
-`goose-with-ir` is `goose`, but the body of a function comes from the IR if [c.h](c.h)
-can print all of it: its HIR is made into [MIR](#mir), and that is printed. The other
+HIR is made into [MIR](#mir), and that is printed, in one of two ways: a whole program from its
+module alone, or single functions among those of the compiler's own generator. What an operation
+does in C is the same in both, and in [c.h](c.h). It asks what is around the function through one
+interface, `Around`: names, types, how other functions are called, and what can leave a call.
+
+### A whole program
+
+```sh
+build/goose --emit-runtime runtime.c
+build/ir/goose-ir c NAME.goose > NAME.c && cc NAME.c runtime.c -o NAME -lm -lpthread
+build/ir/goose-ir c --standalone NAME.goose > NAME.c      # with the runtime in it
+```
+
+What it is made from can be a Goose program, HIR or MIR. Nothing but the module is asked, so the C from a program
+is the same as from its HIR as text. If it is a Goose program, what the compiler refuses only after
+its type checker is refused, too: its optimizer, bounds check removal and generator run for
+that, and what they make is dropped. So a `checkfree` function that keeps a check is an
+error with a Goose program. HIR as text is not judged. All checks are in the C, and what is above a
+`checkfree` function there says how many of an index or a slice it has itself.
+
+There is C for all that has HIR and MIR, but not if
+
+* a function is exported or has no body in the module, the module lacks something else, or
+  there is no `main`,
+* a function is [not made into MIR](#mir),
+* an array of more than 4,096 bytes is a value: a parameter, a result, or what a `load` gives. Or it is a
+  variable that is on no data stack because nothing uses it, or a `T[0]` of such,
+* a call builds a result into a `T[n]`,
+* a type has more than 2^48 bytes, or
+* more than 1,024 data stacks would be needed at once.
+
+[plan.h](plan.h) works out what one function has to know of another, for any printer: how many data stacks each uses
+itself and with all that it calls, which of its results the call itself gives, whether it leaves an
+array as it is that comes by a pointer, and whether it has to be told where it was called
+from, since [a failure](#a-module) in a library is one of the program's line. Each function
+gives its text and a list of what it needs besides, and what that is called does not depend on
+which function came first.
+
+If `GS_CHECK_TOPS` is defined for the C compiler, the top of a data stack is compared after each call that builds
+there with where the array ends that it says it has built. The tests do that.
+
+### Beside the other generator
+
+`goose-with-ir` is `goose`, but the body of a function comes from the IR if c.h
+can print all of it. The other
 functions, and everything around them, come from the compiler's own generator, into the
 same C file. So does all of a program that is compiled with `-g` or `--claims`. The optimizer and the
 removal of bounds checks are off, for all functions: both would change the tree that HIR
@@ -989,8 +1043,8 @@ other one, unless it puts results aside, or that builds an array where a result 
 copied here: because it should be, or because a later call in the same `return` or in a
 `defer` could change it. How long a result is, the callee says, and the top of its stack is
 set by that: a function of the other generator can return with the top elsewhere, if it
-changes the array after that result has been evaluated. What an operation does is in c.h, mostly by one of the
-functions of [the runtime](../src/runtime/runtime.h).
+changes the array after that result has been evaluated. What is only so here is in
+[mixed.h](mixed.h), and which functions come from HIR in [with_goose.cpp](with_goose.cpp).
 
 <a name="together"></a>
 Some functions have to come from the same generator. While a `return … from` with arrays is on
@@ -1009,6 +1063,10 @@ array ends then.
 All this is as good as what the other generator does. If a `return … from` leaves an `append`
 that has written something, that stays behind the array there, and only luck decides what the
 next operations find. With some functions from the IR it can be something else.
+
+### What it looks like
+
+Most of what an operation does is done by one of the functions of [the runtime](../src/runtime/runtime.h).
 
 If a function returns just what a call in its `return` gives, the call puts the results where
 its own go, and nothing is left to do after it. C compilers that optimize make a jump of that,
@@ -1087,7 +1145,7 @@ rules of [the design's Appendix B](../docs/design/ir.md#appendix-b-folding-tempo
 An expression has the type of its value, as a cast or by the helper that it calls, since it has no
 variable to give it that. What is in it keeps its variable until it is printed.
 
-Three variables of the environment are for finding a mistake:
+`goose-with-ir` has three variables of the environment for finding a mistake:
 
 | | |
 |---|---|
@@ -1095,8 +1153,8 @@ Three variables of the environment are for finding a mistake:
 | `GOOSE_IR_LOG` | a file to which a line is added for each function: its name, where it is, and `ir` or why not. Then comes the first of those that it has to do as, if there are any |
 | `GOOSE_IR_MARK` | if set, each function from HIR says so when it first runs in a thread |
 
-If a program goes wrong with `all` and not with `none`, halving the range finds the
-function.
+If a program goes wrong with `all` and not with `none`, halving the range mostly finds the
+function. It does not if it takes two of them.
 
 ## Written out
 

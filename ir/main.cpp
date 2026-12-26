@@ -27,6 +27,11 @@
 //       Prints it with each function made into MIR that can be (lower.h), and before the
 //       others why not, as a comment. With --mir, `verify` and `run` take it like that.
 //       With --some N in place of --mir, chance leaves out half of them, for N from 1 on.
+//   goose-ir c [--standalone] FILE
+//       The program in C, made of MIR. It is linked with the runtime that `goose --emit-runtime` writes, or with
+//       --standalone has it in it. If there is no C for something yet, it says what after `not covered: `, with
+//       exit code 4. What `goose` refuses only after its type checker, such as a `checkfree` function
+//       that keeps a check, is refused here, too, if FILE is a program.
 //   goose-ir functions FILE
 //       The functions of a .goose program, a line each, and after `not covered: ` why
 //       one is not made into HIR.
@@ -51,6 +56,7 @@
 #include "interp.h"
 #include "leads.h"
 #include "from_goose.h"
+#include "whole.h"
 #ifdef GOOSE_IR_PAST
     #include "test/as_checker.h"
 #endif
@@ -63,7 +69,7 @@
 using namespace goose;
 
 static int Usage() {
-    fputs("usage: goose-ir print [--types] FILE\n       goose-ir mir [--types] FILE\n       goose-ir verify [--mir] FILE\n       goose-ir check FILE\n       goose-ir leads FILE\n       goose-ir run [--unchecked] [--leads] [--copied] [--mir | --some N] FILE\n       goose-ir functions FILE\n       goose-ir ops\n"
+    fputs("usage: goose-ir print [--types] FILE\n       goose-ir mir [--types] FILE\n       goose-ir verify [--mir] FILE\n       goose-ir check FILE\n       goose-ir leads FILE\n       goose-ir run [--unchecked] [--leads] [--copied] [--mir | --some N] FILE\n       goose-ir c [--standalone] FILE\n       goose-ir functions FILE\n       goose-ir ops\n"
           "FILE is HIR, or a .goose program, which takes [--debug] [--functions] [--stdlib DIR]\n", stderr);
     return 2;
 }
@@ -145,12 +151,9 @@ static int Tell(const hir::Module &m, const vector<hir::Problem> &problems) {
     return WriteOut(found) && found.empty() ? 0 : 1;
 }
 
-int main(int argc, char **argv) {
-    #ifdef _WIN32
-        for (auto f : { stdin, stdout, stderr }) _setmode(_fileno(f), _O_BINARY);
-    #endif
+static int Main(int argc, char **argv) {
     string command, path, stdlib;
-    auto types = false, debug = false, unchecked = false, leads = false, copied = false, functions = false, mir = false;
+    auto types = false, debug = false, unchecked = false, leads = false, copied = false, functions = false, mir = false, standalone = false;
     [[maybe_unused]] auto checkers = false;
     uint32_t some = 0;
     for (int i = 1; i < argc; i++) {
@@ -164,6 +167,7 @@ int main(int argc, char **argv) {
         else if (arg == "--leads") leads = true;
         else if (arg == "--copied") copied = true;
         else if (arg == "--mir") mir = true;
+        else if (arg == "--standalone") standalone = true;
         else if (arg == "--some" && i + 1 < argc) mir = (some = (uint32_t)atoi(argv[++i])) != 0;
         else if (arg == "--functions") functions = true;
         else if (arg == "--stdlib" && i + 1 < argc) stdlib = argv[++i];
@@ -172,16 +176,16 @@ int main(int argc, char **argv) {
         else return Usage();
     }
     auto goose = path.ends_with(".goose");
-    if ((types && command != "print" && command != "mir") || ((unchecked || leads || copied) && command != "run") || (mir && (leads || (command != "run" && command != "verify"))) || (!goose && (debug || functions || !stdlib.empty() || command == "functions"))) return Usage();
+    if ((types && command != "print" && command != "mir") || ((unchecked || leads || copied) && command != "run") || (mir && (leads || (command != "run" && command != "verify"))) || (standalone && command != "c") || (!goose && (debug || functions || !stdlib.empty() || command == "functions"))) return Usage();
     if (command == "ops" && path.empty()) {
         string names;
         for (int i = 0; i < hir::OP_COUNT_; i++) Append(names, hir::Info((hir::OpKind)i).name, "\n");
         return WriteOut(names) ? 0 : 1;
     }
-    if (path.empty() || (command != "print" && command != "mir" && command != "verify" && command != "check" && command != "leads" && command != "run" && command != "functions")) return Usage();
+    if (path.empty() || (command != "print" && command != "mir" && command != "c" && command != "verify" && command != "check" && command != "leads" && command != "run" && command != "functions")) return Usage();
     hir::Module m;
     if (goose) {
-        auto made = hir::TranslateFile(path, stdlib, argv[0], debug, functions || command == "functions");
+        auto made = hir::TranslateFile(path, stdlib, argv[0], debug, functions || command == "functions", command == "c");
         if (!made.accepted) return 1;
         if (!made.notcovered.empty()) {
             fprintf(stderr, "not covered: %s\n", made.notcovered.c_str());
@@ -207,7 +211,7 @@ int main(int argc, char **argv) {
         }
     }
     vector<string> why;
-    if (mir || command == "mir") {
+    if (mir || command == "mir" || command == "c") {
         // It takes only what is right.
         if (Wrong(m, !unchecked)) return 2;
         why = hir::Lower(m, some);
@@ -216,6 +220,15 @@ int main(int argc, char **argv) {
         hir::Printer p { m, nullptr, false, types, &why };
         p.Print();
         return WriteOut(p.s) ? 0 : 1;
+    }
+    if (command == "c") {
+        if (Wrong(m, true)) return 2;
+        string lacks;
+        for (size_t i = 0; i < why.size() && lacks.empty(); i++) if (!why[i].empty() && !m.functions[i].declared) lacks = cat(m.functions[i].name, " stays HIR: ", why[i]);
+        auto text = lacks.empty() ? hir::PrintC(m, hir::RuntimeText(standalone), lacks) : "";
+        if (lacks.empty()) return WriteOut(text) ? 0 : 1;
+        fprintf(stderr, "not covered: %s\n", lacks.c_str());
+        return 4;
     }
     if (command == "run") return Run(m, !unchecked, leads, copied);
     if (command == "print") return WriteOut(hir::PrintModule(m, types)) ? 0 : 1;
@@ -242,4 +255,12 @@ int main(int argc, char **argv) {
     if (unclear.empty()) return code;
     fprintf(stderr, "not covered: %s\n", unclear.c_str());
     return 4;
+}
+
+int main(int argc, char **argv) {
+    #ifdef _WIN32
+        for (auto f : { stdin, stdout, stderr }) _setmode(_fileno(f), _O_BINARY);
+    #endif
+    // Blocks can be 1,000 deep in each other.
+    return hir::OnLargeStack([&]() { return Main(argc, argv); });
 }

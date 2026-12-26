@@ -1,51 +1,153 @@
-// Goose IR — C from MIR, for goose-with-ir (docs/design/ir_stage2.md). It prints the
-// body of one function after the other, between those of the compiler's own generator.
-//
-// What a function has to keep to so that both kinds can call each other comes from that
-// generator: signatures, positions, data stacks, and what follows a call that a
-// `return … from` can leave. What the operations do is said here, with the names of
-// src/runtime/runtime.h.
+// Goose IR — C from MIR: the body of one function after the other, with the names of
+// src/runtime/runtime.h. What the operations do is said here. What is around a body comes
+// from an Around, of which there are two: a program from its module alone (whole.h), and
+// functions between those of the compiler's own generator (mixed.h), which then says how both
+// kinds call each other.
 #pragma once
+#include "plan.h"
+#include "fold.h"
 
 namespace goose::hir {
 
+// C has values of up to this many bytes. An array that is larger is only storage.
+constexpr int64_t LARGEST_VALUE = 4096;
+
+struct Around {
+    string &body;               // The C of the function so far,
+    int &ind;                   // and how far in the next line is.
+    vector<string> &restores;   // What has to be done wherever the function is left.
+    // Whether functions of the other generator are there, too. Then the top of a stack need not be where an
+    // array ends, and it is set anew. Otherwise that is wrong, and a build with GS_CHECK_TOPS finds it.
+    const bool mixed;
+    bool elide = true;          // Whether arrays of a fixed size may be used where they are (inplace.h).
+
+    Around(string &_body, int &_ind, vector<string> &_restores, bool _mixed) : body(_body), ind(_ind), restores(_restores), mixed(_mixed) {}
+    virtual ~Around() = default;
+
+    // ---- Names ----
+    virtual string Fresh() = 0;                         // A variable's,
+    virtual string Label() = 0;                         // a label's,
+    virtual string Local(const string &name) = 0;       // and that of a variable which has this name in the module.
+    virtual string Param(int nth) = 0;                  // A parameter's. If it comes by a pointer, that one's.
+    // Of storage that the function is handed, by its number in Function::with, and of the pointer to its stack.
+    struct Handed { string x, stack; };
+    virtual Handed With(int nth) = 0;
+    virtual string Stack(int num) = 0;                  // A pointer to the function's data stack with this number.
+
+    // ---- What stands outside of functions ----
+    virtual string Type(TypeId t) = 0;                  // An array that grows is a gs_rhdr, and a reference to one a gs_rref.
+    virtual string Bytes(const string &text) = 0;       // A pointer to these bytes.
+    virtual string Where(int pos) = 0;                  // Two arguments, the file and the line, for a message.
+
+    // ---- Functions, by their numbers in the module ----
+    virtual int Own(int function) = 0;                  // Plan::Of::own.
+    virtual bool Lent(int param) = 0;                   // Whether this function may be handed the caller's own array.
+    virtual bool Keeps(int function, int param) = 0;    // Whether one leaves an array as it is that it is handed.
+    // What a function takes in C, in this order: a parameter, or storage that it is handed.
+    struct Takes { bool with; int nth; };
+    virtual vector<Takes> Order(int function) = 0;
+    virtual void Push(vector<string> &args, TypeId t, const string &x) = 0;     // A parameter by value.
+    // The call, with what else the function takes. `free`: the first stack that it may use. `own`: what gets the
+    // value that it gives. Then, if `check`, what follows if a `return … from` has left it, which Check prints as well.
+    virtual void Invoke(int function, vector<string> &args, int free, int pos, string &own, bool check) = 0;
+    virtual void Check(int function) = 0;
+    // Where a `return … from` goes to: the number of that function in gs_rf, and of each of its results, whether it
+    // is an array that grows. Those that can leave a call are in the order of these numbers.
+    struct Goal { int id; vector<bool> grows; };
+    virtual Goal To(int function) = 0;
+    virtual vector<Goal> Leaving(int function) = 0;
+    virtual void Declare(const Goal &to) = 0;           // The variables that its results are in on the way.
+    virtual void Leave(int id) = 0;                     // Goes there.
+
+    // ---- What is not printed, and why, or "" ----
+    virtual string Refuses(int stacks) = 0;             // This function, which uses so many data stacks,
+    virtual string RefusesCall(int function) = 0;       // a call of one, or this function, for what it is handed,
+    virtual string RefusesType(TypeId t) = 0;           // and a type.
+};
+
+// ---- Text ----
+
+inline string Suffix(const Type &t) { return cat(t.sign ? "i" : "u", (int)t.bits); }
+inline string IntType(const Type &t) { return cat(t.bits > 8 ? "gs_" : t.sign ? "int" : "uint", t.bits > 8 ? Suffix(t) : "8_t"); }
+// What it holds, as i64. For a u64 that is not all.
+inline pair<int64_t, int64_t> RangeOf(const Type &t) {
+    if (t.bits == 64) return { t.sign ? INT64_MIN : 0, INT64_MAX };
+    return { t.sign ? -(INT64_C(1) << (t.bits - 1)) : 0, (INT64_C(1) << (t.bits - t.sign)) - 1 };
+}
+
+// C has no negative constants, and the two smallest have no positive one of their type.
+inline string IntText(int64_t v) {
+    if (v == INT64_MIN) return "(-9223372036854775807LL - 1)";
+    if (v == INT32_MIN) return "(-2147483647 - 1)";
+    return cat(v, v > INT32_MAX || v < INT32_MIN ? "LL" : "");
+}
+
+// Bytes as a string of C. Always with three digits, so that no digit behind one can belong to it. MSVC has
+// at most 16380 bytes in one, so a long one is in pieces, a line or 4000 bytes each.
+inline string StringText(const string &v) {
+    string s = "\"";
+    size_t piece = 0;
+    for (size_t i = 0; i < v.size(); i++) {
+        auto c = v[i];
+        auto u = (uint8_t)c;
+        if (c == '"' || c == '\\' || (c == '?' && i && v[i - 1] == '?')) s += '\\';     // ?? can begin a trigraph.
+        if (u >= 32 && u < 127) s += c;
+        else for (s += '\\'; auto shift : { 6, 3, 0 }) s += (char)('0' + (u >> shift & 7));
+        if (v.size() > 4000 && (c == '\n' || ++piece == 4000) && i + 1 < v.size()) {
+            s += "\"\n    \"";
+            piece = 0;
+        }
+    }
+    return s + '"';
+}
+
+// A quotient. clang leaves out a check before one that it finds twice, so it is hidden there unless the
+// divisor is a constant (GS_DIVQ in runtime.h).
+inline string Quotient(const string &type, const string &q, const string &by) {
+    auto constant = by.find_first_not_of("0123456789UL", by.starts_with("-")) == string::npos;
+    return constant ? q : cat("GS_DIVQ(", type, ", ", q, ")");
+}
+
+// ---- A function --------------------------------------------------------------
+
 struct ToC {
-    CodeGen &cg;
-    const Translator &t;        // The module, and what in the tree its parts come from.
+    Around &env;
     const Module &m;
-    FnSpec *sp;
     int index;
     const Function &f;
 
+    ToC(Around &_env, const Module &_m, int _index) : env(_env), m(_m), index(_index), f(_m.functions[_index]) {}
 
-    ToC(CodeGen &_cg, const Translator &_t, FnSpec *_sp, int _index)
-        : cg(_cg), t(_t), m(_t.m), sp(_sp), index(_index), f(m.functions[_index]) {}
+    template<typename... Ts> void L(const Ts &...args) {
+        env.body.append((size_t)env.ind * 4, ' ');
+        Append(env.body, args..., "\n");
+    }
 
     // ---- What is not printed yet -------------------------------------------
 
-    // Why the function stays with the other generator, or "". Nothing is written or noted
-    // before this has said "", and then nothing can be in the way.
+    // Why there is no C for it, or "". Nothing is written or noted before this has said "", and
+    // then nothing can be in the way.
     string Why() {
-        if (sp->sf->issimd) return "a simd fn";
-        // What it would take to do without is in docs/design/ir_stage2.md, step 9.
-        if (t.table[index].copies) return "a copy that the program does not ask for";
         stack.assign(f.storage.size(), -1);
         FindStacks(f.body);
-        if (nstacks && !cg.sinfo.at(sp).needssp) return "a data stack that the signature does not have";
+        if (auto why = env.Refuses(nstacks); !why.empty()) return why;
         for (auto &v : f.values) if (auto why = Why(v.type); !why.empty()) return cat("a value of type ", why);
         for (size_t i = 0; i < f.storage.size(); i++) {
             // Of the caller's, and where it has its place on a data stack, only what is in it matters.
             auto &s = f.storage[i];
-            auto grows = m.types[s.type].kind == T_GROW;
+            auto grows = Grows(s.type);
             if (auto why = Why(grows ? m.types[s.type].sub : s.type, s.kind == L_LOCAL && stack[i] < 0 && !f.cycle); !why.empty()) return cat("storage of type ", why);
         }
-        for (auto r : f.results) {
-            auto grows = m.types[r].kind == T_GROW;
-            if (auto why = Why(grows ? m.types[r].sub : r); !why.empty()) return cat("a result of type ", why);
-        }
-        auto why = Taken(index);
+        if (auto why = Results(f); !why.empty()) return why;
+        auto why = env.RefusesCall(index);
         return why.empty() ? Why(f.body) : why;
     }
+    string Results(const Function &of) {
+        for (auto r : of.results) if (auto why = Why(Grows(r) ? m.types[r].sub : r); !why.empty()) return cat("a result of type ", why);
+        return "";
+    }
+
+    bool Grows(TypeId t) const { return m.types[t].kind == T_GROW; }
 
     // Of each storage, the number of the data stack that it has its place on, or -1. And how
     // many the function uses.
@@ -67,21 +169,11 @@ struct ToC {
 
     // What of a type is in the way. `whole`: there are values of it, or local storage.
     string Why(TypeId ty, bool whole = true) {
-        auto kind = m.types[ty].kind;
-        if (kind == T_GROW) return "an array that grows";
+        auto &t = m.types[ty];
+        if (t.kind == T_GROW) return "an array that grows";
         // In C, a T[0] has room for one element.
-        if (whole && kind == T_FIXED && (cg.IsLargeFixed(Tree(ty)) || (!m.types[ty].count && cg.FixedSize(Tree(m.types[ty].sub)) > CodeGen::NATIVE_VALUE_LIMIT)))
-            return "a large array";
-        return Named(ty, false) ? "" : "an array of T[>..]& and of T[>..<]&";
-    }
-
-    // T[>..] and T[>..<] are one here, and in C as well but for the names of what is made
-    // of them. `inside`: ty is an element.
-    bool Named(TypeId ty, bool inside) const {
-        auto &i = m.types[ty];
-        if (i.kind == T_BOOL || i.kind == T_INT) return true;
-        if (i.kind == T_GROW && inside && t.grows.count(ty) && t.grows.at(ty).size() > 1) return false;
-        return Named(i.sub, inside || i.kind == T_FIXED || i.kind == T_SLICE);
+        if (whole && t.kind == T_FIXED && (m.RoomOf(ty).size > LARGEST_VALUE || (!t.count && m.RoomOf(t.sub).size > LARGEST_VALUE))) return "a large array";
+        return env.RefusesType(ty);
     }
 
     set<int> fixed;             // The sinks of an array of a fixed size.
@@ -105,10 +197,10 @@ struct ToC {
                 case OP_RETURN: case OP_DROP: case OP_ASIDE: case OP_LEAVE:
                     break;
                 case OP_RETURN_FROM:
-                    for (auto r : m.functions[o.callee].results) if (auto why = Why(m.types[r].kind == T_GROW ? m.types[r].sub : r); !why.empty()) return cat("a result of type ", why);
+                    if (auto why = Results(m.functions[o.callee]); !why.empty()) return why;
                     break;
                 case OP_CALL:
-                    if (auto why = Taken(o.callee); !why.empty()) return why;
+                    if (auto why = env.RefusesCall(o.callee); !why.empty()) return why;
                     for (auto &a : o.args) if (auto to = get_if<SinkRef>(&a); to && fixed.count(to->id)) return "a call into an array of a fixed size";
                     break;
                 default:
@@ -120,20 +212,18 @@ struct ToC {
         return "";
     }
 
-    // Those that a `return … from` can bring arrays to, out of this operation: always in the same order.
-    vector<FnSpec *> Bringing(const Op &o) const {
-        vector<FnSpec *> all;
-        auto spec = t.table[o.callee].spec;
-        if (o.kind == OP_RETURN_FROM) all.push_back(spec);
-        else for (auto to : spec->needs) if (Arrays(cg, to)) all.push_back(to);
-        sort(all.begin(), all.end(), [&](auto a, auto b) { return cg.fromids.at(a) < cg.fromids.at(b); });
+    // Those that a `return … from` can bring arrays to, out of this operation.
+    vector<Around::Goal> Bringing(const Op &o) const {
+        if (o.kind == OP_RETURN_FROM) return { env.To(o.callee) };
+        auto all = env.Leaving(o.callee);
+        erase_if(all, [](auto &to) { return !Arrays(to); });
         return all;
     }
-    static size_t Arrays(CodeGen &cg, const FnSpec *spec) { return (size_t)count_if(spec->rets.begin(), spec->rets.end(), [&](auto r) { return !cg.IsFix(r); }); }
+    static size_t Arrays(const Around::Goal &to) { return (size_t)count(to.grows.begin(), to.grows.end(), true); }
     // And how many at once.
     size_t Brings(const Op &o) const {
         size_t n = 0;
-        for (auto to : Bringing(o)) n = max(n, Arrays(cg, to));
+        for (auto &to : Bringing(o)) n = max(n, Arrays(to));
         return n;
     }
 
@@ -148,54 +238,9 @@ struct ToC {
     // Whether the function has nothing to do with arrays that grow, but for those that it brings to
     // another one: it has none itself, is handed none, and gives none.
     bool Alone() const {
-        auto Grows = [&](TypeId ty) { for (; ty >= 0; ty = m.types[ty].sub) if (m.types[ty].kind == T_GROW) return true; return false; };
-        return none_of(f.storage.begin(), f.storage.end(), [&](auto &l) { return Grows(l.type); }) &&
-               none_of(f.values.begin(), f.values.end(), [&](auto &v) { return Grows(v.type); }) && none_of(f.results.begin(), f.results.end(), Grows);
-    }
-
-    // What of what a function is handed is in the way. Both generators have to have found that it captures the
-    // same variables.
-    string Taken(int function) {
-        auto &callee = m.functions[function];
-        auto &[spec, with, _] = t.table[function];
-        set<const VarDef *> here, there;
-        for (size_t i = 0; i < with.size(); i++) if (callee.storage[callee.with[i]].kind == L_CAPTURED) here.insert(with[i]);
-        for (auto vd : cg.sinfo.at(spec).freevars) {
-            if (vd->reusable || cg.PrefVar(vd)) return "a reusable array";
-            there.insert(vd);
-        }
-        for (size_t i = 0; i < spec->params.size(); i++) if (cg.IsPoolParam(spec, i)) return "a reference to a reusable array";
-        return here == there ? "" : cat("the variables that ", callee.name, " captures");
-    }
-
-    // ---- Types ----------------------------------------------------------------
-
-    vector<TypeExpr *> trees;
-
-    // A type of the tree that is this one.
-    TypeExpr *Tree(TypeId ty) {
-        trees.resize(m.types.size());
-        if (trees[ty]) return trees[ty];
-        auto &i = m.types[ty];
-        auto line = sp->sf->line;
-        switch (i.kind) {
-            case T_BOOL:  return trees[ty] = cg.ast.booltype;
-            case T_INT:   return trees[ty] = cg.ast.inttypes[StorageOf(ty)];
-            case T_REF:   return trees[ty] = cg.ast.RefTo(Tree(i.sub), line);
-            case T_SLICE: return trees[ty] = cg.ast.SliceOf(Tree(i.sub), line);
-            case T_FIXED: return trees[ty] = cg.ast.ArrayOf(Tree(i.sub), A_FIXED, line, i.count);
-            case T_GROW:  break;
-        }
-        auto it = t.grows.find(ty);
-        return trees[ty] = cg.ast.ArrayOf(Tree(i.sub), it == t.grows.end() ? A_GROW : *it->second.begin(), line);
-    }
-
-    string CType(TypeId ty) { return cg.CT(Tree(ty)); }
-
-    IntStorage StorageOf(TypeId ty) const {
-        auto &i = m.types[ty];
-        auto n = i.bits == 8 ? 0 : i.bits == 16 ? 1 : i.bits == 32 ? 2 : 3;
-        return (IntStorage)((i.sign ? IS_I8 : IS_U8) + n);
+        auto Within = [&](TypeId ty) { for (; ty >= 0; ty = m.types[ty].sub) if (Grows(ty)) return true; return false; };
+        return none_of(f.storage.begin(), f.storage.end(), [&](auto &l) { return Within(l.type); }) &&
+               none_of(f.values.begin(), f.values.end(), [&](auto &v) { return Within(v.type); }) && none_of(f.results.begin(), f.results.end(), Within);
     }
 
     // ---- Names --------------------------------------------------------------
@@ -225,8 +270,8 @@ struct ToC {
     string Of(const Operand &o) const {
         auto &v = get<Val>(o);
         if (!v.Immediate()) return values[v.id];
-        if (m.types[v.type].kind == T_INT && StorageOf(v.type) == IS_U64) return cat(v.bits, "ULL");
-        return CodeGen::IntStr((int64_t)v.bits);
+        auto &t = m.types[v.type];
+        return t.kind == T_INT && t.bits == 64 && !t.sign ? cat(v.bits, "ULL") : IntText((int64_t)v.bits);
     }
 
     TypeId TypeOf(const Operand &o) const {
@@ -245,8 +290,8 @@ struct ToC {
         auto spot = p.onvalue ? Spot { values[p.base], f.values[p.base].type, "" } : Whole(p.base);
         for (auto &s : p.steps) {
             if (stored && s.kind == S_INDEX && m.types[spot.type].kind == T_SLICE) {
-                auto start = Temp(CType(m.types[spot.type].sub) + " *");
-                cg.L(start, " = ", Start(spot), ";");
+                auto start = Temp(env.Type(m.types[spot.type].sub) + " *");
+                L(start, " = ", Start(spot), ";");
                 spot = { cat(start, "[", Of(s.index), "]"), m.types[spot.type].sub, "" };
             } else {
                 spot = s.kind == S_DEREF ? Behind(spot) : Element(spot, Of(s.index));
@@ -257,7 +302,7 @@ struct ToC {
 
     Spot Behind(const Spot &r) const {
         auto to = m.types[r.type].sub;
-        if (m.types[to].kind == T_GROW) return { cat("(*", r.x, ".hdr)"), to, cat(r.x, ".stk") };
+        if (Grows(to)) return { cat("(*", r.x, ".hdr)"), to, cat(r.x, ".stk") };
         return { cat("(*", r.x, ")"), to, "" };
     }
 
@@ -270,7 +315,7 @@ struct ToC {
     // A pointer to its first element. That of an empty slice can be NULL.
     string Start(const Spot &a) {
         auto &i = m.types[a.type];
-        return i.kind == T_GROW ? cat("((", CType(i.sub), " *)", a.x, ".base)") : cat(a.x, i.kind == T_SLICE ? ".data" : ".e");
+        return i.kind == T_GROW ? cat("((", env.Type(i.sub), " *)", a.x, ".base)") : cat(a.x, i.kind == T_SLICE ? ".data" : ".e");
     }
 
     string LenOf(const Spot &a) const {
@@ -292,17 +337,12 @@ struct ToC {
 
     // to = a reference to what is there.
     void Refer(const string &to, const Spot &a) {
-        if (m.types[a.type].kind == T_GROW) cg.L(to, ".hdr = ", Address(a.x), "; ", to, ".stk = ", a.stack, ";");
-        else cg.L(to, " = ", Address(a.x), ";");
+        if (Grows(a.type)) L(to, ".hdr = ", Address(a.x), "; ", to, ".stk = ", a.stack, ";");
+        else L(to, " = ", Address(a.x), ";");
     }
 
-    Line LineOf(int pos) const { return pos < 0 ? sp->sf->line : t.LineOf(m.positions[pos]); }
-
-    // ---- A function -----------------------------------------------------------
-
-    // Its body, in CodeGen::body, without the declarations of its variables, which it gives.
+    // Its body, in env.body, without the declarations of its variables, which it gives.
     string Body() {
-        auto &with = t.table[index].with;
         values.resize(f.values.size());
         places.resize(f.storage.size());
         stacks.resize(f.storage.size());
@@ -311,20 +351,16 @@ struct ToC {
         labels.resize(f.labels.size());
         sinks.resize(f.sinks.size());
         for (size_t i = 0; i < f.with.size(); i++) {
-            auto name = cg.LocalName(with[i]);
-            places[f.with[i]] = f.storage[f.with[i]].kind == L_OWNED ? name : cat("(*", name, ")");
-            stacks[f.with[i]] = cg.VStkOf(with[i]);
+            auto [x, stk] = env.With((int)i);
+            places[f.with[i]] = f.storage[f.with[i]].kind == L_OWNED ? x : cat("(*", x, ")");
+            stacks[f.with[i]] = stk;
         }
-        // An array that is passed by value is not among the parameters here.
-        size_t nth = 0;
-        for (size_t i = 0; i < sp->params.size(); i++) {
-            auto p = sp->params[i];
-            if (find(with.begin(), with.end(), p) != with.end()) continue;
-            auto name = cg.LocalName(p);
-            values[f.params[nth++]] = cg.PtrAbi(sp->argtypes[i]) ? cat("(*", name, ")") : name;
+        for (size_t i = 0; i < f.params.size(); i++) {
+            auto name = env.Param((int)i);
+            values[f.params[i]] = ByPointer(m, f.values[f.params[i]].type) ? cat("(*", name, ")") : name;
         }
         Find(f.body);
-        place = make_unique<InPlace>(m, f, !cg.noelide);
+        place = make_unique<InPlace>(m, f, env.elide);
         folds = make_unique<Folds>(m, f, *place);
         last.resize(f.values.size());
         deep.resize(f.values.size());
@@ -353,38 +389,18 @@ struct ToC {
     unique_ptr<Folds> folds;
     vector<int> waiting;                        // Whose variables are in an expression that is not printed yet. So nothing else gets them before.
 
-    // Whether some storage is where the caller has put a parameter. If the function does not write to
-    // that, as the other generator sees it, that can be the caller's own array, and also what another
-    // parameter is. Then it must not be written here either, and nobody may be able to tell.
+    // Whether some storage is where the caller has put a parameter. If the function leaves that as it is, it
+    // can be the caller's own array, and also what another parameter is. Then it must not be written here
+    // either, and nobody may be able to tell.
     bool Handed(int id) const {
         auto n = place->param[id];
-        if (n < 0) return false;
-        size_t nth = 0;
-        for (size_t i = 0; i < sp->params.size(); i++) {
-            auto &with = t.table[index].with;
-            if (find(with.begin(), with.end(), sp->params[i]) != with.end()) continue;
-            if (nth++ == (size_t)n) return (!place->written[id] && place->Alone(id)) || !cg.ParamUnwritten(sp, i);
-        }
-        return false;
-    }
-
-    // Whether a function leaves what it is handed for a parameter as it is. The generator does not know that a
-    // `chunk` can be written through (a function with one has no HIR).
-    bool Keeps(FnSpec *to, size_t i) const {
-        auto chunks = false;
-        function<void(Node *)> look = [&](Node *n) {
-            if (auto c = n ? Is<goose::Call>(n) : nullptr) chunks |= c->builtin == B_CHUNK || c->builtin == B_CHUNK_AT;
-            if (n && !chunks) RunChildren(n, look);
-        };
-        if (!cg.ParamUnwritten(to, i)) return false;
-        look(to->body);
-        return !chunks;
+        return n >= 0 && ((!place->written[id] && place->Alone(id)) || !env.Lent(n));
     }
 
     // Where the caller wants this value of a call, if that is all that it is for, or "".
     string Given(int v) const {
         auto it = place->gives.find(v);
-        return it == place->gives.end() || it->second == cg.curinfo->cret ? "" : cat("(*gs_r", it->second, ")");
+        return it == place->gives.end() || it->second == env.Own(index) ? "" : cat("(*gs_r", it->second, ")");
     }
 
     static string Kind(bool stored, const string &ct) { return stored ? "@" + ct : ct; }
@@ -394,16 +410,21 @@ struct ToC {
             some.pop_back();
             return x;
         }
-        auto x = name.empty() ? cg.T() : cg.Unique2(cg.Sanitize(name.substr(0, name.find('#'))));
+        auto x = name.empty() ? env.Fresh() : env.Local(name.substr(0, name.find('#')));
         Append(decls, "    ", ct, " ", x, ";\n");
         return x;
     }
     void Define(int v) {
         if (!values[v].empty()) return;
-        values[v] = Variable(f.values[v].name, CType(f.values[v].type), false);
+        values[v] = Variable(f.values[v].name, env.Type(f.values[v].type), false);
         own[v] = true;
     }
     string Temp(const string &ct) { return temps.emplace_back(ct, Variable("", ct, false)).second; }
+
+    // Variables for what an operation gives, where it needs any. What is another name for some storage has none.
+    void Results(const Op &o) {
+        if (!folds->Has(o)) for (auto v : o.results) if (!place->loads.count(v) && !place->lands.count(v) && Given(v).empty()) Define(v);
+    }
 
     // Gives the values that are defined in the block. They can be used after it, if it is that
     // of a `scope`.
@@ -446,17 +467,16 @@ struct ToC {
         // A loop comes back here once there is something.
         if (around && Loops(*around)) for (auto r : regions) if (auto s = r->blocks[0].sink; s >= 0 && sinks[s].begun == NO) sinks[s].begun = PERHAPS;
         for (auto &o : b.ops) {
-            if (o.pos >= 0) cg.srcline = LineOf(o.pos);
             // No result has the variable of an operand: both can be in use at once.
             auto folded = folds->Has(o);
-            for (auto v : o.results) if (!folded && !place->loads.count(v) && !place->lands.count(v) && Given(v).empty()) Define(v);
+            Results(o);
             auto ntemps = temps.size();
             Do(o, around);
             for (; temps.size() > ntemps; temps.pop_back()) unused[temps.back().first].push_back(temps.back().second);
             if (auto it = done.find(&o); it != done.end())
                 for (auto v : it->second) if (own[v]) waiting.push_back(v);
             if (folded) continue;
-            for (auto v : waiting) unused[CType(f.values[v].type)].push_back(values[v]);
+            for (auto v : waiting) unused[env.Type(f.values[v].type)].push_back(values[v]);
             waiting.clear();
         }
         // Other blocks than these need not have been gone through.
@@ -472,13 +492,13 @@ struct ToC {
     // That of the variable of some storage. A T[n] on a data stack has a pointer to it.
     string StoredCType(int id) {
         auto ty = f.storage[id].type;
-        return m.types[ty].kind == T_GROW ? "gs_rhdr" : stack[id] >= 0 ? CType(ty) + " *" : CType(ty);
+        return Grows(ty) ? "gs_rhdr" : stack[id] >= 0 ? env.Type(ty) + " *" : env.Type(ty);
     }
 
     void Inside(const Block &b, const Op *around) {
-        cg.ind++;
+        env.ind++;
         Walk(b, around);
-        cg.ind--;
+        env.ind--;
     }
 
     set<const Op *> popped, resized;            // The `truncate`s that `pop_n` and `resize` are made of.
@@ -497,7 +517,7 @@ struct ToC {
     Sink &To(const Operand &a) {
         auto &to = sinks[get<SinkRef>(a).id];
         if (to.begun != YES) {
-            cg.L(to.begun == NO ? "" : cat("if (!", to.start, ") "), to.start, " = ", to.stack, "->top;");
+            L(to.begun == NO ? "" : cat("if (!", to.start, ") "), to.start, " = ", to.stack, "->top;");
             to.begun = YES;
             begun.push_back(get<SinkRef>(a).id);
         }
@@ -520,29 +540,29 @@ struct ToC {
         return false;
     }
 
-    void Label(const string &name) { if (!name.empty()) cg.L(name, ":;"); }
+    void Label(const string &name) { if (!name.empty()) L(name, ":;"); }
     string Goto(string &name) {
-        if (name.empty()) name = cg.Lbl();
+        if (name.empty()) name = env.Label();
         return cat("goto ", name, ";");
     }
 
     void Do(const Op &o, const Op *around) {
-        auto Loc = [&] { return cg.LocArgs(LineOf(o.pos)); };
+        auto Loc = [&] { return env.Where(o.pos); };
         auto Gives = [&](const string &x) {
             auto v = o.results[0];
             if (folds->names.count(v)) values[v] = x;
             else if (folds->folds.count(v)) values[v] = cat("(", x, ")");
-            else cg.L(values[v], " = ", x, ";");
+            else L(values[v], " = ", x, ";");
         };
         auto A = [&](size_t i) { return Of(o.args[i]); };
         // One of the helpers for arithmetic. Of a signed type, it is told where it is.
         auto Helper = [&](const char *name, const string &args) {
-            auto s = StorageOf(TypeOf(o.args[0]));
-            Gives(cat("gs_", name, "_", CodeGen::IntSfx(s), "(", args, IsUnsigned(s) ? "" : cat(", ", Loc()), ")"));
+            auto &t = m.types[TypeOf(o.args[0])];
+            Gives(cat("gs_", name, "_", Suffix(t), "(", args, t.sign ? cat(", ", Loc()) : "", ")"));
         };
         auto Compare = [&](const char *with) { Gives(cat("(uint8_t)(", A(0), " ", with, " ", A(1), ")")); };
-        auto Bits = [&](const char *with) { Gives(cat("(", CType(TypeOf(o.args[0])), ")(", A(0), " ", with, " ", A(1), ")")); };
-        auto Given = [&](const Op &to) { if (!to.results.empty() && values[to.results[0]] != A(0)) cg.L(values[to.results[0]], " = ", A(0), ";"); };
+        auto Bits = [&](const char *with) { Gives(cat("(", env.Type(TypeOf(o.args[0])), ")(", A(0), " ", with, " ", A(1), ")")); };
+        auto Given = [&](const Op &to) { if (!to.results.empty() && values[to.results[0]] != A(0)) L(values[to.results[0]], " = ", A(0), ";"); };
         auto Named = [&] { return o.label < 0 ? nullptr : &labels[o.label]; };
 
         switch (o.kind) {
@@ -551,32 +571,32 @@ struct ToC {
                 if (!vars[id].empty()) break;           // A call has needed it already.
                 if (Handed(id)) { places[id] = values[f.params[place->param[id]]]; break; }
                 auto &x = vars[id] = Variable(f.storage[id].name, StoredCType(id), true);
-                places[id] = stack[id] >= 0 && m.types[f.storage[id].type].kind != T_GROW ? cat("(*", x, ")") : x;
+                places[id] = stack[id] >= 0 && !Grows(f.storage[id].type) ? cat("(*", x, ")") : x;
                 break;
             }
             case OP_TAKE: {
                 auto id = get<StorageRef>(o.args[0]).id;
                 auto &s = stacks[id] = Ours(o.num);
-                if (m.types[f.storage[id].type].kind == T_GROW) { cg.L(vars[id], ".base = ", s, "->top;"); break; }
+                if (Grows(f.storage[id].type)) { L(vars[id], ".base = ", s, "->top;"); break; }
                 // It may never be written as a whole. So its last byte is read, too, or nothing would show that the stack is full.
                 auto &x = vars[id], size = "sizeof *" + x;
-                cg.L(x, " = (", CType(f.storage[id].type), " *)", s, "->top;");
+                L(x, " = (", env.Type(f.storage[id].type), " *)", s, "->top;");
                 if (SizeOf(f.storage[id].type) > LEAST_GAP) Reach(x, size);
-                cg.L(Touch(x, size));
-                cg.L(s, "->top += ", size, ";");
+                L(Touch(x, size));
+                L(s, "->top += ", size, ";");
                 break;
             }
             case OP_TAKE_RESULT: {
                 auto id = get<StorageRef>(o.args[0]).id;
                 auto &s = stacks[id] = cat("gs_dst", o.num);
-                cg.L(vars[id], ".base = ", s, "->top;");
+                L(vars[id], ".base = ", s, "->top;");
                 break;
             }
             // Its elements are there already.
-            case OP_KEEP_RESULT: cg.L(counts[o.num], " = ", vars[get<StorageRef>(o.args[0]).id], ".len;"); break;
+            case OP_KEEP_RESULT: L(counts[o.num], " = ", vars[get<StorageRef>(o.args[0]).id], ".len;"); break;
             case OP_GIVE: {
                 auto id = get<StorageRef>(o.args[0]).id;
-                cg.L(stacks[id], "->top = ", m.types[f.storage[id].type].kind == T_GROW ? vars[id] + ".base" : "(uint8_t *)" + vars[id], ";");
+                L(stacks[id], "->top = ", Grows(f.storage[id].type) ? vars[id] + ".base" : "(uint8_t *)" + vars[id], ";");
                 break;
             }
             case OP_LOAD:
@@ -587,7 +607,7 @@ struct ToC {
                 if (place->done.count(&o)) break;
                 if (place->holds.count(&o) && Handed(get<Place>(o.args[0]).base)) break;
                 auto to = At(o.args[0], true).x;
-                cg.L(to, " = ", A(1), ";");
+                L(to, " = ", A(1), ";");
                 break;
             }
             case OP_REF: Refer(values[o.results[0]], At(o.args[0])); break;
@@ -595,13 +615,13 @@ struct ToC {
             case OP_SLICE: {
                 auto &x = values[o.results[0]];
                 auto start = Start(At(o.args[0])), from = A(1);
-                cg.L(x, ".data = ", from == "0" ? start : cat(from, " ? ", start, " + ", from, " : ", start), "; ", x, ".len = ", A(2), " - ", from, ";");
+                L(x, ".data = ", from == "0" ? start : cat(from, " ? ", start, " + ", from, " : ", start), "; ", x, ".len = ", A(2), " - ", from, ";");
                 break;
             }
             case OP_TEXT: {
                 auto &x = values[o.results[0]];
                 auto &s = get<Text>(o.args[0]).s;
-                cg.L(x, ".data = ", cg.StrRaw(s), "; ", x, ".len = ", s.size(), ";");
+                L(x, ".data = ", env.Bytes(s), "; ", x, ".len = ", s.size(), ";");
                 break;
             }
 
@@ -613,46 +633,46 @@ struct ToC {
             case OP_AND: Bits("&"); break;
             case OP_OR: Bits("|"); break;
             case OP_XOR: Bits("^"); break;
-            case OP_INV: Gives(cat("(", CType(TypeOf(o.args[0])), ")(~", A(0), ")")); break;
+            case OP_INV: Gives(cat("(", env.Type(TypeOf(o.args[0])), ")(~", A(0), ")")); break;
             case OP_SHL: case OP_SHR:
-                Gives(cat("gs_", Info(o.kind).name, "_", CodeGen::IntSfx(StorageOf(TypeOf(o.args[0]))), "(", A(0), ", (int64_t)(", A(1), "))"));
+                Gives(cat("gs_", Info(o.kind).name, "_", Suffix(m.types[TypeOf(o.args[0])]), "(", A(0), ", (int64_t)(", A(1), "))"));
                 break;
             case OP_NOT: Gives(cat("(uint8_t)(!", A(0), ")")); break;
-            case OP_EQ: Gives(cat("(uint8_t)", cg.EqX(Tree(TypeOf(o.args[0])), A(0), A(1)))); break;
-            case OP_NE: Gives(cat("(uint8_t)!", cg.EqX(Tree(TypeOf(o.args[0])), A(0), A(1)))); break;
+            case OP_EQ: Gives(cat("(uint8_t)", Same(TypeOf(o.args[0]), A(0), A(1)))); break;
+            case OP_NE: Gives(cat("(uint8_t)!", Same(TypeOf(o.args[0]), A(0), A(1)))); break;
             case OP_LT: Compare("<"); break;
             case OP_LE: Compare("<="); break;
             case OP_GT: Compare(">"); break;
             case OP_GE: Compare(">="); break;
             case OP_CONV: Gives(Convert(o, A(0), Loc())); break;
-            case OP_WRAP: Gives(cat("(", CType(o.type), ")(", A(0), ")")); break;
+            case OP_WRAP: Gives(cat("(", env.Type(o.type), ")(", A(0), ")")); break;
 
-            case OP_CHECK_BOUNDS: cg.L("if ((uint64_t)", A(0), " >= (uint64_t)", A(1), ") gs_idxfail(", A(0), ", ", A(1), ", ", Loc(), ");"); break;
+            case OP_CHECK_BOUNDS: L("if ((uint64_t)", A(0), " >= (uint64_t)", A(1), ") gs_idxfail(", A(0), ", ", A(1), ", ", Loc(), ");"); break;
             case OP_CHECK_SLICE:
                 // Of `x[n..]`, the end is the length. A C compiler warns of what is compared with itself.
-                cg.L("if (", A(0), " < 0 || ", A(1), " < ", A(0), A(1) == A(2) ? "" : cat(" || ", A(1), " > ", A(2)), ") gs_abort(GS_E_SLICE, ", Loc(), ");");
+                L("if (", A(0), " < 0 || ", A(1), " < ", A(0), A(1) == A(2) ? "" : cat(" || ", A(1), " > ", A(2)), ") gs_abort(GS_E_SLICE, ", Loc(), ");");
                 break;
-            case OP_CHECK_DIVISOR: cg.L("if (", A(0), " == 0) gs_divfail(", Loc(), ");"); break;
-            case OP_CHECK_ASSERT: cg.L("if (!", A(0), ") gs_abort(GS_E_ASSERT, ", Loc(), ");"); break;
-            case OP_CHECK_POP: cg.L("if (", A(0), " <= 0) gs_abort(GS_E_POP, ", Loc(), ");"); break;
-            case OP_CHECK_POP_N: cg.L("if ((uint64_t)", A(0), " > (uint64_t)", A(1), ") gs_abort(GS_E_POPN, ", Loc(), ");"); break;
-            case OP_CHECK_RESIZE: cg.L("if (", A(0), " < 0) gs_abort(GS_E_RESIZENEG, ", Loc(), ");"); break;
-            case OP_CHECK_SHRINK: cg.L("if (", A(0), " > ", A(1), ") gs_abort(GS_E_RESIZEFILL, ", Loc(), ");"); break;
+            case OP_CHECK_DIVISOR: L("if (", A(0), " == 0) gs_divfail(", Loc(), ");"); break;
+            case OP_CHECK_ASSERT: L("if (!", A(0), ") gs_abort(GS_E_ASSERT, ", Loc(), ");"); break;
+            case OP_CHECK_POP: L("if (", A(0), " <= 0) gs_abort(GS_E_POP, ", Loc(), ");"); break;
+            case OP_CHECK_POP_N: L("if ((uint64_t)", A(0), " > (uint64_t)", A(1), ") gs_abort(GS_E_POPN, ", Loc(), ");"); break;
+            case OP_CHECK_RESIZE: L("if (", A(0), " < 0) gs_abort(GS_E_RESIZENEG, ", Loc(), ");"); break;
+            case OP_CHECK_SHRINK: L("if (", A(0), " > ", A(1), ") gs_abort(GS_E_RESIZEFILL, ", Loc(), ");"); break;
 
             case OP_PUSH: {
                 auto a = At(o.args[0]);
                 Raise(a.stack, m.types[a.type].sub, A(1));
-                cg.L(a.x, ".len++;");
+                L(a.x, ".len++;");
                 // Where it was written: something else can lie behind the array.
-                if (!o.results.empty()) Refer(values[o.results[0]], { cat("((", CType(m.types[a.type].sub), " *)", a.stack, "->top)[-1]"), m.types[a.type].sub, "" });
+                if (!o.results.empty()) Refer(values[o.results[0]], { cat("((", env.Type(m.types[a.type].sub), " *)", a.stack, "->top)[-1]"), m.types[a.type].sub, "" });
                 break;
             }
             case OP_POP: {
                 auto a = At(o.args[0]);
                 auto elem = m.types[a.type].sub;
-                cg.L(a.x, ".len--;");
-                cg.L(a.stack, "->top -= ", SizeOf(elem), ";");
-                if (!o.results.empty()) Gives(cat("*(", CType(elem), " *)", a.stack, "->top"));
+                L(a.x, ".len--;");
+                L(a.stack, "->top -= ", SizeOf(elem), ";");
+                if (!o.results.empty()) Gives(cat("*(", env.Type(elem), " *)", a.stack, "->top"));
                 break;
             }
             case OP_TRUNCATE: {
@@ -661,9 +681,9 @@ struct ToC {
                 // Something else can lie behind the array, also by a mistake of the other generator. What
                 // happens to that is the same here as there: `pop_n` takes away as much as it says, and
                 // `resize` does nothing if the length is that already.
-                if (popped.count(&o)) cg.L(a.stack, "->top -= (", a.x, ".len - ", A(1), ") * ", size, ";");
-                else cg.L(resized.count(&o) ? cat("if (", a.x, ".len > ", A(1), ") ") : "", a.stack, "->top = ", a.x, ".base + ", A(1), " * ", size, ";");
-                cg.L(a.x, ".len = ", A(1), ";");
+                if (popped.count(&o)) L(a.stack, "->top -= (", a.x, ".len - ", A(1), ") * ", size, ";");
+                else L(resized.count(&o) ? cat("if (", a.x, ".len > ", A(1), ") ") : "", a.stack, "->top = ", a.x, ".base + ", A(1), " * ", size, ";");
+                L(a.x, ".len = ", A(1), ";");
                 break;
             }
 
@@ -673,28 +693,28 @@ struct ToC {
                 auto a = o.kind == OP_BUILD_INIT ? Whole(get<StorageRef>(o.args[0]).id) : At(o.args[0]);
                 auto elem = m.types[a.type].sub;
                 auto &to = sinks[o.blocks[0].sink];
-                if (m.types[a.type].kind == T_GROW) {
+                if (Grows(a.type)) {
                     to = { elem, a.x, "", a.stack };
                     if (o.kind == OP_BUILD_APPEND) {
                         to.begun = NO;
-                        cg.L(to.start = Temp("uint8_t *"), " = NULL;");
+                        L(to.start = Temp("uint8_t *"), " = NULL;");
                         Build(o);
                         // Only what was written: something else can lie behind the array, as above.
                         if (to.begun != NO)
-                            cg.L(to.begun == YES ? "" : cat("if (", to.start, ") "), a.x, ".len += (", CType(elem), " *)", a.stack, "->top - (", CType(elem), " *)", to.start, ";");
+                            L(to.begun == YES ? "" : cat("if (", to.start, ") "), a.x, ".len += (", env.Type(elem), " *)", a.stack, "->top - (", env.Type(elem), " *)", to.start, ";");
                         break;
                     }
                     // Nobody looks at it before its end, unless that does not come.
-                    if (dropped.count(o.blocks[0].sink)) cg.L(a.x, ".len = 0;");
-                    if (o.kind == OP_BUILD_ASSIGN || Within(o)) cg.L(a.stack, "->top = ", a.x, ".base;");
+                    if (dropped.count(o.blocks[0].sink)) L(a.x, ".len = 0;");
+                    if (o.kind == OP_BUILD_ASSIGN || Within(o)) L(a.stack, "->top = ", a.x, ".base;");
                     Build(o);
-                    cg.L(a.x, ".len = (", CType(elem), " *)", a.stack, "->top - ", Start(a), ";");
+                    L(a.x, ".len = (", env.Type(elem), " *)", a.stack, "->top - ", Start(a), ";");
                     break;
                 }
                 to = { elem, a.x, Temp("int64_t"), "" };
                 // C gives a T[0] an element, which is copied with it.
-                if (cg.HasUninitSlots(Tree(a.type))) cg.L("memset(&", a.x, ", 0, sizeof ", a.x, ");");
-                cg.L(to.at, " = 0;");
+                if (HasEmpty(a.type)) L("memset(&", a.x, ", 0, sizeof ", a.x, ");");
+                L(to.at, " = 0;");
                 Build(o);
                 break;
             }
@@ -704,16 +724,16 @@ struct ToC {
                 sinks[o.blocks[0].sink] = { elem, "", "", stk, o.num, start };
                 if (tail) { Walk(o.blocks[0], &o); break; }
                 // One further in takes the place of that around it.
-                if (Within(o)) cg.L(stk, "->top = ", start, ";");
-                else cg.L(start, " = ", stk, "->top;");
+                if (Within(o)) L(stk, "->top = ", start, ";");
+                else L(start, " = ", stk, "->top;");
                 Build(o);
-                cg.L(counts[o.num], " = (", CType(elem), " *)", stk, "->top - (", CType(elem), " *)", start, ";");
+                L(counts[o.num], " = (", env.Type(elem), " *)", stk, "->top - (", env.Type(elem), " *)", start, ";");
                 break;
             }
             case OP_WRITE: {
                 auto &to = To(o.args[0]);
                 if (to.at.empty()) Raise(to.stack, to.elem, A(1));
-                else cg.L(to.x, ".e[", to.at, "++] = ", A(1), ";");
+                else L(to.x, ".e[", to.at, "++] = ", A(1), ";");
                 break;
             }
             case OP_COPY: {
@@ -723,9 +743,9 @@ struct ToC {
                 auto fixed = m.types[from.type].kind == T_FIXED;
                 auto size = fixed ? cat(m.types[from.type].count * SizeOf(to.elem)) : cat(LenOf(from), " * ", SizeOf(to.elem));
                 if (to.at.empty() && (!fixed || SizeOf(from.type) > LEAST_GAP)) Reach(to.stack + "->top", cat("(uint64_t)(", size, ")"));
-                cg.L("gs_memcpy(", to.at.empty() ? to.stack + "->top" : cat(to.x, ".e + ", to.at), ", ", Start(from), ", (size_t)(", size, "));");
-                if (to.at.empty()) cg.L(to.stack, "->top += ", size, ";");
-                else cg.L(to.at, " += ", LenOf(from), ";");
+                L("gs_memcpy(", to.at.empty() ? to.stack + "->top" : cat(to.x, ".e + ", to.at), ", ", Start(from), ", (size_t)(", size, "));");
+                if (to.at.empty()) L(to.stack, "->top += ", size, ";");
+                else L(to.at, " += ", LenOf(from), ";");
                 break;
             }
 
@@ -733,11 +753,11 @@ struct ToC {
             case OP_PRINT: {
                 auto s = Ours(o.num), start = Temp("uint8_t *");
                 sinks[o.blocks[0].sink] = { NOTYPE, "", "", s, -1, start };
-                cg.L(start, " = ", s, "->top;");
+                L(start, " = ", s, "->top;");
                 Walk(o.blocks[0], &o);
                 Written(s, "\n");
-                cg.L("gs_out_bytes(", start, ", ", s, "->top - ", start, ");");
-                cg.L(s, "->top = ", start, ";");
+                L("gs_out_bytes(", start, ", ", s, "->top - ", start, ");");
+                L(s, "->top = ", start, ";");
                 break;
             }
             case OP_RENDER: {
@@ -751,9 +771,9 @@ struct ToC {
             case OP_DROP: {
                 auto &from = sinks[get<SinkRef>(o.args[0]).id];
                 if (from.begun == NO) break;
-                if (from.begun == PERHAPS) cg.L("if (", from.start, ") ", from.stack, "->top = ", from.start, ";");
-                else if (!from.start.empty()) cg.L(from.stack, "->top = ", from.start, ";");
-                else cg.L(from.stack, "->top = ", from.x, ".base + ", from.x, ".len * ", SizeOf(from.elem), ";");
+                if (from.begun == PERHAPS) L("if (", from.start, ") ", from.stack, "->top = ", from.start, ";");
+                else if (!from.start.empty()) L(from.stack, "->top = ", from.start, ";");
+                else L(from.stack, "->top = ", from.x, ".base + ", from.x, ".len * ", SizeOf(from.elem), ";");
                 break;
             }
 
@@ -761,13 +781,13 @@ struct ToC {
             case OP_ASIDE: case OP_LEAVE: break;
 
             case OP_IF:
-                cg.L("if (", A(0), ") {");
+                L("if (", A(0), ") {");
                 Inside(o.blocks[0], &o);
                 if (!o.blocks[1].ops.empty()) {
-                    cg.L("} else {");
+                    L("} else {");
                     Inside(o.blocks[1], &o);
                 }
-                cg.L("}");
+                L("}");
                 break;
             case OP_SCOPE:
             case OP_BLOCK:
@@ -779,16 +799,16 @@ struct ToC {
             case OP_COUNT: {
                 if (auto to = Named()) *to = { &o, "", "" };
                 if (o.kind == OP_LOOP) {
-                    cg.L("for (;;) {");
+                    L("for (;;) {");
                 } else {
                     Define(o.blocks[0].binders[0]);
                     auto &i = values[o.blocks[0].binders[0]];
                     if (Fills(o)) break;
-                    cg.L("for (", i, " = ", A(0), "; ", i, " < ", A(1), "; ", i, "++) {");
+                    L("for (", i, " = ", A(0), "; ", i, " < ", A(1), "; ", i, "++) {");
                 }
                 Inside(o.blocks[0], &o);
                 if (auto to = Named()) Label(to->again);
-                cg.L("}");
+                L("}");
                 if (auto to = Named()) Label(to->out);
                 break;
             }
@@ -799,16 +819,16 @@ struct ToC {
                 auto &binders = o.blocks[0].binders;
                 for (auto v : binders) Define(v);
                 auto i = Temp("int64_t");
-                cg.L("for (", i, " = 0; ", i, " < ", LenOf(At(o.args[0])), "; ", i, "++) {");
-                cg.ind++;
+                L("for (", i, " = 0; ", i, " < ", LenOf(At(o.args[0])), "; ", i, "++) {");
+                env.ind++;
                 auto elem = Element(At(o.args[0]), i);
-                if (o.kind == OP_FOR) cg.L(values[binders[0]], " = ", elem.x, ";");
+                if (o.kind == OP_FOR) L(values[binders[0]], " = ", elem.x, ";");
                 else Refer(values[binders[0]], elem);
-                if (binders.size() > 1) cg.L(values[binders[1]], " = ", i, ";");
-                cg.ind--;
+                if (binders.size() > 1) L(values[binders[1]], " = ", i, ";");
+                env.ind--;
                 Inside(o.blocks[0], &o);
                 if (auto to = Named()) Label(to->again);
-                cg.L("}");
+                L("}");
                 if (auto to = Named()) Label(to->out);
                 break;
             }
@@ -817,8 +837,8 @@ struct ToC {
                 else if (around->kind == OP_RETURN_FROM) Bring(*around, o);
                 else Given(*around);
                 break;
-            case OP_BREAK: Given(*Named()->op); cg.L(Goto(Named()->out)); break;
-            case OP_CONTINUE: cg.L(Goto(Named()->again)); break;
+            case OP_BREAK: Given(*Named()->op); L(Goto(Named()->out)); break;
+            case OP_CONTINUE: L(Goto(Named()->again)); break;
 
             case OP_RETURN: {
                 if (o.blocks.empty()) { Return(o); break; }
@@ -830,14 +850,14 @@ struct ToC {
             }
             case OP_RETURN_FROM: ReturnFrom(o); break;
             case OP_ABORT: {
-                if (auto text = get_if<Text>(&o.args[0])) cg.L("gs_abort_msg((const uint8_t *)", CodeGen::CStr(text->s), ", ", text->s.size(), ", ", Loc(), ");");
-                else cg.L("gs_abort_msg(", A(0), ".data, ", A(0), ".len, ", Loc(), ");");
+                if (auto text = get_if<Text>(&o.args[0])) L("gs_abort_msg((const uint8_t *)", StringText(text->s), ", ", text->s.size(), ", ", Loc(), ");");
+                else L("gs_abort_msg(", A(0), ".data, ", A(0), ".len, ", Loc(), ");");
                 break;
             }
-            case OP_EXIT: cg.L("gs_exit(", A(0), ");"); break;
-            case OP_UNREACHABLE: cg.L("GS_UNREACHABLE(", Loc(), ");"); break;
+            case OP_EXIT: L("gs_exit(", A(0), ");"); break;
+            case OP_UNREACHABLE: L("GS_UNREACHABLE(", Loc(), ");"); break;
 
-            default: cg.Fail(LineOf(o.pos), cat("internal: C for ", Info(o.kind).name));
+            default: throw logic_error(cat("no C for ", Info(o.kind).name));       // Why has not refused it.
         }
     }
 
@@ -854,7 +874,7 @@ struct ToC {
         dests.assign(n, "");
         starts = counts = dests;
         for (size_t i = 0; i < n; i++) {
-            if (m.types[returned->results[i]].kind != T_GROW) continue;
+            if (!Grows(returned->results[i])) continue;
             dests[i] = cat("gs_dst", i);
             if (tail) continue;
             counts[i] = Temp("int64_t");
@@ -869,14 +889,14 @@ struct ToC {
         string own;
         size_t next = 0;
         for (size_t i = 0; i < f.results.size(); i++) {
-            auto grows = m.types[f.results[i]].kind == T_GROW;
+            auto grows = Grows(f.results[i]);
             auto x = grows ? counts[i] : Of(o.args[next++]);
             if (auto v = grows ? nullptr : get_if<Val>(&o.args[next - 1]); v && !v->Immediate() && !Given(v->id).empty()) continue;
-            if ((int)i == cg.curinfo->cret) own = " " + x;
-            else if (!tail) cg.L(grows ? "*gs_rl" : "*gs_r", i, " = ", x, ";");
+            if ((int)i == env.Own(index)) own = " " + x;
+            else if (!tail) L(grows ? "*gs_rl" : "*gs_r", i, " = ", x, ";");
         }
-        for (auto &s : cg.fdstsaves) cg.L(s);
-        cg.L("return", own, ";");
+        for (auto &s : env.restores) L(s);
+        L("return", own, ";");
     }
 
     // ---- A `return … from` ----
@@ -887,32 +907,32 @@ struct ToC {
 
     // The function that arrays can be brought to says where they go.
     void Receive() {
-        if (!cg.fromids.count(sp) || !Arrays(cg, sp)) return;
-        cg.EnsureFromChannels(sp);
+        auto to = env.To(index);
+        if (to.id < 0 || !Arrays(to)) return;
+        env.Declare(to);
         for (size_t i = 0; i < f.results.size(); i++) {
-            if (m.types[f.results[i]].kind != T_GROW) continue;
-            auto to = cat("gs_fdst_", cg.fromids.at(sp), "_", i), before = Variable("", "gs_stack *", false);
-            cg.L(before, " = ", to, "; ", to, " = gs_dst", i, ";");
-            cg.fdstsaves.push_back(cat(to, " = ", before, ";"));
+            if (!Grows(f.results[i])) continue;
+            auto goes = cat("gs_fdst_", to.id, "_", i), before = Variable("", "gs_stack *", false);
+            L(before, " = ", goes, "; ", goes, " = gs_dst", i, ";");
+            env.restores.push_back(cat(goes, " = ", before, ";"));
         }
     }
 
     // The values.
     void Bring(const Op &ret, const Op &o) {
-        auto &to = m.functions[ret.callee];
+        auto to = env.To(ret.callee);
         size_t next = 0;
-        for (size_t i = 0; i < to.results.size(); i++)
-            if (m.types[to.results[i]].kind != T_GROW) cg.L("gs_lret_", cg.fromids.at(t.table[ret.callee].spec), "_", i, " = ", Of(o.args[next++]), ";");
+        for (size_t i = 0; i < to.grows.size(); i++) if (!to.grows[i]) L("gs_lret_", to.id, "_", i, " = ", Of(o.args[next++]), ";");
     }
 
     void ReturnFrom(const Op &o) {
         auto &to = m.functions[o.callee];
-        auto spec = t.table[o.callee].spec;
-        auto id = cg.fromids.at(spec);
-        cg.EnsureFromChannels(spec);
+        auto goal = env.To(o.callee);
+        auto id = goal.id;
+        env.Declare(goal);
         if (o.blocks.empty()) {
             Bring(o, o);
-            cg.PropagateReturn(cat(id));
+            env.Leave(id);
             return;
         }
         auto outer = Begin(o);
@@ -920,9 +940,9 @@ struct ToC {
         auto stays = aside < 0 && Apart(o.blocks[1]);
         vector<Waiting> waiting;
         for (size_t i = 0; i < to.results.size(); i++) {
-            if (m.types[to.results[i]].kind != T_GROW) continue;
+            if (!Grows(to.results[i])) continue;
             auto own = aside < 0 ? "" : Ours(aside + (int)waiting.size());
-            if (own.empty()) cg.L(dests[i] = Temp("gs_stack *"), " = gs_fdst_", id, "_", i, ";");
+            if (own.empty()) L(dests[i] = Temp("gs_stack *"), " = gs_fdst_", id, "_", i, ";");
             else dests[i] = own;
             waiting.push_back({ starts[i], stays ? "" : Temp("int64_t"), own });
         }
@@ -930,17 +950,17 @@ struct ToC {
         if (!Ends(o.blocks[0]) || o.blocks[0].ops.back().kind == OP_PRODUCE) {
             size_t next = 0;
             for (size_t i = 0; i < to.results.size(); i++) {
-                if (m.types[to.results[i]].kind != T_GROW) continue;
+                if (!Grows(to.results[i])) continue;
                 auto &w = waiting[next++];
-                cg.L("gs_lret_", id, "_", i, " = ", counts[i], ";");
-                if (stays) { cg.L("gs_fval_", id, "_", i, " = ", w.start, ";"); continue; }
-                cg.L(w.size, " = ", counts[i], " * ", SizeOf(m.types[to.results[i]].sub), ";");
+                L("gs_lret_", id, "_", i, " = ", counts[i], ";");
+                if (stays) { L("gs_fval_", id, "_", i, " = ", w.start, ";"); continue; }
+                L(w.size, " = ", counts[i], " * ", SizeOf(m.types[to.results[i]].sub), ";");
                 // Until it goes on, it is not there.
-                if (w.own.empty()) cg.L(dests[i], "->top = ", w.start, ";");
+                if (w.own.empty()) L(dests[i], "->top = ", w.start, ";");
             }
             Walk(o.blocks[1], &o);
-            if (!stays) Land(spec, waiting);
-            cg.PropagateReturn(cat(id));
+            if (!stays) Land(goal, waiting);
+            env.Leave(id);
         }
         tie(returned, dests, starts, counts, tail) = std::move(outer);
     }
@@ -950,36 +970,36 @@ struct ToC {
     struct Waiting { string start, size, own; };
 
     // Those of a `return … from` that has come out of a call.
-    void TakeOff(FnSpec *to, const vector<Waiting> &waiting) {
+    void TakeOff(const Around::Goal &to, const vector<Waiting> &waiting) {
         auto next = waiting.begin();
-        for (size_t i = 0; i < to->rets.size(); i++) {
-            if (cg.IsFix(to->rets[i])) continue;
+        for (size_t i = 0; i < to.grows.size(); i++) {
+            if (!to.grows[i]) continue;
             auto &w = *next++;
-            auto stk = cat("gs_fdst_", cg.fromids.at(to), "_", i), at = cat("gs_fval_", cg.fromids.at(to), "_", i);
-            cg.L(w.size, " = ", stk, "->top - ", at, ";");
+            auto stk = cat("gs_fdst_", to.id, "_", i), at = cat("gs_fval_", to.id, "_", i);
+            L(w.size, " = ", stk, "->top - ", at, ";");
             if (w.own.empty()) {
-                cg.L(w.start, " = ", at, ";");
+                L(w.start, " = ", at, ";");
             } else {
-                cg.L(w.start, " = ", w.own, "->top;");
+                L(w.start, " = ", w.own, "->top;");
                 Reach(w.start, "(uint64_t)" + w.size);
-                cg.L("memcpy(", w.start, ", ", at, ", (size_t)", w.size, ");");
-                cg.L(w.own, "->top += ", w.size, ";");
+                L("memcpy(", w.start, ", ", at, ", (size_t)", w.size, ");");
+                L(w.own, "->top += ", w.size, ";");
             }
-            cg.L(stk, "->top = ", at, ";");
+            L(stk, "->top = ", at, ";");
         }
     }
     // They go on from where the stacks end now.
-    void Land(FnSpec *to, const vector<Waiting> &waiting) {
+    void Land(const Around::Goal &to, const vector<Waiting> &waiting) {
         auto next = waiting.begin();
-        for (size_t i = 0; i < to->rets.size(); i++) {
-            if (cg.IsFix(to->rets[i])) continue;
+        for (size_t i = 0; i < to.grows.size(); i++) {
+            if (!to.grows[i]) continue;
             auto &w = *next++;
-            auto stk = cat("gs_fdst_", cg.fromids.at(to), "_", i), at = cat("gs_fval_", cg.fromids.at(to), "_", i);
-            cg.L(at, " = ", stk, "->top;");
+            auto stk = cat("gs_fdst_", to.id, "_", i), at = cat("gs_fval_", to.id, "_", i);
+            L(at, " = ", stk, "->top;");
             Reach(at, "(uint64_t)" + w.size);
-            cg.L(w.own.empty() ? "memmove(" : "memcpy(", at, ", ", w.start, ", (size_t)", w.size, ");");
-            cg.L(stk, "->top += ", w.size, ";");
-            if (!w.own.empty()) cg.L(w.own, "->top = ", w.start, ";");
+            L(w.own.empty() ? "memmove(" : "memcpy(", at, ", ", w.start, ", (size_t)", w.size, ");");
+            L(stk, "->top += ", w.size, ";");
+            if (!w.own.empty()) L(w.own, "->top = ", w.start, ";");
         }
     }
 
@@ -991,20 +1011,20 @@ struct ToC {
         vector<Waiting> waiting(Brings(o));
         if (to.empty()) waiting.clear();
         for (size_t i = 0; i < waiting.size(); i++) waiting[i] = { Temp("uint8_t *"), Temp("int64_t"), aside < 0 ? "" : Ours(aside + (int)i) };
-        auto alone = t.table[o.callee].spec->needs.size() == 1;
+        auto alone = env.Leaving(o.callee).size() == 1;     // With those that no array is brought to.
         auto Each = [&](auto what) {
-            for (auto spec : to) {
-                if (alone) { what(spec); continue; }
-                cg.L("if (gs_rf == ", cg.fromids.at(spec), ") {");
-                cg.ind++;
-                what(spec);
-                cg.ind--;
-                cg.L("}");
+            for (auto &goal : to) {
+                if (alone) { what(goal); continue; }
+                L("if (gs_rf == ", goal.id, ") {");
+                env.ind++;
+                what(goal);
+                env.ind--;
+                L("}");
             }
         };
-        Each([&](auto spec) { cg.EnsureFromChannels(spec); TakeOff(spec, waiting); });
+        Each([&](auto &goal) { env.Declare(goal); TakeOff(goal, waiting); });
         Walk(o.blocks[0], &o);
-        Each([&](auto spec) { Land(spec, waiting); });
+        Each([&](auto &goal) { Land(goal, waiting); });
     }
 
     static bool Ends(const Block &b) { return !b.ops.empty() && Info(b.ops.back().kind).Has('E'); }
@@ -1035,24 +1055,35 @@ struct ToC {
         if (!n || b->ops[n - 1].kind != OP_CALL) return nullptr;
         auto &call = b->ops[n - 1];
         // What follows if it was left comes after it.
-        if (!call.blocks.empty() || !cg.fdstsaves.empty()) return nullptr;
+        if (!call.blocks.empty() || !env.restores.empty()) return nullptr;
         // All that grow have to be this function's results, each once.
         size_t grow = 0;
-        for (auto t : f.results) grow += m.types[t].kind == T_GROW;
+        for (auto t : f.results) grow += Grows(t);
         set<int> given;
         for (auto &a : call.args) if (auto s = get_if<SinkRef>(&a)) if (!given.insert(s->id).second) return nullptr;
-        if (grow != into.size() || given != into || Fills(ret.blocks[0], into, call)) return nullptr;
+        // An earlier region for one of them may have been left. What that built goes back to where it began.
+        if (grow != into.size() || given != into || Fills(ret.blocks[0], into, call) || BuildsIn(ret.blocks[0]) != into.size()) return nullptr;
         vector<Operand> values;
         for (auto v : call.results) values.push_back(Val { v });
         if (values != (gives ? gives->args : vector<Operand> {})) return nullptr;
         // C's own result is the same one for both.
         auto Own = [&](const Function &g, int cret) {
             auto nth = -1;
-            for (auto i = 0; i <= cret; i++) nth += m.types[g.results[i]].kind != T_GROW;
+            for (auto i = 0; i <= cret; i++) nth += !Grows(g.results[i]);
             return nth;
         };
         auto &callee = m.functions[call.callee];
-        return Own(f, cg.curinfo->cret) == Own(callee, cg.sinfo.at(t.table[call.callee].spec).cret) ? &call : nullptr;
+        return Own(f, env.Own(index)) == Own(callee, env.Own(call.callee)) ? &call : nullptr;
+    }
+
+    // How many regions there are for the results of the return that this block is in.
+    static size_t BuildsIn(const Block &b) {
+        size_t n = 0;
+        for (auto &o : b.ops) {
+            n += o.kind == OP_BUILD_RESULT;
+            if (o.kind != OP_RETURN && o.kind != OP_RETURN_FROM) for (auto &inner : o.blocks) n += BuildsIn(inner);
+        }
+        return n;
     }
 
     // Whether something else than the call writes to one of the sinks.
@@ -1065,7 +1096,7 @@ struct ToC {
     }
 
     Spot Whole(int storage) const { return { places[storage], f.storage[storage].type, stacks[storage] }; }
-    int64_t SizeOf(TypeId ty) { return cg.FixedSize(Tree(ty)); }
+    int64_t SizeOf(TypeId ty) const { return m.RoomOf(ty).size; }
 
     // Behind each data stack lies a gap that ends the program when it is touched, and behind that can be another
     // stack. What is written from front to back always touches it, but memcpy and memset need not begin at the front,
@@ -1076,7 +1107,7 @@ struct ToC {
     void Reach(const string &top, const string &size) {
         auto i = Temp("uint64_t");
         // Someone may want no gap.
-        cg.L("for (", i, " = GS_STACK_GAP; ", i, " && ", i, " < ", size, "; ", i, " += GS_STACK_GAP) { ", Touch(top, i), " }");
+        L("for (", i, " = GS_STACK_GAP; ", i, " && ", i, " < ", size, "; ", i, " += GS_STACK_GAP) { ", Touch(top, i), " }");
     }
     string Touch(const string &x, const string &nth) {
         auto b = Temp("uint8_t");
@@ -1086,8 +1117,8 @@ struct ToC {
 
     // An element at the top of a data stack.
     void Raise(const string &stack, TypeId elem, const string &x) {
-        cg.L("*(", CType(elem), " *)", stack, "->top = ", x, ";");
-        cg.L(stack, "->top += ", SizeOf(elem), ";");
+        L("*(", env.Type(elem), " *)", stack, "->top = ", x, ";");
+        L(stack, "->top += ", SizeOf(elem), ";");
     }
 
     // C compilers make one memset of a loop that does nothing but fill an array. So before it, it is
@@ -1097,7 +1128,7 @@ struct ToC {
         vector<const Op *> before;
         const Op *fills = nullptr;
         if (!Fills(loop.blocks[0], before, fills) || !fills) return false;
-        for (auto o : before) if (!folds->Has(*o)) for (auto v : o->results) Define(v);
+        for (auto o : before) Results(*o);
         auto into = fills->kind == OP_PUSH ? &get<Place>(fills->args[0]) : nullptr;
         auto elem = into ? m.types[At(*into).type].sub : sinks[get<SinkRef>(fills->args[0]).id].elem;
         auto &i = values[loop.blocks[0].binders[0]];
@@ -1105,14 +1136,14 @@ struct ToC {
         auto n = cat("(uint64_t)", hi, lo == "0" ? "" : cat(" - (uint64_t)", lo));      // An i32 could overflow.
         // `find`: what it takes to know the stack.
         auto Much = [&](auto stack, auto find) {
-            cg.L("if (", hi, " > ", lo, " && ", n, " > GS_STACK_GAP / ", SizeOf(elem), ") {");
-            cg.ind++;
+            L("if (", hi, " > ", lo, " && ", n, " > GS_STACK_GAP / ", SizeOf(elem), ") {");
+            env.ind++;
             find();
             auto top = stack() + "->top";
-            cg.L("if (", n, " > GS_STACK_RESERVE / ", SizeOf(elem), ") gs_stack_overflow(", top, ");");
+            L("if (", n, " > GS_STACK_RESERVE / ", SizeOf(elem), ") gs_stack_overflow(", top, ");");
             Reach(top, cat("(", n, ") * ", SizeOf(elem)));
-            cg.ind--;
-            cg.L("}");
+            env.ind--;
+            L("}");
         };
         auto whole = before.empty();
         // In a loop, a C compiler would store the top for each byte, since a byte could be a part of it.
@@ -1122,28 +1153,28 @@ struct ToC {
             auto v = get_if<Val>(&x);
             auto same = !v || v->Immediate() || v->id != loop.blocks[0].binders[0];
             if (same && (e.kind == T_BOOL || (e.kind == T_INT && e.bits == 8))) {
-                cg.L("memset(", stack, "->top, ", Of(x), ", (size_t)(", n, "));");
-                cg.L(stack, "->top += ", n, ";");
+                L("memset(", stack, "->top, ", Of(x), ", (size_t)(", n, "));");
+                L(stack, "->top += ", n, ";");
                 return;
             }
-            auto to = Temp(cat(CType(elem), " *"));
-            cg.L(to, " = (", CType(elem), " *)", stack, "->top;");
-            cg.L("for (", i, " = ", lo, "; ", i, " < ", hi, "; ", i, "++) *", to, "++ = ", Of(x), ";");
-            cg.L(stack, "->top = (uint8_t *)", to, ";");
+            auto to = Temp(cat(env.Type(elem), " *"));
+            L(to, " = (", env.Type(elem), " *)", stack, "->top;");
+            L("for (", i, " = ", lo, "; ", i, " < ", hi, "; ", i, "++) *", to, "++ = ", Of(x), ";");
+            L(stack, "->top = (uint8_t *)", to, ";");
         };
         if (!into) {
             auto &to = sinks[get<SinkRef>(fills->args[0]).id];
             if (!to.at.empty()) return false;
             Much([&] { return to.stack; }, [] {});
             if (!whole) return false;
-            cg.L("if (", hi, " > ", lo, ") {");
-            cg.ind++;
+            L("if (", hi, " > ", lo, ") {");
+            env.ind++;
             auto was = to.begun;
             To(fills->args[0]);
             Fill(to.stack);
             if (was != YES) to.begun = PERHAPS;
-            cg.ind--;
-            cg.L("}");
+            env.ind--;
+            L("}");
             return true;
         }
         // If the loop loads nothing, this leads to the same array each time.
@@ -1151,12 +1182,12 @@ struct ToC {
             auto a = At(*into);
             Much([&] { return a.stack; }, [] {});
             if (!whole) return false;
-            cg.L("if (", hi, " > ", lo, ") {");
-            cg.ind++;
+            L("if (", hi, " > ", lo, ") {");
+            env.ind++;
             Fill(a.stack);
-            cg.L(LenOf(a), " += (int64_t)(", n, ");");
-            cg.ind--;
-            cg.L("}");
+            L(LenOf(a), " += (int64_t)(", n, ");");
+            env.ind--;
+            L("}");
             return true;
         }
         // It may be the loop itself that finds the array. If where it is comes from the loop's own number, it can be
@@ -1171,7 +1202,7 @@ struct ToC {
         for (auto o : before) if (any_of(o->args.begin(), o->args.end(), Varies)) varies.insert(o->results.begin(), o->results.end());
         if (Varies(*into)) return false;
         Much([&] { return At(*into).stack; }, [&] {
-            cg.L(i, " = ", lo, ";");
+            L(i, " = ", lo, ";");
             for (auto o : before) Do(*o, nullptr);
         });
         return false;
@@ -1182,7 +1213,7 @@ struct ToC {
             if (o.kind == OP_SCOPE) { if (!Fills(o.blocks[0], before, fills)) return false; continue; }
             if (fills) return false;
             if (o.kind == OP_PUSH || o.kind == OP_WRITE) fills = &o;
-            else if (o.kind == OP_LOAD || o.kind == OP_REF || o.kind == OP_WRAP || (o.kind == OP_CONV && Widens(StorageOf(TypeOf(o.args[0])), StorageOf(o.type)))) before.push_back(&o);
+            else if (o.kind == OP_LOAD || o.kind == OP_REF || o.kind == OP_WRAP || (o.kind == OP_CONV && HasAllOf(m.types[o.type], m.types[TypeOf(o.args[0])]))) before.push_back(&o);
             else return false;
         }
         return true;
@@ -1192,7 +1223,7 @@ struct ToC {
     string Ours(int num) {
         auto &s = ours[num];
         if (s.empty()) s = Variable("", "gs_stack *", false);
-        cg.L(s, " = ", cg.SpIdx(num), ";");
+        L(s, " = ", env.Stack(num), ";");
         return s;
     }
 
@@ -1200,181 +1231,140 @@ struct ToC {
     void Written(const string &stack, const string &text) {
         if (text.empty()) return;
         if (text.size() > LEAST_GAP) Reach(stack + "->top", cat(text.size()));
-        cg.L("GS_MEMCPY(", stack, "->top, ", cg.StrRaw(text), ", ", text.size(), ");");
-        cg.L(stack, "->top += ", text.size(), ";");
+        L("GS_MEMCPY(", stack, "->top, ", env.Bytes(text), ", ", text.size(), ");");
+        L(stack, "->top += ", text.size(), ";");
     }
     // and that of what is somewhere (spec §3.7). `inside`: it is an element.
     void Render(const string &stack, const Spot &a, bool inside) {
         auto top = stack + "->top";
-        auto Put = [&](const char *how, const string &x) { cg.L(top, " += gs_fmt_", how, "(", top, ", ", x, ");"); };
+        auto Put = [&](const char *how, const string &x) { L(top, " += gs_fmt_", how, "(", top, ", ", x, ");"); };
         auto &t = m.types[a.type];
         if (t.kind == T_BOOL) { Put("bool", a.x); return; }
-        if (t.kind == T_INT) { Put(StorageOf(a.type) == IS_U64 ? "u64" : "i64", a.x); return; }
+        if (t.kind == T_INT) { Put(t.bits == 64 && !t.sign ? "u64" : "i64", a.x); return; }
         if (t.kind == T_REF) { Render(stack, Behind(a), inside); return; }
-        auto elem = CType(t.sub);
+        auto elem = env.Type(t.sub);
         auto at = Temp(elem + " *"), n = Temp("int64_t");
-        cg.L(at, " = ", Start(a), "; ", n, " = ", LenOf(a), ";");
-        if (m.types[t.sub].kind == T_INT && StorageOf(t.sub) == IS_U8) {
+        L(at, " = ", Start(a), "; ", n, " = ", LenOf(a), ";");
+        if (auto &e = m.types[t.sub]; e.kind == T_INT && e.bits == 8 && !e.sign) {
             if (inside) { Put("quoted", cat(at, ", ", n)); return; }
             Reach(top, "(uint64_t)" + n);
-            cg.L("gs_memcpy(", top, ", ", at, ", (size_t)", n, "); ", top, " += ", n, ";");
+            L("gs_memcpy(", top, ", ", at, ", (size_t)", n, "); ", top, " += ", n, ";");
             return;
         }
         Written(stack, "[");
         auto i = Temp("int64_t");
-        cg.L("for (", i, " = 0; ", i, " < ", n, "; ", i, "++) {");
-        cg.ind++;
-        cg.L("if (", i, ") {");
-        cg.ind++;
+        L("for (", i, " = 0; ", i, " < ", n, "; ", i, "++) {");
+        env.ind++;
+        L("if (", i, ") {");
+        env.ind++;
         Written(stack, ", ");
-        cg.ind--;
-        cg.L("}");
+        env.ind--;
+        L("}");
         Render(stack, { cat(at, "[", i, "]"), t.sub, "" }, true);
-        cg.ind--;
-        cg.L("}");
+        env.ind--;
+        L("}");
         Written(stack, "]");
+    }
+
+    string Same(TypeId t, const string &a, const string &b) const {
+        auto &i = m.types[t];
+        if (i.kind == T_REF && Grows(i.sub)) return cat("(", a, ".hdr == ", b, ".hdr)");
+        if (i.kind == T_SLICE) return cat("(", a, ".data == ", b, ".data && ", a, ".len == ", b, ".len)");
+        return cat("(", a, " == ", b, ")");
+    }
+    // Whether there is a T[0] in it.
+    bool HasEmpty(TypeId t) const {
+        for (; m.types[t].kind == T_FIXED; t = m.types[t].sub) if (!m.types[t].count) return true;
+        return false;
     }
 
     // The divisor is not 0. The helpers look for that once more.
     void Divide(const Op &o, const string &a, const string &b, const string &loc) {
-        auto s = StorageOf(TypeOf(o.args[0]));
+        auto &t = m.types[TypeOf(o.args[0])];
         // gs_mod_ keeps the remainder in a variable.
-        auto x = cat("gs_", Info(o.kind).name, "_", CodeGen::IntSfx(s), "(", o.kind == OP_MOD && !IsUnsigned(s) ? Temp("int64_t") + ", " : "", a, ", ", b, ", ", loc, ")");
-        cg.L(values[o.results[0]], " = ", cg.DivQ(CodeGen::IntCT(s), x, b), ";");
+        auto x = cat("gs_", Info(o.kind).name, "_", Suffix(t), "(", o.kind == OP_MOD && t.sign ? Temp("int64_t") + ", " : "", a, ", ", b, ", ", loc, ")");
+        L(values[o.results[0]], " = ", Quotient(IntType(t), x, b), ";");
     }
 
-    static bool Widens(IntStorage from, IntStorage to) {
-        return from == to || (from != IS_U64 && IntRange(from).first >= IntRange(to).first && IntRange(from).second <= IntRange(to).second);
-    }
     string Convert(const Op &o, const string &x, const string &loc) {
-        auto from = StorageOf(TypeOf(o.args[0])), to = StorageOf(o.type);
-        auto name = cat("\"", IntStorageName(to), "\", ", loc);
-        if (Widens(from, to)) return cat("(", CodeGen::IntCT(to), ")(", x, ")");
-        auto [lo, hi] = IntRange(to);
-        if (from == IS_U64) return cat("(", CodeGen::IntCT(to), ")GS_RANGE_U(", x, ", ", (uint64_t)hi, "ULL, ", name, ")");
-        return cat("(", CodeGen::IntCT(to), ")GS_RANGE((int64_t)(", x, "), ", CodeGen::IntStr(lo), ", ", CodeGen::IntStr(hi), ", ", name, ")");
+        auto &from = m.types[TypeOf(o.args[0])], &to = m.types[o.type];
+        auto name = cat("\"", Suffix(to), "\", ", loc);
+        if (HasAllOf(to, from)) return cat("(", IntType(to), ")(", x, ")");
+        auto [lo, hi] = RangeOf(to);
+        if (from.bits == 64 && !from.sign) return cat("(", IntType(to), ")GS_RANGE_U(", x, ", ", (uint64_t)hi, "ULL, ", name, ")");
+        return cat("(", IntType(to), ")GS_RANGE((int64_t)(", x, "), ", IntText(lo), ", ", IntText(hi), ", ", name, ")");
     }
 
     void Call(const Op &o) {
-        auto to = t.table[o.callee].spec;
         auto &callee = m.functions[o.callee];
-        auto &info = cg.sinfo.at(to);
-        auto line = LineOf(o.pos);
-        vector<string> args;
         auto n = callee.params.size();
+        vector<string> args;
         set<int> lent;
         if (auto it = place->early.find(&o); it != place->early.end()) for (auto local : it->second) Do(*local, nullptr);
         for (auto v : o.results) {
             if (auto it = place->lands.find(v); it != place->lands.end()) values[v] = places[it->second];
             if (auto x = Given(v); !x.empty()) values[v] = x;
         }
-        // Of a captured variable, or a parameter that is storage, what is handed to it.
-        auto With = [&](const VarDef *vd) {
-            auto &with = t.table[o.callee].with;
-            return get<StorageRef>(o.args[n + (find(with.begin(), with.end(), vd) - with.begin())]).id;
-        };
-        size_t next = 0;
-        for (size_t i = 0; i < to->params.size(); i++) {
-            auto type = to->argtypes[i];
-            if (cg.IsResz(type)) {
-                auto id = With(to->params[i]);
-                args.push_back(places[id]);
-                args.push_back(stacks[id]);
+        for (auto [with, nth] : env.Order(o.callee)) {
+            if (with) {
+                auto id = get<StorageRef>(o.args[n + nth]).id;
+                auto owned = callee.storage[callee.with[nth]].kind == L_OWNED;
+                args.push_back(owned ? places[id] : Address(places[id]));
+                if (Grows(f.storage[id].type)) args.push_back(stacks[id]);
                 continue;
             }
-            auto x = Of(o.args[next++]);
-            if (cg.PtrAbi(type)) {
-                // The callee may write to it, unless both generators know that it does not. Then nothing may
-                // change it meanwhile.
-                auto v = get<Val>(o.args[next - 1]).id;
-                auto from = place->loads.count(v) ? place->from.at(v) : -1;
-                // Two parameters are never in the same place: `.==` could tell, and more.
-                if (from >= 0 ? place->Alone(from) && Keeps(to, i) && lent.insert(from).second : place->dying.count(v) > 0) { args.push_back(Address(x)); continue; }
-                auto copy = Temp(cg.CT(type));
-                cg.L(copy, " = ", x, ";");
-                args.push_back(cat("&", copy));
-            } else {
-                cg.PushArg(args, type, false, x);
-            }
-        }
-        // The captured variables, in the other generator's order.
-        for (auto vd : info.freevars) {
-            auto id = With(vd);
-            args.push_back(Address(places[id]));
-            if (m.types[f.storage[id].type].kind == T_GROW) args.push_back(stacks[id]);
+            auto type = callee.values[callee.params[nth]].type;
+            auto x = Of(o.args[nth]);
+            if (!ByPointer(m, type)) { env.Push(args, type, x); continue; }
+            // The callee may write to it, unless it is known that it does not. Then nothing may change it meanwhile.
+            auto v = get<Val>(o.args[nth]).id;
+            auto from = place->loads.count(v) ? place->from.at(v) : -1;
+            // Two parameters are never in the same place: `.==` could tell, and more.
+            if (from >= 0 ? place->Alone(from) && env.Keeps(o.callee, nth) && lent.insert(from).second : place->dying.count(v) > 0) { args.push_back(Address(x)); continue; }
+            auto copy = Temp(env.Type(type));
+            L(copy, " = ", x, ";");
+            args.push_back(cat("&", copy));
         }
         string own;
         auto into = n + callee.with.size();
-        next = 0;
+        size_t next = 0;
         // Where those of this function's results go that are values, if it gives what the call does.
         vector<string> direct;
-        for (size_t i = 0; &o == tail && i < f.results.size(); i++) if (m.types[f.results[i]].kind != T_GROW) direct.push_back(cat("gs_r", i));
-        // The top of a stack need not be where its count ends when a function of the other
-        // generator returns.
+        for (size_t i = 0; &o == tail && i < f.results.size(); i++) if (!Grows(f.results[i])) direct.push_back(cat("gs_r", i));
         struct Built { const Sink *to; string start, count; };
         vector<Built> built;
         for (size_t i = 0; i < callee.results.size(); i++) {
-            if (m.types[callee.results[i]].kind == T_GROW) {
+            if (Grows(callee.results[i])) {
                 auto &to = To(o.args[into++]);
                 args.push_back(to.stack);
                 if (&o == tail) { args.push_back(cat("gs_rl", to.result)); continue; }
                 built.push_back({ &to, Temp("uint8_t *"), Temp("gs_i64") });
                 args.push_back(cat("&", built.back().count));
-                cg.L(built.back().start, " = ", to.stack, "->top;");
+                L(built.back().start, " = ", to.stack, "->top;");
                 continue;
             }
             auto &x = values[o.results[next++]];
-            if ((int)i == info.cret) own = x;
+            if ((int)i == env.Own(o.callee)) own = x;
             else args.push_back(&o == tail ? direct[next - 1] : Address(x));
         }
-        cg.stknext = o.num;
-        // With what else the callee takes, and what follows if it was left by a
-        // `return … from`: then it has given nothing.
-        // Before it goes on from there, there can be something to do.
-        cg.norfcheck = !o.blocks.empty() && o.blocks[0].ops[0].kind != OP_LEAVE;
-        cg.EmitSpecInvoke(to, info.cname, args, {}, line, own, false);
-        if (exchange(cg.norfcheck, false)) {
-            cg.L("if (gs_rf) {");
-            cg.ind++;
+        // If it was left by a `return … from`, it has given nothing. Before it goes on from there, there can be
+        // something to do.
+        auto first = !o.blocks.empty() && o.blocks[0].ops[0].kind != OP_LEAVE;
+        env.Invoke(o.callee, args, o.num, o.pos, own, !first);
+        if (first) {
+            L("if (gs_rf) {");
+            env.ind++;
             Left(o);
-            cg.EmitRfCheck(to);
-            cg.ind--;
-            cg.L("}");
+            env.Check(o.callee);
+            env.ind--;
+            L("}");
         }
-        for (auto &b : built) cg.L(b.to->stack, "->top = ", b.start, " + ", b.count, " * ", SizeOf(b.to->elem), ";");
-    }
-};
-
-// ---- Which functions ---------------------------------------------------------
-
-// GOOSE_IR says which of the functions that can be printed are: `all` of them, as without
-// it, or `none`. For finding a wrong one: `chance:SEED:PERCENT`, `range:FROM:TO` by their
-// number in the program, or their names with commas between.
-struct Choice {
-    string how = "all";
-    int seen = 0;
-
-    Choice() { if (auto e = getenv("GOOSE_IR")) how = e; }
-
-    bool Takes(const string &name) {
-        auto nth = seen++;
-        if (how == "all") return true;
-        auto Numbers = [&](size_t at) {
-            char *end;
-            auto a = strtoull(how.c_str() + at, &end, 10);
-            return pair { a, *end == ':' ? strtoull(end + 1, nullptr, 10) : 0 };
-        };
-        if (how.starts_with("chance:")) {
-            auto [seed, percent] = Numbers(7);
-            auto h = 14695981039346656037ull ^ seed * 0x9e3779b97f4a7c15ull;
-            for (auto c : name) h = (h ^ (uint8_t)c) * 1099511628211ull;
-            return (h ^ h >> 32) % 100 < percent;
+        for (auto &b : built) {
+            auto end = cat(b.start, " + ", b.count, " * ", SizeOf(b.to->elem));
+            // The top of a stack need not be where its count ends when a function of the other generator returns.
+            if (env.mixed) L(b.to->stack, "->top = ", end, ";");
+            else L("GS_TOP_AT(", b.to->stack, ", ", end, ");");
         }
-        if (how.starts_with("range:")) {
-            auto [from, to] = Numbers(6);
-            return (uint64_t)nth >= from && (uint64_t)nth < to;
-        }
-        return cat(",", how, ",").find(cat(",", name, ",")) != string::npos;
     }
 };
 

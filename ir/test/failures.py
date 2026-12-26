@@ -126,6 +126,12 @@ fn main() { f(1); }
 """,
 ]
 
+# More than fit, even if their number times 8 wraps around to a small one. Of the C of the compiler's own generator,
+# clang makes one memset, which has only a few bytes to write then. So this is for a C compiler that does not.
+WRAPS = [
+    "fn fill(a: i64[>..]&, n: i64) { for i in n { a.push(0); } }\nfn main() {\n    let a: i64[>..] = [];\n    var n = 1;\n    for i in 61 { n = n * 2; }\n    fill(a, n + 1);\n    print(a.len);\n}\n",
+]
+
 # The compiler's own generator gives something else for these: it has a result where the
 # caller wants it, and lets what the same `return` does after that change it.
 OTHERWISE = ["""fn changed(n: i64) -> i64[>..], i64 { var out: i64[>..] = [n, 1]; return out, { out.push(5); out[0] = 7; out.len }; }

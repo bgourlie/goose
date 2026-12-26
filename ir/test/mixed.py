@@ -35,7 +35,7 @@ from mmap import PAGESIZE
 from pathlib import Path
 
 from compare import MADE, NOT_COVERED, VOID, difference, endless, readable, refusal, run
-from failures import OTHERWISE, PROGRAMS
+from failures import OTHERWISE, PROGRAMS, WRAPS
 from randoms import program
 
 HERE = Path(__file__).resolve().parent
@@ -60,7 +60,7 @@ ASIDE = {"exits.goose": ["leave"], "tied.goose": ["main", "build", "first", "sec
          "bringing.goose": ["both", "one", "count", "past", "goes", "either", "single", "beyond", "adds", "logs"],
          "private.goose": ["main", "inner", "inner2", "inner3", "inner4", "outer", "outer2", "outer3", "outer4"]}
 # How often the functions of handed.goose copy an array of 40 numbers.
-COPIES = {"sliced": 1, "makes": 1, "args": 15, "gives": 1, "results": 21, "turns": 1, "two": 3, "byrefs": 1, "keeps": 4, "deep": 1, "leaves": 2, "part": 1, "some": 1,
+COPIES = {"sliced": 1, "makes": 1, "arguments": 15, "gives": 1, "results": 21, "turns": 1, "two": 3, "byrefs": 1, "keeps": 4, "deep": 1, "leaves": 2, "part": 1, "some": 1,
           "rows": 11, "large": 3, "quiet": 2, "views": 1, "captured": 1, "calls": 1, "elements": 2, "between": 2, "stored": 8, "own": 2, "ends": 2, "picks": 2, "joins": 2, "either": 1}
 # And how many variables for such an array they have together. More would not be copies, but recursions would not get as deep.
 ROOM = 65
@@ -324,7 +324,8 @@ def failing(args, file):
         want = run(args, [args.goose_ir, "run", "--stdlib", args.stdlib, *debug, str(file)])
         for choice in ("all", *HALVES.get(file.name, [])):
             got = goose(args, choice, *debug, file)
-            if got != want:
+            # What the interpreter has no room for may be more than a stack has, too.
+            if got != want and not (endless(got) and endless(want) and got[1] == want[1]):
                 return differ(choice, got, want, file, *debug)
     return None
 
@@ -348,17 +349,25 @@ TAKES = {
 ROOMS = [(take, called, more) for take in TAKES for called in ("print(f(1));", "let n = f(1); print(n);") for more in (-9999, 0, 1, 1 << 20, (1 << 20) + 1, 3 << 20, 1 << 29)]
 
 
-def room(args, small, take, called, more):
-    """A function that takes so much of a stack, which has about 1 MB. If that does not fit, to the byte, the program has to end
-    before anything behind the stack is touched."""
+RESERVE = 1_000_001
+
+
+def roomy(take, called, more):
+    """A function that takes so much of a stack, which has about 1 MB, and what it has to do. If that does not fit, to the byte, the
+    program has to end before anything behind the stack is touched."""
     also, stack = TAKES[take]
     # It has a whole number of pages, and the k-th begins 64 * k bytes further in (runtime_impl.h).
-    most = 1_000_001 // PAGESIZE * PAGESIZE - 64 * (stack + called.startswith("print")) - also
+    most = RESERVE // PAGESIZE * PAGESIZE - 64 * (stack + called.startswith("print")) - also
+    text = "fn f(n: i64) -> i64 { " + take % (most + more) + " return n + a[0]; }\nfn main() { " + called + " }\n"
+    return text, (0, b"8\n", b"") if more <= 0 else (1, b"", b"goose runtime error: data stack overflow: a value on main's data stacks")
+
+
+def room(args, small, take, called, more):
+    text, want = roomy(take, called, more)
     file = small / f"room{len(take)}-{len(called)}{more:+}.goose"
-    file.write_text("fn f(n: i64) -> i64 { " + take % (most + more) + " return n + a[0]; }\nfn main() { " + called + " }\n")
-    want = (0, b"8\n", b"") if more <= 0 else (1, b"", b"goose runtime error: data stack overflow: a value on main's data stacks")
+    file.write_text(text)
     for debug in ([], ["--debug"]):
-        got = goose(args, "all", *debug, "--stack-reserve", 1_000_001, file)
+        got = goose(args, "all", *debug, "--stack-reserve", RESERVE, file)
         if (*got[:2], got[2][:len(want[2])]) != want:
             return differ("all", got, want, file, *debug)
     return None
@@ -554,7 +563,7 @@ def main():
             print(", ".join(f"{n} {what}" for what, n in Counter(r[0] for r in results).items()), f"with {sum(r[1] for r in results)} functions from the IR")
         else:
             files = []
-            for i, text in enumerate(dict.fromkeys(PROGRAMS + OTHERWISE)):
+            for i, text in enumerate(dict.fromkeys(PROGRAMS + WRAPS + OTHERWISE)):
                 files.append(small / f"failure{i}.goose")
                 files[-1].write_text(text)
             files += [HERE / "programs" / f for f in ("drops.goose", "bringing.goose", "foreign.goose", "identity.goose")]

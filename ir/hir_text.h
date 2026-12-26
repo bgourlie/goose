@@ -245,6 +245,7 @@ struct Printer {
                 if (op.type >= 0) { s += ' '; TypeText(s, m, op.type); }
                 if (op.num >= 0) Append(s, " ", op.num);
                 Operands(op, 0, op.type >= 0 || op.num >= 0 ? ", " : " ");
+                if (op.why != Op::ASKED) s += op.why == Op::UNASKED ? " unasked" : " moved";
                 Label(op);
         }
         // The value of an if, block or loop has the only type that is written.
@@ -277,7 +278,7 @@ struct Printer {
 
     void Print(const Function &fn) {
         f = &fn;
-        Append(s, fn.exported ? "export " : "", fn.declared ? "declare " : "", fn.mir ? "mir " : "", "fn ", fn.name, "(");
+        Append(s, fn.exported ? "export " : "", fn.declared ? "declare " : "", fn.mir ? "mir " : "", fn.checkfree ? "checkfree " : "", "fn ", fn.name, "(");
         for (size_t i = 0; i < fn.params.size(); i++) {
             auto v = fn.params[i];
             if (i) s += ", ";
@@ -486,6 +487,7 @@ struct Reader {
         if (Cur().kind != kind) Expected(what);
         return toks[at++].s;
     }
+    static constexpr int64_t HIGHEST = 1 << 30;     // Of numbers that are added to others.
     int64_t Number(const char *what, int64_t hi = INT64_MAX) {
         auto s = Name(K_NUMBER, what);
         int64_t v = 0;
@@ -793,7 +795,7 @@ struct Reader {
                 if (!Take(")")) { Vals(op); Expect(")"); }
                 if (Take("with")) do op.args.push_back(ReadOperand('@')); while (Take(","));
                 if (Take("into")) do op.args.push_back(ReadOperand('$')); while (Take(","));
-                if (Take("free")) op.num = (int)Number("a stack's number", INT_MAX);
+                if (Take("free")) op.num = (int)Number("a stack's number", HIGHEST);
                 done = Take("left");
                 if (!done) break;
                 op.pos = ReadPos();
@@ -867,10 +869,11 @@ struct Reader {
                 for (auto a = info.args; *a; a++) {
                     if (a != info.args) Expect(",");
                     if (*a == 'T') op.type = ReadType();
-                    else if (*a == 'N') op.num = (int)Number(op.kind == OP_TAKE ? "a stack's number" : "a result's number", INT_MAX);
+                    else if (*a == 'N') op.num = (int)Number(op.kind == OP_TAKE || op.kind == OP_ASIDE ? "a stack's number" : "a result's number", HIGHEST);
                     else op.args.push_back(ReadOperand(*a));
                 }
-                if (op.kind == OP_PRINT && Cur().kind == K_NUMBER) op.num = (int)Number("a stack's number", INT_MAX);
+                if (op.kind == OP_COPY) op.why = Take("unasked") ? Op::UNASKED : Take("moved") ? Op::MOVED : Op::ASKED;
+                if (op.kind == OP_PRINT && Cur().kind == K_NUMBER) op.num = (int)Number("a stack's number", HIGHEST);
                 if (info.Has('R')) {
                     ReadRegion(op, line);
                     break;
@@ -988,7 +991,7 @@ struct Reader {
                 Expect("}");
             }
         }
-        if (Take("cycle") && !(fn.cycle = (int)Number("a cycle's number", INT_MAX))) Fail("cycles are numbered from 1", toks[at - 1].line);
+        if (Take("cycle") && !(fn.cycle = (int)Number("a cycle's number", HIGHEST))) Fail("cycles are numbered from 1", toks[at - 1].line);
         fn.pos = ReadPos();
     }
 
@@ -1018,6 +1021,7 @@ struct Reader {
             if (Number("a file's number") != (int64_t)m.files.size())
                 Fail(cat("expected file ", m.files.size()), toks[at - 1].line);
             File file { Name(K_TEXT, "a file's name") };
+            if (file.name.find('\0') != string::npos) Fail("a file's name has no zero byte", toks[at - 1].line);
             file.library = Take("library");
             m.files.push_back(std::move(file));
         }
@@ -1029,6 +1033,7 @@ struct Reader {
             fn.exported = Take("export");
             fn.declared = Take("declare");
             fn.mir = Take("mir");
+            fn.checkfree = Take("checkfree");
             Expect("fn");
             Signature(fn);
             bodies.push_back(at);

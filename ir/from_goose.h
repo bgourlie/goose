@@ -17,6 +17,15 @@ struct FromGoose {
 
 // The compiler looks for the standard library in the directory given, if one is,
 // and else where this program is. `functions`: function by function, and not as a whole.
-FromGoose TranslateFile(const string &path, const string &stdlib, const char *argv0, bool debug, bool functions = false);
+// `judge`: the compiler goes on to the end, since a part of what it refuses is only found there.
+FromGoose TranslateFile(const string &path, const string &stdlib, const char *argv0, bool debug, bool functions = false, bool judge = false);
+
+// Calls it where a call can go as deep as in the compiler.
+int OnLargeStack(const function<int()> &f);
+
+// The runtime's text for a program in C: what comes before the program's types, and what comes
+// after them. If it does not stand alone, it is linked with what `goose --emit-runtime` writes.
+struct Runtime { string before, after; };
+Runtime RuntimeText(bool standalone);
 
 }  // namespace goose::hir

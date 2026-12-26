@@ -221,6 +221,9 @@ struct Op {
                                 // call, in MIR: the first of the function's stacks that the callee may use.
     int label = -1;             // block and loops: its name, or -1. break, continue: its target.
     int callee = -1;            // call: Module::functions. return from: the function it leaves.
+    // Of a copy: whether the program says that there is one. If not, it is of a temporary that something new was
+    // built in, or, in MIR, it was a `move`.
+    enum Why : uint8_t { ASKED, UNASKED, MOVED } why = ASKED;
 };
 
 // What is done when a call is left, or when a `return … from` that brings arrays leaves the
@@ -309,6 +312,7 @@ struct Function {
     Block body;
     int nextop = 0, nextblock = 0;
     bool exported = false, declared = false, returnsfrom = false, mir = false;
+    bool checkfree = false;     // The program says that no check of an index or a slice is left in it.
     int cycle = 0;
     vector<int> leaves;         // Module::functions, or -1.
 };

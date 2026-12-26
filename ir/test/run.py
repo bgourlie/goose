@@ -187,6 +187,7 @@ ERRORS = [
     (("module fast\n",), 1, "expected debug or release, found fast"),
     (("module debug lacks\n",), 1, "expected start or functions, found end of file"),
     (('module debug\nfile 1 "a"\n',), 2, "expected file 0"),
+    (('module debug\nfile 0 "a\\x00"\n',), 2, "a file's name has no zero byte"),
     ("fn f() -> i64[>..] { exit 0:i64 } mir fn g() { return from f { build result 0 as $r { } } left { build result 0 as $s { } leave } }", 3, "build result is outside a return"),
     ("mir fn f() -> i64[>..] { return { build result 0 as $r { } } left { leave } }", 3, "unknown operation left"),
 ]

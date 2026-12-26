@@ -111,7 +111,15 @@ fn late(c: bool) -> i64 {
     return a + b;
 }
 
+// Nothing removes its checks here: whether any stay is what the compiler looks at.
+checkfree fn proven(xs: i64[4]) -> i64 {
+    var sum = 0;
+    for i in xs.len { sum += xs[i]; }
+    return sum;
+}
+
 fn main() {
+    print(proven([1, 2, 3, 4]));
     print(late(false));
     print(values(3, 4), arms(7), arrays(1, [8, 9]));
     loops(2);

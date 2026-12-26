@@ -22,7 +22,7 @@ fn byref(a: i64[40], r: i64[40]&) -> i64 { r[3] = 50; return a[3]; }
 fn byslice(a: i64[40], s: i64[:]) -> i64 { s[3] = 60; return a[3]; }
 fn byrefs(a: i64[40], r: i64[40]&) -> i64[40] { r[3] = 51; return a; }
 
-fn args(n: i64) {
+fn arguments(n: i64) {
     var a = makes(n);
     fn bump() -> i64 { a[3] += 1; return a[3]; }
     fn inside(b: i64[40]) -> i64 { a[3] = 70; return b[3]; }
@@ -174,7 +174,7 @@ fn left(n: i64) -> i64 { var h: i64[4] = [1, 2, 3, 4]; defer { print("left ", h)
 
 fn main() {
     print(sliced(4), " ", left(5), " ", left(0));
-    args(4);
+    arguments(4);
     for n in 2 { results(n); }
     for n in [2, 39, 41, 100] { print(leaves(n)); }
     rows(1);

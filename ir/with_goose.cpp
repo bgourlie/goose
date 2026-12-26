@@ -18,11 +18,42 @@ namespace goose::hir {
 #include "verify.h"
 #include "lower.h"
 #include "translate.h"
-#include "inplace.h"
-#include "fold.h"
-#include "c.h"
+#include "mixed.h"
 
 namespace goose::hir {
+
+// ---- Which functions ---------------------------------------------------------
+
+// GOOSE_IR says which of the functions that can be printed are: `all` of them, as without
+// it, or `none`. For finding a wrong one: `chance:SEED:PERCENT`, `range:FROM:TO` by their
+// number in the program, or their names with commas between.
+struct Choice {
+    string how = "all";
+    int seen = 0;
+
+    Choice() { if (auto e = getenv("GOOSE_IR")) how = e; }
+
+    bool Takes(const string &name) {
+        auto nth = seen++;
+        if (how == "all") return true;
+        auto Numbers = [&](size_t at) {
+            char *end;
+            auto a = strtoull(how.c_str() + at, &end, 10);
+            return pair { a, *end == ':' ? strtoull(end + 1, nullptr, 10) : 0 };
+        };
+        if (how.starts_with("chance:")) {
+            auto [seed, percent] = Numbers(7);
+            auto h = 14695981039346656037ull ^ seed * 0x9e3779b97f4a7c15ull;
+            for (auto c : name) h = (h ^ (uint8_t)c) * 1099511628211ull;
+            return (h ^ h >> 32) % 100 < percent;
+        }
+        if (how.starts_with("range:")) {
+            auto [from, to] = Numbers(6);
+            return (uint64_t)nth >= from && (uint64_t)nth < to;
+        }
+        return cat(",", how, ",").find(cat(",", name, ",")) != string::npos;
+    }
+};
 
 // The program that is being compiled.
 static unique_ptr<Translator> made;
@@ -50,7 +81,7 @@ static unordered_map<FnSpec *, shared_ptr<Together>> together;
 static void FindTogether(CodeGen &cg) {
     for (auto &[spec, _] : cg.sinfo)
         for (auto to : spec->needs) {
-            if (!ToC::Arrays(cg, to)) continue;
+            if (all_of(to->rets.begin(), to->rets.end(), [&](auto r) { return cg.IsFix(r); })) continue;
             for (auto one : { spec, to }) if (auto &t = together[one]; !t) t = make_shared<Together>(Together { { one } });
             auto into = together[spec], from = together[to];
             if (into == from) continue;
@@ -70,7 +101,8 @@ static Together *TiedTo(CodeGen &cg, FnSpec *sp) {
             auto i = IndexOf(one);
             auto why = i < 0 ? "no HIR" : staysHir[i];
             if (why.empty()) {
-                ToC c(cg, *made, one, i);
+                Mixed env(cg, *made, one, i);
+                ToC c(env, made->m, i);
                 why = c.Why();
                 if (why.empty() && c.Alone()) continue;
             }
@@ -124,7 +156,11 @@ bool EmitFromIr(CodeGen &cg, FnSpec *sp, bool er) {
     } else if (choice->how == "none") {
         why = "not chosen";         // Nothing of c.h is in play then.
     } else {
-        why = !staysHir[index].empty() ? staysHir[index] : ToC(cg, *made, sp, index).Why();
+        why = staysHir[index];
+        if (why.empty()) {
+            Mixed env(cg, *made, sp, index);
+            why = ToC(env, made->m, index).Why();
+        }
         if (why.empty() && (with = TiedTo(cg, sp)) && !with->whole) why = "what a return from leaves with it is not from the IR";
         if (why.empty()) {
             auto takes = choice->Takes(name);
@@ -147,9 +183,10 @@ bool EmitFromIr(CodeGen &cg, FnSpec *sp, bool er) {
     if (getenv("GOOSE_IR_MARK")) {
         auto line = cat("ran: ", name, "\n");
         cg.L("static GS_TLS uint8_t gs_ran;");
-        cg.L("if (!gs_ran) { gs_ran = 1; gs_os_write_stderr((sl_u8) { (uint8_t *)", CodeGen::CStr(line), ", ", line.size(), " }); }");
+        cg.L("if (!gs_ran) { gs_ran = 1; gs_os_write_stderr((sl_u8) { (uint8_t *)", StringText(line), ", ", line.size(), " }); }");
     }
-    ToC c(cg, *made, sp, index);
+    Mixed env(cg, *made, sp, index);
+    ToC c(env, made->m, index);
     c.Why();                        // It finds out what the printing needs.
     auto decls = c.Body();
     decls += cg.HoistAggregateDecls(cg.body);       // Of what the generator itself has written.

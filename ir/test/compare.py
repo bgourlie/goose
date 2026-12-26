@@ -36,7 +36,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from failures import PROGRAMS
+from failures import PROGRAMS, WRAPS
 from randoms import program
 from run import WRONG
 
@@ -50,7 +50,7 @@ REFUSAL = re.compile(rb"^(.*: error: .*|.*: codegen: .*|program needs .*)$", re.
 INTERNAL = re.compile(rb": (error|codegen): internal\b")
 
 
-def run(args, argv, text=b"", cwd=ROOT, **env):
+def run(args, argv, text=b"", cwd=ROOT, limit=60, **env):
     """Exit code, output and errors. There is no exit code if it had to be stopped."""
     with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd, env={**os.environ, **env}) as p:
         stopped, errors = [], []
@@ -59,7 +59,7 @@ def run(args, argv, text=b"", cwd=ROOT, **env):
             stopped.append(True)
             p.kill()
 
-        late = threading.Timer(10 if args.random else 60, stop)
+        late = threading.Timer(10 if args.random else limit, stop)
         reader = threading.Thread(target=lambda: errors.append(p.stderr.read(MOST)))
         late.start()
         reader.start()
@@ -216,7 +216,7 @@ def main():
                 (small / f"{'brings' if brings else 'random'}{seed}.goose").write_text(program(seed, brings))
             args.files = [small]
         elif everything:
-            for i, text in enumerate(dict.fromkeys(PROGRAMS)):
+            for i, text in enumerate(dict.fromkeys(PROGRAMS + WRAPS)):
                 (small / f"failure{i}.goose").write_text(text)
             args.files = [ROOT / "test", ROOT / "samples", own, small]
         files = [g for f in args.files for g in (sorted(f.resolve().rglob("*.goose")) if f.is_dir() else [f.resolve()])]

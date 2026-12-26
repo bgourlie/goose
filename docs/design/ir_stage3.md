@@ -161,8 +161,9 @@ and the runtime stay shared. Two kinds of errors come from today's optimizer, BC
   temporary of variable size in what the body reaches. That gets a check of its own, in step 12. Today's
   compiler also refuses one of a fixed size over 4,096 bytes, unless it is inlined away.
   [§10.3](../goose_spec.md#103-stack-assignment-deterministic-recipe) calls that size a policy of the backend.
-  It is about threads, and here such loops run as plain ones. So four tests that expect this refusal (three with
-  `par_for_large` in their names, and `simd_for_large_reduction_helper`) are listed as a difference. When
+  It is about threads, and here such loops run as plain ones. Four tests expect this refusal (three with
+  `par_for_large` in their names, and `simd_for_large_reduction_helper`). While the old generator runs for its
+  errors, they get it from there. When it no longer does, they are listed as a difference. When
   threads come, such values should lie somewhere else in a worker, so that the rule can stay.
 
 A third kind stands in the C itself, as an `#error`: the stack of an array that a `u32 in? a` names must not
@@ -460,6 +461,19 @@ that is there.
 debug, or refused with a reason that is on a list, and do the same as in the interpreter. One that was printed
 before and no longer is, is a failure. The C of the mixed way stays the same to the byte from
 the two corrections on.
+*As built:* about 640 lines in three new files, and as many moved. `ir/plan.h` works out what the signatures
+need, `ir/whole.h` prints a program, and `ir/mixed.h` has all that asks the tree. 181 programs of the
+repository are printed. What is refused is listed in the
+[README](../../ir/README.md#a-whole-program). A copy of what the program returns by its name is marked as well
+(`moved`), so that step 7 can tell the two apart. A `return from` of the function that it is in is no HIR any
+more: that is a `return`. One hole is left that both generators have ([reading
+25](../../ir/readings.md#25-taking-room-without-writing-to-it)): a C compiler makes a `memset` of a loop that
+pushes to two arrays, and its size can wrap around.
+
+The two reviews found no wrong result in a program that the compiler accepts, but wrong C for HIR that nothing
+makes today, and above all tests that did not notice a planted mistake: `whole.py` passed where nothing was
+printed at all, or where the C crashed instead of running out of stack. It now fails for each of the mistakes that
+were planted.
 
 **2. What an operation does, said once.** *About 300 lines, and about as many go.*
 Decision 8, for the operations that there are. The eight lists of today ask the table.

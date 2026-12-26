@@ -258,6 +258,13 @@ FLOW = [
      "@a has contents already, on some of the ways here"),
     ("local @a: i64[>..] build init @a as $a { } write $a, 1:i64 return", "write $a, 1:i64", "there is no $a here"),
     ("local @a: i64[>..] build init @a as $a { defer { write $a, 1:i64 } } return", "write $a, 1:i64", "there is no $a here"),
+    # A T[n] is not used while it is built, a part of it neither.
+    ("local @a: i64[2] store @a[0:i64 < 2:i64], 5:i64 build init @a as $a { write $a, 1:i64 %v = load @a[0:i64 < 2:i64] write $a, 2:i64 } return",
+     "%v = load @a[0:i64 < 2:i64]", "it uses the array that is being built"),
+    ("local @a: i64[2] build init @a as $a { write $a, 1:i64 store @a[0:i64 < 2:i64], 5:i64 write $a, 2:i64 } return",
+     "store @a[0:i64 < 2:i64], 5:i64", "it uses the array that is being built"),
+    ("local @a: i64[2] build init @a as $a { call g() with @a !1 write $a, 1:i64 write $a, 2:i64 } return } fn g() with @x: i64[2] { store @x[0:i64 < 2:i64], 5:i64 return",
+     "call g() with @a !1", "it uses the array that is being built"),
     ("local @a: i64[>..] build init @a as $a { } build assign @a as $b { %n = len @a } return", "%n = len @a",
      "it uses the array that is being assigned to"),
     ("local @a: i64[>..] build init @a as $a { } build assign @a as $b { build append @a as $c { } } return",
@@ -313,6 +320,8 @@ FLOW = [
     ("fn f() with own @a: i64[>..] { build init @a as $a { } return }", "build init @a as $a", "@a is not a local of f"),
     # Nothing to return from.
     ("fn main() { return from f } fn f() { return }", "return from f", "it may return from f, which is not running"),
+    ("fn f(%n: i64) -> i64 { return from f, %n }", "return from f, %n", "it leaves the function that it is in, which is a return"),
+    ("fn main() { return from main }", "return from main", "it leaves the function that it is in, which is a return"),
     ("fn main() { call g() !1 return } fn g() { call h() !1 return } fn h() { return from f } fn f() { return }", "call g() !1",
      "it may return from f, which is not running"),
     ("fn main() { call g() !1 return } declare fn g() return from { ? }", "call g() !1", "it may return from a function that is not here, which is not running"),
@@ -368,6 +377,12 @@ BOTH = DONE + " produce 1:i64"
 FROM = ("fn f() -> i64[>..] { local @a: i64[>..] build init @a as $a { %n = call g(true) into $a !2 } exit 0:i64 } "
         "mir fn g(%c: bool) -> i64[>..], i64 { ")
 STACKS = [
+    # What a move has become is still for a result, and of an array that grows.
+    ("fn main() { local @a: i64[>..] build init @a as $a { } local @b: i64[>..] build init @b as $b { copy $b, @a moved } return }", "copy $b, @a moved", "only in MIR a move is a copy"),
+    ("mir fn main() { local @a: i64[2] store @a[0:i64 < 2:i64], 1:i64 store @a[1:i64 < 2:i64], 1:i64 local @b: i64[>..] take 0, @b build init @b as $b { copy $b, @a moved } give @b return }",
+     "copy $b, @a moved", "only a T[>..] that is storage by itself is moved"),
+    ("mir fn main() { local @a: i64[>..] take 0, @a build init @a as $a { } local @b: i64[>..] take 1, @b build init @b as $b { copy $b, @a moved } give @b give @a return }",
+     "copy $b, @a moved", "$b is no result of a return, to which something could be moved"),
     ("fn f() { call never() free 0 !1 unreachable }", "call never() free 0 !1", "only in MIR it says which stacks are free"),
     ("mir fn f() { call never() !1 unreachable }", "call never() !1", "it does not say which stacks are free"),
     (f"fn f() {{ {A} return }}", "take 0, @a", "there is no take in HIR"),
@@ -718,8 +733,6 @@ RIGHT = [
     # One array is handed over while another is built.
     "local @a: i64[>..] build init @a as $a { } local @b: i64[>..] build init @b as $b { call keep() with @a !1 } "
     "build append @b as $c { local @d: i64[>..] build init @d as $d { } call keep() with @d !1 } return",
-    # A `return from` the function that it is in is an ordinary one.
-    "fn f() { defer { call g() !1 } return } fn g() { call back() !1 return } fn back() { return from back }",
     # Functions without a body: one that returns where it may, one from which nothing does, and two that are not looked into.
     "fn main() { call g() !1 return } fn g() { call h() !1 return } declare fn h() return from { g, main }",
     "fn f() { local @x: i64 defer { call h(1:i64) !1 } call i() with @x !1 %v = load @x return } export declare fn h(%n: i64) declare fn i() with @x: i64 return from { }",

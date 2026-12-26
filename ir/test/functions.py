@@ -34,8 +34,8 @@ def goose_ir(args, *argv, text=None):
 
 def split(text):
     """The text of each function, by its name, and before them that of the module's head."""
-    head, *functions = re.split(rb"\n\n(?=(?:export )?(?:declare )?(?:mir )?fn )", text.rstrip(b"\n"))
-    return [("", head)] + [(re.match(rb"(?:export )?(?:declare )?(?:mir )?fn ([^(]*)", f)[1].decode(), f) for f in functions]
+    head, *functions = re.split(rb"\n\n(?=(?:export )?(?:declare )?(?:mir )?(?:checkfree )?fn )", text.rstrip(b"\n"))
+    return [("", head)] + [(re.match(rb"(?:export )?(?:declare )?(?:mir )?(?:checkfree )?fn ([^(]*)", f)[1].decode(), f) for f in functions]
 
 
 def look(args, file):

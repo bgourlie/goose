@@ -13,7 +13,17 @@
 
 namespace goose::hir {
 
-FromGoose TranslateFile(const string &path, const string &stdlib, const char *argv0, bool debug, bool functions) {
+// What it refuses only now: a `checkfree` function that keeps a check (spec §7.14), and what C cannot be made
+// of. All this changes the tree, so there has to be HIR already.
+static void Judge(Ast &ast) {
+    Optimizer opt(ast, DEFAULTOPTLEVEL);
+    BCE bce(ast);
+    bce.RunAll();
+    if (!bce.checkfreefails.empty()) throw bce.CheckfreeError();
+    CodeGen(ast, "", false, false, false, StackConfigOf({}).maxstacks, false, false, false, false, false, false);
+}
+
+FromGoose TranslateFile(const string &path, const string &stdlib, const char *argv0, bool debug, bool functions, bool judge) {
     FromGoose r;
     RunOnCompilerStack([&]() -> int {
         Ast ast;
@@ -26,9 +36,15 @@ FromGoose TranslateFile(const string &path, const string &stdlib, const char *ar
             r.accepted = ast.errors.empty();
             if (!r.accepted) return 0;
             Translator t(ast, debug);
-            if (functions) t.Functions(); else t.Program();
+            try {
+                if (functions) t.Functions(); else t.Program();
+            } catch (NotCovered &e) {
+                if (functions || !judge) throw;
+                r.notcovered = cat(At(e.line), ": ", e.what);
+            }
             for (auto &[sp, why] : t.tried) r.parts.push_back({ string(sp->sf->qname), At(sp->sf->line), why.what.empty() ? "" : cat(At(why.line), ": ", why.what) });
             r.module = std::move(t.m);
+            if (judge) Judge(ast);
         } catch (CompileError &e) {
             PrintDiagnosticText(e.msg);
             r.accepted = false;
@@ -38,6 +54,13 @@ FromGoose TranslateFile(const string &path, const string &stdlib, const char *ar
         return 0;
     });
     return r;
+}
+
+int OnLargeStack(const function<int()> &f) { return RunOnCompilerStack(f); }
+
+Runtime RuntimeText(bool standalone) {
+    if (standalone) return { RuntimeSections({ "runtime.h", "runtime_impl.h", "runtime_threads.h" }), RuntimeSections({ "runtime_ext.h", "runtime_os.h" }) };
+    return { cat("#define GS_SEPARATE_RUNTIME 1\n#define GS_RUNTIME_VERSION ", RuntimeVersion(), "\n", RuntimeSections({ "runtime.h" })), RuntimeSections({ "runtime_ext.h" }) };
 }
 
 }  // namespace goose::hir

@@ -179,7 +179,7 @@ private:
             to.ops.push_back(o);
             auto &made = to.ops.back();
             if (o.kind == OP_CALL) made.num = Free(o);
-            if (o.kind == OP_MOVE) made.kind = OP_COPY;
+            if (o.kind == OP_MOVE) { made.kind = OP_COPY; made.why = Op::MOVED; }
             auto text = o.kind == OP_PRINT ? made.num = First() : -1;
             auto outer = this->made;
             auto aside = Aside(o);

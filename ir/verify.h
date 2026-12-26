@@ -47,6 +47,33 @@ inline vector<Returning> ReturnsFrom(const Module &m) {
     return from;
 }
 
+// Whether an integer type has all numbers of another.
+inline bool HasAllOf(const Type &wide, const Type &narrow) {
+    return wide.sign == narrow.sign ? wide.bits >= narrow.bits : wide.sign && wide.bits > narrow.bits;
+}
+
+// Whether an operation can end the program with a message. Then it says where it is.
+inline bool CanAbort(const Module &m, const Function &f, const Op &o) {
+    auto Of = [&] {
+        auto v = get_if<Val>(&o.args[0]);
+        return v ? &m.types[v->Immediate() ? v->type : f.values[v->id].type] : nullptr;
+    };
+    switch (o.kind) {
+        case OP_ADD: case OP_SUB: case OP_MUL: case OP_NEG: case OP_DIV: {
+            auto t = Of();
+            return t && t->kind == T_INT && t->sign;
+        }
+        case OP_CONV: {
+            auto t = Of();
+            return t && t->kind == T_INT && m.types[o.type].kind == T_INT && !HasAllOf(m.types[o.type], *t);
+        }
+        case OP_ABORT:
+            return true;
+        default:
+            return o.kind >= OP_CHECK_BOUNDS && o.kind <= OP_CHECK_ASSERT;
+    }
+}
+
 // How many arrays a `return … from` brings, or at most one that can leave a call. -1: that
 // can go to a function that is not in the module.
 inline int Brings(const Module &m, const vector<Returning> &from, const Op &o) {
@@ -469,6 +496,8 @@ struct Shape : Checks {
         if (o.kind == OP_CALL && !stack) Bad(f->mir ? "it does not say which stacks are free" : "only in MIR it says which stacks are free");
         else if (o.kind == OP_PRINT && !stack) Bad(f->mir ? "it does not say which stack its text is on" : "only in MIR its text is on a stack");
         else if (strchr(info.args, 'N') ? o.num < 0 : o.kind != OP_CALL && o.kind != OP_PRINT && o.num != -1) Bad("not the number that it takes");
+        if (o.why != Op::ASKED && o.kind != OP_COPY) Bad("only a copy says whether the program asks for it");
+        else if (o.why == Op::MOVED && !f->mir) Bad("only in MIR a move is a copy");
         if (o.kind == OP_CALL && !o.blocks.empty() && !f->mir) Bad("only in MIR it says what is done when it is left");
         if (info.Has(f->mir ? 'H' : 'M')) Bad(cat("there is no ", info.name, " in ", f->mir ? "MIR" : "HIR"));
         if ((o.kind == OP_TAKE || o.kind == OP_TAKE_RESULT) && !o.args.empty())
@@ -558,28 +587,6 @@ struct Types : Checks {
         return NOTYPE;
     }
 
-    bool Holds(TypeId wide, TypeId narrow) const {
-        auto &w = Ty(wide), &n = Ty(narrow);
-        return w.sign == n.sign ? w.bits >= n.bits : w.sign && w.bits > n.bits;
-    }
-
-    bool CanAbort(const Op &o) {
-        switch (o.kind) {
-            case OP_ADD: case OP_SUB: case OP_MUL: case OP_NEG: case OP_DIV: {
-                auto t = Of(o.args[0]);
-                return Is(t, T_INT) && Ty(t).sign;
-            }
-            case OP_CONV: {
-                auto t = Of(o.args[0]);
-                return Is(t, T_INT) && Is(o.type, T_INT) && !Holds(o.type, t);
-            }
-            case OP_ABORT:
-                return true;
-            default:
-                return o.kind >= OP_CHECK_BOUNDS && o.kind <= OP_CHECK_ASSERT;
-        }
-    }
-
     // The types that a return to `target` gives as values, and whether it has
     // to build others.
     vector<TypeId> GivenValues(const Function &target) const {
@@ -648,7 +655,7 @@ struct Types : Checks {
             op = &o;
             auto before = problems.size();
             Check(o);
-            if (o.pos < 0 && problems.size() == before && (o.kind == OP_CALL || CanAbort(o))) Bad("it needs a position");
+            if (o.pos < 0 && problems.size() == before && (o.kind == OP_CALL || CanAbort(m, *f, o))) Bad("it needs a position");
             for (auto &sub : o.blocks) {
                 auto left = &sub == LeftBlock(o);
                 around.push_back(left && o.kind != OP_CALL ? &LEFT : &o);
@@ -815,6 +822,11 @@ struct Types : Checks {
             case OP_COPY: {
                 auto elem = SinkOf(o, 0, false), has = Elements(o, 1);
                 if (elem >= 0 && has >= 0 && elem != has) Bad(cat("its elements are ", TypeText(m, has), ", not ", TypeText(m, elem)));
+                if (o.why != Op::MOVED) break;
+                auto p = get_if<Place>(&o.args[1]);
+                if (!p || p->onvalue || !p->steps.empty() || !Is(Of(o.args[1]), T_GROW)) Bad("only a T[>..] that is storage by itself is moved");
+                else if (auto region = around.empty() ? nullptr : around.back(); !region || region->kind != OP_BUILD_RESULT || region->blocks[0].sink != get<SinkRef>(o.args[0]).id)
+                    Bad(cat(SinkName(get<SinkRef>(o.args[0]).id), " is no result of a return, to which something could be moved"));
                 break;
             }
             case OP_MOVE: {
@@ -859,7 +871,8 @@ struct Types : Checks {
             case OP_RETURN: case OP_RETURN_FROM: {
                 if (InDefer()) Bad("it would leave a defer");
                 if (In(OP_CALL)) Bad("it would leave a left block");
-                if (o.kind == OP_RETURN_FROM) Running(o.callee);
+                if (o.kind == OP_RETURN_FROM && f == &m.functions[o.callee]) Bad("it leaves the function that it is in, which is a return");
+                else if (o.kind == OP_RETURN_FROM) Running(o.callee);
                 auto want = GivenValues(Target(o));
                 auto builds = want.size() < Target(o).results.size();
                 if (!o.blocks.empty() && !builds) Bad("it has nothing to build");
@@ -1084,6 +1097,17 @@ struct Flow : FlowWalk<uint8_t> {
         }
     }
 
+    // Nor may a T[n] be used in parts while it is being built: its elements may be there one after the
+    // other, or all at the end. If a region further in has built it, it is there.
+    void Unbuilt(int id) {
+        if (!at.reached || at.has[id] == H_YES) return;
+        for (auto &r : regions)
+            if (r.op->kind == OP_BUILD_INIT && get<StorageRef>(r.op->args[0]).id == id && !Dropped(r)) {
+                Bad("it uses the array that is being built");
+                return;
+            }
+    }
+
     // Nor may one grow or shrink with elements being built behind it.
     void Resized(const Op &o) {
         for (auto &r : regions)
@@ -1134,7 +1158,8 @@ struct Flow : FlowWalk<uint8_t> {
             if (!p) continue;
             if (!p->onvalue) {
                 if (o.kind == OP_STORE && p->steps.empty()) at.has[p->base] = H_YES;
-                else if (!InParts(o, *p)) Contents(p->base);     // Its parts are for the interpreter to look after.
+                else if (!InParts(o, *p)) Contents(p->base);
+                else Unbuilt(p->base);      // The rest is for the interpreter to look after.
             }
             Untouched(*p);
         }
@@ -1230,7 +1255,10 @@ struct Flow : FlowWalk<uint8_t> {
                 // that is. But only a local's own function can build it.
                 auto &has = at.has[l->id];
                 if (m.types[f->storage[l->id].type].kind == T_GROW) Contents(l->id);
-                else if (!Gone(l->id) && has & H_NO) has = (has & ~H_NO) | H_CALLED;
+                else if (!Gone(l->id) && has & H_NO) {
+                    Unbuilt(l->id);
+                    has = (has & ~H_NO) | H_CALLED;
+                }
             }
         }
         for (auto id : own) {
