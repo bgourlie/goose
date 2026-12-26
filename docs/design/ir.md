@@ -1,5 +1,10 @@
 # An intermediate representation: HIR and MIR
 
+> **Newer:** [One IR, from the tree to C and later to machine code](low_level_ir.md), of
+> 2026-12-26. It replaces the two levels ([section 3](#3-two-levels)), where the IR starts
+> ([4.1](#41-where-it-starts)) and the order of work ([section 10](#10-order-of-work)). The
+> rest here still holds for what it keeps.
+
 <details>
 <summary>Table of contents</summary>
 
