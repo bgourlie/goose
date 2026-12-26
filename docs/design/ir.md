@@ -42,8 +42,8 @@
 
 </details>
 
-This is a proposal, written in December 2026. Its first stage is built, in
-[ir/](../../ir). [The HIR reference](../../ir/README.md) says what HIR consists of
+This is a proposal, written in December 2026. Its first two stages are built, in
+[ir/](../../ir), and [the third is planned](ir_stage3.md). [The HIR reference](../../ir/README.md) says what HIR consists of
 now, and what each operation means, and [what there is of MIR](../../ir/README.md#mir) so
 far. The MIR syntax here is still a placeholder.
 
@@ -64,14 +64,15 @@ checked and run by itself.
 
 The purpose is a foundation for several future uses, not any one of them. The
 generated C should not get noticeably slower, but making it faster is not the
-aim. In the long run Goose should be able to produce optimized machine code
+aim until the IR has the whole language ([stage 5](#10-order-of-work)). In the long run Goose should be able to produce optimized machine code
 without a C compiler. That is distant, and no step here is justified by it.
 
-Work starts with a narrow set of features: HIR with a text form, a verifier
-and an interpreter, and a small trial of whether an analysis is easier on HIR than
-on the tree. That much is built. C through MIR follows for the same
-features, one function at a time beside today's generator. Then one real
-optimization moves to HIR. Everything else waits until those show that the
+Work started with a narrow set of features: HIR with a text form, a verifier
+and an interpreter, a small trial of whether an analysis is easier on HIR than
+on the tree, and C through MIR, one function at a time beside today's generator.
+That much is built. Next, C for whole programs comes from the IR alone, and
+globals, structs and all kinds of destinations are added. Then the first real
+optimization is done on HIR. Everything else waits until those show that the
 foundation holds.
 
 ## 1. The goal
@@ -100,7 +101,8 @@ identity of what it moves. Today's uses want both as well.
 
 Not goals for the stages planned here:
 
-* **Faster programs.** Speed is a limit to stay within.
+* **Faster programs.** Speed is a limit to stay within, until
+  [stage 5](#10-order-of-work).
 * **Moving the lifetime checks.** They stay in the type checker for now.
   Ideally they would come after it, and
   [section 8](#8-who-checks-the-program) says when to look at that again.
@@ -284,9 +286,11 @@ push %recv.*, %e
 The order is visible in the IR, so nothing downstream has to know the rule.
 Today codegen implements it and BCE models it separately.
 
-This holds for every operation but one, because **finding a place reads no
-memory**: a place may go through a reference only as its first step, from a
-value.
+This holds for every operation but one, because **finding a place reads nothing
+that can change while the place is there**. A place may go through a reference
+only as its first step, from a value. To find a field behind one of variable
+size, the length of that one has to be read, but it was settled when it was
+built.
 
 **An index carries the length it was checked against**, as a claim beside the
 check, which is an operation of its own:
@@ -337,7 +341,12 @@ The region says what kind of destination it is:
 * the contents of a new local;
 * a run of elements added to an array;
 * the new contents of an existing array, for a whole assignment;
-* a result of the function or, for a `return … from`, of the target.
+* a result of the function or, for a `return … from`, of the target;
+* a part of another destination that is open: its next elements, one element, or
+  a field. This is not built yet.
+
+[The plan of stage 3](ir_stage3.md#5-destinations) has the rules that hold for
+all of them.
 
 It also covers what a type's layout needs, such as reserving a length prefix
 and filling it in at the end, which may move the bytes already written.
@@ -380,8 +389,10 @@ fn main() { make(true); }
 0 []
 ```
 
-That rule has no exceptions in HIR. The spec states it without any
-([§4.4](../goose_spec.md#44-assignability)).
+For arrays that grow, that rule has no exceptions in HIR. The spec states it
+without any ([§4.4](../goose_spec.md#44-assignability)). Everything else keeps its
+old value until the new one is complete
+([reading 16](../../ir/readings.md#16-the-old-value-stays-until-the-new-one-is-complete)).
 
 Below HIR there is a complication. The value being returned may have been
 built on the array's own stack, behind the abandoned contents, and resetting
@@ -502,9 +513,9 @@ An interpreter raises questions a C printer can leave alone: what a reference
 is, and what it means for storage to be gone. The answers are part of the
 contract, not of one tool.
 
-* **Storage is bytes in the language's own layout**, with an identity.
-  Programs can see the bytes, through `to_bytes`, byte views and coroutine
-  frames.
+* **Storage has the language's own layout**, and an identity. Programs can see
+  the bytes, through `to_bytes`, byte views and coroutine frames. The
+  interpreter keeps whole values, and knows for each the byte where it lies.
 * **A new local gets a new identity each time its declaration runs**, in every
   iteration and every recursive call. A value may be used after the scope it
   comes from; storage ends with its scope. So a reference can outlive what it
@@ -737,7 +748,9 @@ after checking, in the verifiers, and in testing the checker itself.
 `goose check` and the language server do not need C. They already run the
 optimizer and BCE to judge `checkfree` functions, so once BCE works on HIR they
 will build HIR on demand for programs that use them. For a program with outlined
-loops, `goose check` also has codegen plan the stacks, and will need MIR for that.
+loops, `goose check` also has codegen plan the stacks today. The IR needs neither
+stacks nor MIR for that, since the spec goes by types
+([question 6](#15-open-questions)).
 
 ### 8.2 Ideally: lifetimes after type checking
 
@@ -762,11 +775,9 @@ Each layer would then answer one question:
 | MIR | Where is everything? | stacks, layout, hidden arguments, and that of coroutine frames, whose contents are fixed before any optimization |
 | C printer | How is it written? | spelling, folding temporaries into expressions, ways around C compilers |
 
-Errors in the user's program would come from the first two, with two exceptions
-that the language has today. `checkfree` is judged after BCE, in inlined copies
-as well ([spec §7.14](../goose_spec.md#714-checkfree-fn-no-bounds-check-left)).
-And whether the body of an outlined loop, such as a `par for`, needs a data stack
-is known only when stacks are assigned ([question 6](#15-open-questions)).
+Errors in the user's program would come from the first two, with one exception
+that the language has: `checkfree` is judged after BCE, in inlined copies as well
+([spec §7.14](../goose_spec.md#714-checkfree-fn-no-bounds-check-left)).
 
 What it would take:
 
@@ -827,7 +838,8 @@ to apply the spec's rules for each kind of storage.
 
 **C, by way of MIR.** One function at a time, into the same C file as
 functions printed by today's generator. This is possible because signatures
-are settled, and prototypes written, before any body.
+are settled, and prototypes written, before any body. From stage 3 on, also for
+whole programs, without a line from today's generator.
 
 **One real optimization.** Inlining functions that are called once. It has to
 substitute roots, keep identities and positions apart, and recompute effects,
@@ -998,29 +1010,36 @@ Milestones for these two stages, all existing tests under `test/`:
 | 1 | `storage/resizable_assign_defer_sees_empty` | abandoning a value before a `defer` sees it |
 | 2 | `storage/resizable_assign_return_from_result` | a returned value on the same stack as an abandoned array, with and without a `defer` that reads the array |
 
-**Stage 3: one optimization on HIR**, as above. It has to do without roots that
-can be relied on: a case that needs one is left alone. After stage 2, the
-[recommendation](ir_stage2.md#what-to-do-next) is to take structs of a fixed size from
-stage 4 first. That is still to be decided.
+**Stage 3: an IR that can hold the whole language.** C for whole programs comes
+from the IR alone. Globals, structs and all kinds of destinations are added, with
+the smallest cases of what is hardest later, such as links and open ends. Then
+the first optimization on HIR, as above. It has to do without roots that can be
+relied on: a case that needs one is left alone. [The plan of
+stage 3](ir_stage3.md) has the steps, and stops halfway to look at what came out.
 
 **Hard examples for the analysis**, if the trial goes on. One is a struct that
 holds references, given to a function that reads and changes them through
 parameters that may be the same. The other is a global reference that a function
 checked later sets again. HIR takes in what these need. A struct of integers and
-a global counter would show nothing. Stage 3 does not wait for them.
+a global counter would show nothing. Once stage 3 has structs and globals, they
+can be written. It does not wait for them.
 
-**Decision point.** Apply [section 11](#11-how-to-tell-whether-it-works) before
+**Decision point**, after stage 3. Apply [section 11](#11-how-to-tell-whether-it-works) before
 going further, and weigh what keeping up with master has cost since stage 2
 ([section 12](#12-costs-and-risks)). This is also when to look again at where
 lifetimes are checked ([8.3](#83-when-to-look-at-it-again)).
 
-**Stage 4: widen.** Variable-size data first, since nearly every real program
-uses it, then relative references, pools, `par for`, `simd for` and coroutines.
-The optimizer and BCE move to HIR, and the old generator is removed once
-nothing uses it. This is by far the largest stage. BCE alone is about 5,500
-lines, and the `checkfree` errors it reports are part of the language, so the
-new one must reach the same verdict on every program. Whether to go on is decided
-again after each feature.
+**Stage 4: the rest of the language**, in the order in which it is wanted
+([what comes after stage 3](ir_stage3.md#9-what-comes-after)). This is by far the
+largest stage. Whether to go on is decided again after each feature. The last part
+is BCE. Today's is about 5,500 lines, and the `checkfree` errors it reports are
+part of the language. So the new one must accept each `checkfree` function in
+`test/`, `samples/` and `bench/` that is rightly accepted today. For others its
+verdict may differ.
+
+**Stage 5: optimizing.** What is worth inlining, and what else measurements ask
+for. After it, today's generator, optimizer and BCE can go, if the limits in
+[section 11](#11-how-to-tell-whether-it-works) are kept.
 
 ### 10.1 Where the code lives
 
@@ -1185,7 +1204,7 @@ A failed analysis trial is not among these. It would speak against
 * **Stage 1 is narrow, not small.** Codegen works out evaluation order, when an
   operand is read, captured variables and destinations while it writes text.
   The translation to HIR has to state all of that again, separately.
-* **Two paths for a while.** From stage 2 until stage 4 ends, a change to a
+* **Two paths for a while.** From stage 2 until stage 5 ends, a change to a
   feature the IR covers has to be made in both generators.
 * **Keeping up with master.** The work is planned on a long-running branch,
   while master moves quickly: in the 30 days before this was written,
@@ -1274,13 +1293,18 @@ generation.
    sake of C compilers (`MAXNEST`), a limit HIR should not know about.
 4. **Does BCE need real SSA?** Decide when it moves. If a shared numbering of
    mutable locals leaves BCE with its own version tracking, add loop-carried
-   values to HIR.
+   values to HIR. As far as anyone has seen, it does not: a trial on HIR as it is
+   took away half of the checks in the tests ([stage 3, section
+   9](ir_stage3.md#9-what-comes-after)). So stage 3 does without.
 5. **How is merging done on MIR?** `MergeSpecs` compares text with names
    blanked out. The same comparison on operations should be simpler, but it
    has to find the same merges.
-6. **Which level do `par for` checks belong to?** Whether an outlined loop
-   needs a data stack is known only after inlining and stack assignment, yet
-   it is an error the user sees, and `goose check` reports it.
+6. **Which level do `par for` checks belong to?** Today's compiler finds out
+   whether an outlined loop needs a data stack after inlining and stack
+   assignment, yet it is an error the user sees, and `goose check` reports it.
+   *Stage 3* goes by types, as the spec does, and that needs only the checked
+   program ([decision 2](ir_stage3.md#4-decisions)). Where a worker keeps large
+   values of a fixed size is open until there are threads.
 7. **How do results of an analysis on HIR reach a pass on MIR?** BCE decides
    today which views to hoist and which loops to restate. Those facts have to
    survive the lowering steps, or be worked out again after them.
@@ -1295,6 +1319,9 @@ generation.
    allows and the compiler refuses today. HIR will then need to say "this local becomes the
    result", for those locals where that is known to hold. *Stage 2* answers this for MIR, from
    the text of one function: [take result and keep result](../../ir/README.md#mir).
+   In *stage 3*, where something is built belongs to what is built, and no longer to
+   a function. So the answer holds after inlining as well
+   ([destinations](ir_stage3.md#5-destinations)).
 9. **Who keeps the translation up to date** as the language changes, and should
    the interpreter comparison block a merge? Skipping programs with unknown
    features keeps new work from breaking it. `compare.py` has a list of
@@ -1319,10 +1346,14 @@ stages add to them:
 
 Some of those need more than a new operation:
 
-* Finding a field that follows a variable-size one reads memory, so it has to
-  be an operation that gives a location.
-* `format` appends as it goes, so that an exit leaves the text so far. It cannot
-  follow the rule of the other regions.
+* Finding a field that follows a variable-size one reads memory, but nothing that
+  can change. So it is a step of a place like any other, and no operation gives a
+  location.
+* `format` adds each piece of text by itself, so that an exit leaves the text so
+  far, and an overload finds all that was written before it. For a target that is
+  no `u8[>..]`, an argument with an overload in it has a text of its own, which is
+  added when it is done
+  ([reading 28](../../ir/readings.md#28-what-an-overload-of-format-finds)).
 * A function whose result is appended to an array builds elements, not a whole
   value. If it returns another call's result, it passes that request on.
 * Roots belong on values and storage of any type, not only on references: an

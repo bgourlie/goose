@@ -492,7 +492,8 @@ together. After step 4 is a natural point to look at the whole again.
 
 ## 9. What is left out
 
-* Structs, globals, floats and all else that HIR does not have. They come in stage 4.
+* Structs, globals, floats and all else that HIR does not have. Those three come in
+  [stage 3](ir_stage3.md), and the rest in stage 4.
 * Inlining, BCE and any other optimization on HIR. That is stage 3 and later, and so are
   positions within inlined calls, and checks that were removed.
 * Tops kept in variables across a loop. So loops that push are slower than today's: with bytes by
@@ -577,6 +578,9 @@ and up to twice as deep.
   there has been nothing to merge. The first merge after a change to `codegen*.h` will show it.
 
 ### What to do next
+
+This is what was recommended at the end of stage 2. [The plan of stage 3](ir_stage3.md) has
+taken its place.
 
 Of the 7,888 functions that step 9 counted, this many need nothing that HIR lacks, if one thing
 after the other is added, always the one that brings the most functions. This goes by all that a
