@@ -16,6 +16,7 @@ struct Needs {
     set<int> files;
     set<Pos> places;            // Of calls that say where they are.
     set<int> channels;          // The functions that a `return … from` brings something to here.
+    set<int> globals, externals;    // Those that it names, and the functions in C that it calls.
     bool leaves = false;        // Whether it asks gs_rf.
 
     void Add(const Needs &n) {
@@ -24,21 +25,40 @@ struct Needs {
         files.insert(n.files.begin(), n.files.end());
         places.insert(n.places.begin(), n.places.end());
         channels.insert(n.channels.begin(), n.channels.end());
+        globals.insert(n.globals.begin(), n.globals.end());
+        externals.insert(n.externals.begin(), n.externals.end());
         leaves |= n.leaves;
     }
 };
 
 // ---- Names -------------------------------------------------------------------
 //
-// A function's ends with _fn and its number (gs_f32 is a type of the runtime), and a variable's with _g and perhaps one, so that they
-// are no words of C, none of the runtime's, and never the same.
+// A function's ends with _fn and its number (gs_f32 is a type of the runtime), a global's with _gl and its number, and a variable's
+// with _g and perhaps one, or is t and one, so that they are no words of C, none of the runtime's, and never the same. What C knows of has the
+// name that it has there.
 
 inline string Clean(string_view s) {
     string r;
     for (auto c : s) r += isalnum((uint8_t)c) ? c : '_';
     return r;
 }
-inline string NameOf(const Module &m, int function) { return cat(Clean(m.functions[function].name), "_fn", function); }
+inline string NameOf(const Module &m, int function) {
+    auto &f = m.functions[function];
+    return f.external ? f.symbol : cat(Clean(f.name), "_fn", function);
+}
+// Whether one of the program could be called this.
+inline bool OurName(string_view s) {
+    if (s == "main" || s == "goose_init" || s == "goose_exit") return true;
+    if (s.ends_with("_stk")) s.remove_suffix(4);
+    auto digits = s.size();
+    while (digits && isdigit((uint8_t)s[digits - 1])) digits--;
+    auto stem = s.substr(0, digits);
+    return stem.ends_with("_g") || (digits < s.size() && (stem == "t" || stem.ends_with("_fn") || stem.ends_with("_gl")));
+}
+inline string GlobalName(const Module &m, int global) {
+    auto &name = m.globals[global].name;
+    return cat(Clean(name.starts_with("::") ? name.substr(2) : name), "_gl", global);
+}
 inline string NameOf(const string &text) {
     uint64_t h = 14695981039346656037ull;
     for (auto c : text) h = (h ^ (uint8_t)c) * 1099511628211ull;
@@ -141,6 +161,13 @@ struct Whole : Lines, Around {
     string Param(int nth) override { return params[nth]; }
     Handed With(int nth) override { return { with[nth], with[nth] + "_stk" }; }
     string Stack(int num) override { return cat("GS(gs_sp + ", num, ")"); }
+    // Nothing is stored in a constant, so what leads there need not say that it is one.
+    Handed Global(int global) override {
+        needs.globals.insert(global);
+        auto x = GlobalName(m, global);
+        if (m.globals[global].constant) return { cat("(*(", Type(m.globals[global].type), " *)&", x, ")"), "" };
+        return { x, cat("(&", x, "_stk)") };
+    }
 
     // ---- What stands outside of functions ----
 
@@ -185,6 +212,7 @@ struct Whole : Lines, Around {
     }
     void Invoke(int function, vector<string> &args, int free, int pos, string &own, bool check) override {
         auto &of = plan.of[function];
+        if (m.functions[function].external) needs.externals.insert(function);
         if (of.all) args.push_back(free ? cat("gs_sp + ", free) : "gs_sp");
         if (of.placed) args.push_back(Place(pos));
         L(of.own < 0 ? "" : own + " = ", NameOf(m, function), "(", Joined(args), ");");
@@ -269,16 +297,16 @@ struct Whole : Lines, Around {
 // Of a function, what the rest has to know.
 struct Piece { string signature, text; Needs needs; };
 
-// What the module does not say, or what C cannot be made of yet, or "".
-inline string NotWhole(const Module &m) {
-    if (m.lacksstart) return "what the program does before main is not in the module";
-    for (auto &f : m.functions) {
-        if (f.declared) return cat(f.name, " has no body here");
-        if (f.exported) return cat(f.name, " is exported");
-    }
-    if (m.lacksfunctions) return "some of the program's functions are not in the module";
+// What the module does not say, or what C cannot be made of yet, or "". `host`: a program in C starts this one.
+inline string NotWhole(const Module &m, bool host) {
+    if (auto lacks = m.Lacks(); !lacks.empty()) return lacks;
     for (size_t i = 0; i < m.types.size(); i++) if (m.RoomOf((TypeId)i).size > (int64_t)1 << 48) return "a type has more than 2^48 bytes";
-    return m.FindFunction("main") < 0 ? "there is no main" : "";
+    auto exports = false;
+    for (auto &f : m.functions) {
+        exports |= !f.external && !f.symbol.empty();
+        if (OurName(f.symbol)) return cat("C has something called ", f.symbol, ", which is a name of the program's own");
+    }
+    return host ? exports ? "" : "there is nothing that C can call" : m.FindFunction("main") < 0 ? "there is no main" : "";
 }
 inline int Checks(const Block &b) {
     auto n = 0;
@@ -289,15 +317,91 @@ inline int Checks(const Block &b) {
     return n;
 }
 
-// The C of a module of MIR. If it cannot be made, `why` says the reason.
-inline string PrintC(const Module &m, const Runtime &runtime, string &why) {
-    if (why = NotWhole(m); !why.empty()) return "";
+// What is in a constant, as C begins a variable with it.
+inline void Data(string &out, const Module &m, TypeId t, const uint64_t *&next) {
+    auto &type = m.types[t];
+    if (type.kind != T_FIXED) {
+        out += type.kind == T_INT && type.bits == 64 && !type.sign ? cat(*next, "ULL") : IntText((int64_t)*next);
+        next++;
+        return;
+    }
+    out += "{ { ";
+    for (int64_t i = 0; i < type.count; i++) {
+        if (i) out += i % 16 ? ", " : ",\n    ";
+        Data(out, m, type.sub, next);
+    }
+    if (!type.count) out += "0";
+    out += " } }";
+}
+
+// How C calls what it can call. `declared`: in the header.
+struct Entries {
+    const Module &m;
+    const Plan &plan;
+    CTypes &types;
+    bool host;
+    string header, code;
+
+    static constexpr const char *ALREADY = "was called by C that Goose code called, before it returned; only a C host may call an export, between its calls into Goose";
+
+    // `call` runs a function that takes nothing.
+    string Call(int function) const { return function < 0 ? "" : cat("    ", NameOf(m, function), "(", plan.of[function].all ? "0" : "", ");\n"); }
+
+    void Print() {
+        auto grow = 0;
+        string begin;
+        for (size_t i = 0; i < m.globals.size(); i++) {
+            if (m.types[m.globals[i].type].kind != T_GROW) continue;
+            auto x = GlobalName(m, (int)i);
+            Append(begin, "    gs_stack_init(&", x, "_stk);\n    ", x, ".base = ", x, "_stk.top;\n    ", x, ".len = 0;\n");
+            grow++;
+        }
+        vector<int> exports;
+        for (auto i : m.Entries()) if (!m.functions[i].symbol.empty()) exports.push_back(i);
+        auto states = host || !exports.empty();
+        // 0 on a thread that has not begun the program, 1 while nothing of it runs, and 2 while something does.
+        if (states) code += "\nstatic int gs_program_initialized;\nstatic GS_TLS int gs_entry_state;\n";
+        Append(code, "\nstatic void gs_program_init(int argc, char **argv) {\n    gs_rt_init(argc, argv, ", plan.all, ", ", plan.all + grow, ", 0);\n");
+        if (states) code += "    gs_program_initialized = 1;\n    gs_entry_state = 2;\n";
+        Append(code, begin, Call(m.Start()), Call(m.FindFunction("main")), "}\n");
+        if (host) {
+            code += "\nvoid goose_init(int argc, char **argv) {\n    if (gs_program_initialized) return;\n    GS_SIMD_REQUIRE();\n    gs_program_init(argc, argv);\n    gs_entry_state = 1;\n}\n"
+                    "\nvoid goose_exit(void) {\n    if (!gs_program_initialized) return;\n"
+                    "    if (gs_entry_state != 1) gs_panic(\"goose_exit must be called by the C host, on the thread the program started on (goose_init's) and between its calls into Goose\");\n"
+                    "    gs_entry_state = 0;\n    gs_rt_stop();\n    gs_aligned_free(gs_stks);\n    gs_stks = NULL;\n    gs_nstks = 0;\n    gs_program_initialized = 0;\n}\n";
+        } else {
+            code += "\nint main(int argc, char **argv) {\n    GS_SIMD_REQUIRE();\n    gs_raise_main_stack();\n    gs_program_init(argc, argv);\n    gs_rt_stats();\n    return 0;\n}\n";
+        }
+        header = "#pragma once\n#include <stdint.h>\n#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)\n#define GS_ALIGN1 __attribute__((aligned(1)))\n#else\n#define GS_ALIGN1\n#endif\n";
+        for (auto sign : { "", "u" }) for (auto bits : { "16", "32", "64" }) Append(header, "typedef ", sign, "int", bits, "_t gs_", *sign ? "u" : "i", bits, " GS_ALIGN1;\n");
+        header += "\n#ifdef __cplusplus\nextern \"C\" {\n#endif\nvoid goose_init(int argc, char **argv);\nvoid goose_exit(void);\n";
+        if (!exports.empty())
+            code += "\nstatic GS_NORETURN void gs_export_refused(const char *already) {\n    if (!gs_program_initialized) gs_panic(\"goose_init must be called before exported functions\");\n"
+                    "    if (!gs_entry_state) gs_panic(\"exported functions must be called on the thread the program started on (goose_init's)\");\n    gs_panic(already);\n}\n";
+        for (auto i : exports) {
+            auto &f = m.functions[i];
+            vector<string> takes, args;
+            for (auto v : f.params) { args.push_back(cat("a", args.size())); takes.push_back(cat(types.Name(f.values[v].type), " ", args.back())); }
+            if (plan.of[i].all) args.push_back("0");
+            auto signature = cat(f.results.empty() ? "void" : types.Name(f.results[0]), " ", f.symbol, "(", takes.empty() ? "void" : Whole::Joined(takes), ")");
+            Append(header, signature, ";\n");
+            Append(code, "\n", signature, " {\n    if (gs_entry_state != 1) gs_export_refused(\"export fn ", f.name, " ", ALREADY, "\");\n    gs_entry_state = 2;\n    ",
+                   f.results.empty() ? "" : cat(types.Name(f.results[0]), " r = "), NameOf(m, i), "(", Whole::Joined(args), ");\n    gs_entry_state = 1;\n", f.results.empty() ? "" : "    return r;\n", "}\n");
+        }
+        header += "#ifdef __cplusplus\n}\n#endif\n";
+    }
+};
+
+// The C of a module of MIR. If it cannot be made, `why` says the reason. `header`: a program in C starts this one, and
+// that is what it has to know.
+inline string PrintC(const Module &m, const Runtime &runtime, string &why, string *header = nullptr) {
+    if (why = NotWhole(m, header); !why.empty()) return "";
     Plan plan(m);
     if (why = plan.wrong; !why.empty()) return "";
-    auto main = m.FindFunction("main");
     vector<Piece> pieces;
     for (size_t i = 0; i < m.functions.size(); i++) {
         auto &f = m.functions[i];
+        if (f.external) continue;
         Whole env(m, plan, (int)i);
         ToC c(env, m, (int)i);
         why = c.Why();
@@ -314,6 +418,25 @@ inline string PrintC(const Module &m, const Runtime &runtime, string &why) {
     for (auto &p : pieces) all.Add(p.needs);
     string channels;
     CTypes types { m, all.types };
+    // Also one that nothing names has to get its contents.
+    for (size_t g = 0; g < m.globals.size(); g++) if (!m.globals[g].constant) all.globals.insert((int)g);
+    string globals;
+    for (auto i : all.globals) {
+        auto &g = m.globals[i];
+        Append(globals, "static ", g.constant ? "const " : "", types.Name(g.type), " ", GlobalName(m, i));
+        auto next = g.data.data();
+        if (g.constant) { globals += " = "; Data(globals, m, g.type, next); }
+        globals += ";\n";
+        if (m.types[g.type].kind == T_GROW) Append(globals, "static gs_stack ", GlobalName(m, i), "_stk;\n");
+    }
+    for (auto i : all.externals) {
+        auto &f = m.functions[i];
+        // Of what the runtime has, it says so itself. Its names begin like this.
+        if (f.symbol.starts_with("gs_") && runtime.after.find(cat(" ", f.symbol, "(")) != string::npos) continue;
+        vector<string> takes;
+        for (auto v : f.params) takes.push_back(types.Name(f.values[v].type));
+        Append(globals, f.pure && !f.results.empty() ? "GS_PURE " : "", f.results.empty() ? "void" : types.Name(f.results[0]), " ", f.symbol, "(", takes.empty() ? "void" : Whole::Joined(takes), ");\n");
+    }
     for (auto to : all.channels) {
         auto &f = m.functions[to];
         for (size_t i = 0; i < f.results.size(); i++) {
@@ -348,12 +471,13 @@ inline string PrintC(const Module &m, const Runtime &runtime, string &why) {
         Append(out, "static const uint8_t ", NameOf(s), "[", max<size_t>(1, s.size()), "] = ", StringText(s), ";\n");
     }
     if (all.leaves) out += "static GS_TLS int32_t gs_rf;\n";
-    Append(out, channels, "\n");
+    Append(out, globals, channels, "\n");
     for (auto &p : pieces) Append(out, p.signature, ";\n");
     for (auto &p : pieces) Append(out, "\n", p.text);
-    auto n = plan.of[main].all;
-    Append(out, "\nint main(int argc, char **argv) {\n    GS_SIMD_REQUIRE();\n    gs_raise_main_stack();\n    gs_rt_init(argc, argv, ", n, ", ", n, ", 0);\n    ",
-           NameOf(m, main), "(", n ? "0" : "", ");\n    gs_rt_stats();\n    return 0;\n}\n");
+    Entries entries { m, plan, types, header != nullptr, "", "" };
+    entries.Print();
+    out += entries.code;
+    if (header) *header = std::move(entries.header);
     return out;
 }
 

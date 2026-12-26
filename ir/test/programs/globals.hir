@@ -1,0 +1,261 @@
+module release
+file 0 "globals.goose"
+
+const @::A: i64[3] = [1, 2, 3]
+const @::B: i64[3] = [1, 2, 3]
+const @::T: u8[2][3] = [[65, 66], [67, 68], [69, 33]]
+const @::WORD: u8[4] = [103, 111, 111, 115]
+const @::ON: bool[2] = [true, false]
+const @::C: i64[2] = [3, 5]
+global let @::plain: i64[3]
+global @::n: i64
+global @::rows: i64[3][>..]
+global @::refs: i64&[2] in @::n | in @::rows
+global @::parts: i64[:][>..]
+global let @::text: u8[:] static
+global @::late: i64[>..]
+
+fn main() uses @::A, @::B, @::T, @::WORD, @::ON, @::C, @::n, @::rows, @::refs, @::parts, @::text, @::late reaches @::plain !31 {
+    print as $l !32 {
+        %v#4 = block :arms -> bool !32 {
+            count %i = 0:i64, 3:i64 !32 {
+                %v = load @::A[%i < 3:i64] !32
+                %v#2 = load @::B[%i < 3:i64] !32
+                %v#3 = eq %v, %v#2 !32
+                if %v#3 !32 {
+                } else {
+                    break :arms, false !32
+                }
+            }
+            produce true !32
+        }
+        render $l, %v#4 !32
+        render $l, " " !32
+        %v#5 = slice @::A, 0:i64, 3:i64, 3:i64 !32
+        %v#6 = call total(%v#5) !32
+        render $l, %v#6 !32
+        render $l, " " !32
+        %v#7 = slice @::C, 0:i64, 2:i64, 2:i64 !32
+        %v#8 = call total(%v#7) !32
+        render $l, %v#8 !32
+        render $l, " " !32
+        render $l, @::T !32
+        render $l, @::WORD !32
+        render $l, @::ON !32
+    }
+    print as $l#2 !33 {
+        %v#9 = len @::rows !33
+        check.bounds 0:i64, %v#9 !33
+        %v#10 = load @::rows[0:i64 < %v#9] !33
+        %v#11 = ref @::rows !33
+        %v#12 = call changes(%v#10, %v#11) !33
+        render $l#2, %v#12 !33
+        render $l#2, @::rows !33
+    }
+    print as $l#3 !34 {
+        %v#13 = ref @::n !34
+        %v#14 = call same(%v#13) !34
+        render $l#3, %v#14 !34
+        render $l#3, " " !34
+        %v#15 = len @::rows !34
+        check.bounds 0:i64, %v#15 !34
+        check.bounds 0:i64, 3:i64 !34
+        %v#16 = ref @::rows[0:i64 < %v#15][0:i64 < 3:i64] !34
+        %v#17 = call same(%v#16) !34
+        render $l#3, %v#17 !34
+        render $l#3, " " !34
+        check.bounds 0:i64, 2:i64 !34
+        %v#18 = load @::refs[0:i64 < 2:i64] !34
+        %v#19 = call same(%v#18) !34
+        render $l#3, %v#19 !34
+    }
+    check.bounds 1:i64, 2:i64 !35
+    %v#20 = load @::refs[1:i64 < 2:i64] !35
+    %v#21 = load %v#20.* !35
+    %v#22 = add %v#21, 5:i64 !35
+    store %v#20.*, %v#22 !35
+    check.bounds 0:i64, 2:i64 !35
+    %v#23 = load @::refs[0:i64 < 2:i64] !35
+    store %v#23.*, 1:i64 !35
+    check.bounds 0:i64, 2:i64 !35
+    %v#24 = len @::rows !35
+    check.bounds 1:i64, %v#24 !35
+    check.bounds 2:i64, 3:i64 !35
+    %v#25 = ref @::rows[1:i64 < %v#24][2:i64 < 3:i64] !35
+    store @::refs[0:i64 < 2:i64], %v#25 !35
+    check.bounds 0:i64, 2:i64 !35
+    %v#26 = load @::refs[0:i64 < 2:i64] !35
+    %v#27 = load %v#26.* !35
+    %v#28 = add %v#27, 1:i64 !35
+    store %v#26.*, %v#28 !35
+    print as $l#4 !36 {
+        render $l#4, @::rows !36
+        %v#29 = load @::n !36
+        render $l#4, %v#29 !36
+    }
+    %v#30 = len @::rows !37
+    check.bounds 2:i64, %v#30 !37
+    check.slice 0:i64, 1:i64, 3:i64 !37
+    %v#31 = slice @::rows[2:i64 < %v#30], 0:i64, 1:i64, 3:i64 !37
+    push @::parts, %v#31 !37
+    %v#32 = len @::parts !37
+    check.bounds 2:i64, %v#32 !37
+    %v#33 = load @::parts[2:i64 < %v#32] !37
+    %v#34 = len %v#33 !37
+    check.bounds 0:i64, %v#34 !37
+    store %v#33[0:i64 < %v#34], -1:i64 !37
+    %v#35 = len @::parts !37
+    check.bounds 0:i64, %v#35 !37
+    %v#36 = len @::parts !37
+    check.bounds 1:i64, %v#36 !37
+    %v#37 = load @::parts[1:i64 < %v#36] !37
+    store @::parts[0:i64 < %v#35], %v#37 !37
+    print as $l#5 !38 {
+        render $l#5, @::parts !38
+        %v#38 = load @::text !38
+        render $l#5, %v#38 !38
+    }
+    print as $l#6 !39 {
+        %v#39 = call outer() !39
+        render $l#6, %v#39 !39
+        render $l#6, @::late !39
+    }
+    %v#40 = len @::late !40
+    check.pop %v#40 !40
+    pop @::late !40
+    truncate @::late, 0:i64 !40
+    print as $l#7 !40 {
+        %v#41 = len @::late !40
+        render $l#7, %v#41 !40
+    }
+    for %x, %i#2 in @::A !41 {
+        %v#42 = len @::rows !41
+        check.bounds %i#2, %v#42 !41
+        for ref %y in @::rows[%i#2 < %v#42] !41 {
+            store %y.*, %x !41
+        }
+    }
+    print as $l#8 !42 {
+        render $l#8, @::rows !42
+    }
+    return !31
+}
+
+fn total(%xs: i64[:] in #1 exact) -> i64 reaches @::A, @::C !18 {
+    local @s: i64 !18
+    store @s, 0:i64 !18
+    for %x in %xs !18 {
+        %v = load @s !18
+        %v#2 = add %v, %x !18
+        store @s, %v#2 !18
+    }
+    %v#3 = load @s !18
+    return %v#3 !18
+}
+
+fn changes(%xs: i64[3], %ys: i64[3][>..]& in #1 distinct) -> i64 uses @::rows !19 {
+    local @xs: i64[3] !19
+    store @xs, %xs !19
+    scope !20 {
+        local @tmp: i64[3] !20
+        %v = len @::rows !20
+        check.bounds 0:i64, %v !20
+        build init @tmp as $tmp !20 {
+            write $tmp, 10:i64 !20
+            write $tmp, 20:i64 !20
+            write $tmp, 30:i64 !20
+        }
+        %v#2 = load @tmp !20
+        store @::rows[0:i64 < %v], %v#2 !20
+    }
+    %v#3 = load @xs !20
+    push %ys.*, %v#3 !20
+    check.bounds 0:i64, 3:i64 !21
+    %v#4 = load @xs[0:i64 < 3:i64] !21
+    %v#5 = len %ys.* !21
+    check.bounds 0:i64, %v#5 !21
+    check.bounds 1:i64, 3:i64 !21
+    %v#6 = load %ys.*[0:i64 < %v#5][1:i64 < 3:i64] !21
+    %v#7 = add %v#4, %v#6 !21
+    return %v#7 !21
+}
+
+fn same(%r: i64& in #1) -> bool uses @::n !23 {
+    %v = ref @::n !23
+    %v#2 = eq %r, %v !23
+    return %v#2 !23
+}
+
+fn outer() -> i64 uses @::late !25 {
+    call outer.leave(0:i64) !27
+    call outer.leave(1:i64) !28
+    return -1:i64 !29
+}
+
+fn outer.leave(%k: i64) uses @::late !26 {
+    defer !26 {
+        call grow() !26
+    }
+    %v = gt %k, 0:i64 !26
+    if %v !26 {
+        %v#2 = len @::late !26
+        return from outer, %v#2 !26
+    }
+    return !26
+}
+
+fn grow() uses @::late !24 {
+    defer !24 {
+        %v = len @::late !24
+        push @::late, %v !24
+    }
+    defer !24 {
+        push @::late, 1:i64 !24
+    }
+    return !24
+}
+
+start fn start() uses @::A, @::plain, @::n, @::rows, @::refs, @::parts, @::text, @::late !3 {
+    scope !10 {
+        print as $l !10 {
+            render $l, "six" !10
+        }
+    }
+    build init @::plain as $__plain !11 {
+        write $__plain, 7:i64 !11
+        write $__plain, 8:i64 !11
+        write $__plain, 9:i64 !11
+    }
+    %v = mul 6:i64, 2:i64 !12
+    store init @::n, %v !12
+    build init @::rows as $__rows !13 {
+        %v#2 = load @::A !13
+        write $__rows, %v#2 !13
+        %v#3 = load @::plain !13
+        write $__rows, %v#3 !13
+    }
+    build init @::refs as $__refs !14 {
+        %v#4 = ref @::n !14
+        write $__refs, %v#4 !14
+        %v#5 = len @::rows !14
+        check.bounds 0:i64, %v#5 !14
+        check.bounds 1:i64, 3:i64 !14
+        %v#6 = ref @::rows[0:i64 < %v#5][1:i64 < 3:i64] !14
+        write $__refs, %v#6 !14
+    }
+    build init @::parts as $__parts !15 {
+        check.slice 1:i64, 3:i64, 3:i64 !15
+        %v#7 = slice @::plain, 1:i64, 3:i64, 3:i64 !15
+        write $__parts, %v#7 !15
+        %v#8 = len @::rows !15
+        check.bounds 1:i64, %v#8 !15
+        check.slice 0:i64, 2:i64, 3:i64 !15
+        %v#9 = slice @::rows[1:i64 < %v#8], 0:i64, 2:i64, 3:i64 !15
+        write $__parts, %v#9 !15
+    }
+    %v#10 = text "text" !16
+    store init @::text, %v#10 !16
+    build init @::late as $__late !17 {
+    }
+    return !17
+}

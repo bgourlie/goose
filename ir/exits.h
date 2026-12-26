@@ -65,6 +65,7 @@ struct Exits {
         Begin(labels, f.labels, [](auto &l) { return l; });
         for (auto v : f.params) values.now[v] = v;
         for (auto l : f.with) storage.now[l] = l;
+        for (size_t l = 0; l < f.storage.size(); l++) if (f.storage[l].kind == L_GLOBAL) storage.now[l] = (int)l;
         out.body = Walk(f.body, nullptr);
         for (auto &d : declared) out.storage[d.id].roots = Lead(f.storage[d.first].roots, -1, d.run);
         for (auto l : f.with) out.storage[l].roots = Lead(f.storage[l].roots, -1);

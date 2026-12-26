@@ -15,12 +15,12 @@ namespace goose::hir {
 
 // What it refuses only now: a `checkfree` function that keeps a check (spec §7.14), and what C cannot be made
 // of. All this changes the tree, so there has to be HIR already.
-static void Judge(Ast &ast) {
+static void Judge(Ast &ast, bool library) {
     Optimizer opt(ast, DEFAULTOPTLEVEL);
     BCE bce(ast);
     bce.RunAll();
     if (!bce.checkfreefails.empty()) throw bce.CheckfreeError();
-    CodeGen(ast, "", false, false, false, StackConfigOf({}).maxstacks, false, false, false, false, false, false);
+    CodeGen(ast, "", false, library, false, StackConfigOf({}).maxstacks, false, false, false, false, false, false);
 }
 
 FromGoose TranslateFile(const string &path, const string &stdlib, const char *argv0, bool debug, bool functions, bool judge) {
@@ -32,7 +32,9 @@ FromGoose TranslateFile(const string &path, const string &stdlib, const char *ar
             auto exe = ExePath(argv0);
             ParseProgram(ast, path, StdlibDirs(stdlib, exe), DirOf(exe), {});
             if (ast.errors.empty()) ResolveTypeNames(ast);
-            if (ast.errors.empty()) TypeCheckProgram(ast);
+            // Without a main, it is for a program in C.
+            auto library = !ast.MainFunction() && any_of(ast.functions.begin(), ast.functions.end(), [](auto sf) { return sf->isexport; });
+            if (ast.errors.empty()) TypeCheckProgram(ast, library);
             r.accepted = ast.errors.empty();
             if (!r.accepted) return 0;
             Translator t(ast, debug);
@@ -44,7 +46,7 @@ FromGoose TranslateFile(const string &path, const string &stdlib, const char *ar
             }
             for (auto &[sp, why] : t.tried) r.parts.push_back({ string(sp->sf->qname), At(sp->sf->line), why.what.empty() ? "" : cat(At(why.line), ": ", why.what) });
             r.module = std::move(t.m);
-            if (judge) Judge(ast);
+            if (judge) Judge(ast, library);
         } catch (CompileError &e) {
             PrintDiagnosticText(e.msg);
             r.accepted = false;

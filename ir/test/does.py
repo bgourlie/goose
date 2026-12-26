@@ -20,6 +20,7 @@ from pathlib import Path
 import leading
 import leads
 import runs
+import shared
 
 HERE = Path(__file__).resolve().parent
 
@@ -54,9 +55,10 @@ def main():
         return r.stdout.decode(errors="replace"), r.stderr.decode(errors="replace")
 
     def whole(text):
-        return runs.HEAD + (text if text.startswith(("fn ", "declare ", "mir ")) else f"fn main() {{ {text} }}") + runs.OTHERS
+        return runs.module(text)
 
     texts = [whole(text) for text, *_ in runs.RESULTS] + [whole(text) for text in runs.CLAIMS] + [whole(text) for text, *_ in runs.MISTAKES]
+    texts += [whole(text) for text, *_ in shared.RESULTS + shared.MISTAKES]
     texts += [leading.HEAD + text.lstrip() for _, text in leads.EXAMPLES if "local @" in text]
     texts += [p.read_text() for p in sorted((HERE / "programs").glob("*.hir"))]
     texts = list(dict.fromkeys(texts))
@@ -81,7 +83,7 @@ def main():
 
         def own(file):
             """What of a program, as HIR and as MIR, is not there in each of them."""
-            parts = re.split(r"\n(?=(?:mir )?fn )", ir("print", file)[0] + "\n" + ir("mir", file)[0])
+            parts = re.split(r"\n(?=(?:start |export |extern |declare )?(?:mir )?fn )", ir("print", file)[0] + "\n" + ir("mir", file)[0])
             return re.sub(r'"[^"\n]*"', "", "\n".join(p for p in parts if not (f := re.match(r"(?:mir )?fn (\w+)", p)) or f[1] not in common))
         of = dict(zip(files, pool.map(own, files)))
         having = {name: sorted((f for f in files if re.search(rf"(^|[ {{]){re.escape(name)}\b", of[f], re.M)), key=lambda f: len(of[f]))[:MOST] for name in {c[0] for c in changes}}

@@ -511,6 +511,23 @@ by a callee, and one that is only written through a reference. If one is left ou
 are, in a module that is written by hand, a filling function that reads a later global, one that only reads its
 length, an unassigned variable that is read behind a call of a C function, and what a reference leads to there.
 *It answers* whether this list is enough for passes that look at one function by itself.
+*As built:* about 1,100 lines and not 400, half of them in the verifier and the interpreter. A global is storage of
+a function like any other, so most of what knew storage needed nothing new. `uses` stands in the text of each
+function, and so does `reaches`, what it gets to only by a reference, which [uses.h](../../ir/uses.h) works out.
+The verifier works it out again for a whole program, and a run finds what is missing as well. The list is enough to
+know which globals a call leaves alone, and not enough to know whether it only reads one: `leads` says that, and
+passes will have to ask it, or a line in the text that comes from there. So far the C takes each call for one that
+changes every global.
+
+A constant that a reference leads to is protected only in a run, until step 4 has `const`. A function that C can call and that is in
+a library names its own line when it fails, also when a function of the program has called it. The compiler does the
+same, and [§9.3](../goose_spec.md#93-what-the-runtime-still-checks) would have the program's line. C that is called
+while the globals get their contents may not call `goose_init`, and today's compiler says of that something that is
+not so. Growing globals each have a data stack for themselves, so results never have to be put aside for one.
+
+The reviews found one wrong result, and it was older than this step: a `let` that is made from another `let` was read as a
+number even if a reference changes the other one later. The rest was HIR that no program makes, and 20 planted
+mistakes that no test noticed. All of those are noticed now.
 
 **4. Types with parts.** *About 1,000 lines, in three commits.*
 First the table of declarations, the questions of decision 4, `const` slices and the header for sizes, still

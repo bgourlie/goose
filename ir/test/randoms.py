@@ -1,6 +1,6 @@
 """Random programs for compare.py, of what the translation to HIR covers.
 
-    python randoms.py SEED [--brings]
+    python randoms.py SEED [--brings] [--shared]
 
 prints one. A seed gives the same program with the same version of Python. They
 print what they have changed, and mostly end by themselves; some fail on the way,
@@ -13,7 +13,9 @@ that give values, functions in functions, recursion, blocks passed to functions,
 defers, and every way out of all of these. A few functions are plain: they have only
 integers and bool, or besides these references, slices, and arrays that they do not make
 longer or shorter themselves, or arrays that they do. So have those in them, and they call
-only each other and some of the library. To cover more of the language, add to the
+only each other and some of the library. With --shared, the variables that a function has
+at first are globals instead, in main and in about half of the others, and what some of the
+functions give is what other globals begin with. To cover more of the language, add to the
 types, to `value`, `place` or `view`, or a method to STATEMENTS. A fault only shows
 if what is evaluated in the wrong order also acts on the same variable: see `acting`.
 """
@@ -96,9 +98,10 @@ class Program:
     READING = PLAIN + ["loop_array", "refer", "rebind"]
     OWNING = READING + ["grow", "shrink"]
 
-    def __init__(self, seed, brings):
+    def __init__(self, seed, brings, shared):
         self.r = random.Random(seed)
         self.brings = brings
+        self.shared = random.Random(seed) if shared else None
         self.names = 0
         self.scopes = []            # What each block has: name -> (type, whether it can be assigned to).
         self.functions = OTHERS + PLAIN     # What can be called here.
@@ -477,6 +480,8 @@ class Program:
         last = "" if not top or self.plain else " print(n1, \" \", g1, f1, q1, m1, t1, u1, u2);"
         arrays = "var q1: i64[>..] = [7, 8]; var m1: i64[>..<] = [9]; var u2: i64[2][>..] = [[7, 8], [9, 0]];"
         own = "    var n1 = 5; var b1 = true; var c1: u8 = 250; var d1: i32 = -7;\n" if top and self.plain == 1 else "    var n1 = 5; var b1 = true; var f1 = [4, 5, 6]; var t1 = [[1, 2], [3, 4]];" + (" " + arrays) * (self.plain == 3) + "\n" if top and self.plain else "    var n1 = 5; var g1: i64[>..] = [1, 2, 3]; var f1 = [4, 5, 6]; var q1: i64[>..] = [7, 8]; var m1: i64[>..<] = [9]; var t1 = [[1, 2], [3, 4]]; var u1: i64[2][>..] = [[5, 6]]; var u2: i64[2][>..] = [[7, 8], [9, 0]];\n" if top else ""
+        if self.shared and (name == "main" or self.shared.random() < 0.6):
+            own = ""
         self.functions = list(self.functions)
         self.scopes = ([] if top else self.scopes) + [dict(parameters)]
         if top and self.plain > 1:
@@ -709,10 +714,16 @@ class Program:
         return f"assert({self.value('bool', d)} || {self.value('bool', d)});"
 
 
-def program(seed, brings=False):
+GLOBALS = """\
+var n1 = 5; var b1 = true; var c1: u8 = 250; var d1: i32 = -7; var f1 = [4, 5, 6]; var t1 = [[1, 2], [3, 4]];
+var g1: i64[>..] = [1, 2, 3]; var q1: i64[>..] = [7, 8]; var m1: i64[>..<] = [9]; var u1: i64[2][>..] = [[5, 6]]; var u2: i64[2][>..] = [[7, 8], [9, 0]];
+"""
+
+
+def program(seed, brings=False, shared=False):
     """`brings`: more returns to functions further out that bring them arrays that can grow. The
-    compiler's own generator does not get all of these right."""
-    p = Program(seed, brings)
+    compiler's own generator does not get all of these right. `shared`: with globals."""
+    p = Program(seed, brings, shared)
     text, plain = LIBRARY, []
     for p.plain, known in (1, PLAIN), (2, PLAIN + READING), (3, PLAIN + READING + OWNING):
         p.functions = known + plain
@@ -721,16 +732,24 @@ def program(seed, brings=False):
     # What they do is in their results, and in what they are handed.
     p.scopes = [dict(n1=("i64", True), g1=("i64[>..]", True), m1=("i64[>..<]", True), f1=("i64[3]", True), t1=("i64[2][2]", True), u1=("i64[2][>..]", True))]
     calls = "    var n1 = 5; var g1: i64[>..] = [1, 2, 3]; var m1: i64[>..<] = [9]; var f1 = [4, 5, 6]; var t1 = [[1, 2], [3, 4]]; var u1: i64[2][>..] = [[5, 6]];\n"
+    last = 'n1, " ", g1, m1, f1, t1, u1'
+    if shared:
+        calls, text = "", text + GLOBALS
+        for name, takes, result, _ in plain:
+            if result and "," not in result and p.shared.random() < 0.7:
+                e = p.name("e")
+                text += f"var {e} = {name}({', '.join(p.value(t, 0) for t in takes)});\n"
+                last += f', " ", {e}'
     for name, takes, result, _ in plain:
         for _ in range(2):
             call = f"{name}({', '.join(p.value(t, 0) for t in takes)})"
             names = [p.name("v") for _ in (result or "").split(", ")]
             shown = ', " ", '.join(names)
             calls += f"    let {', '.join(names)} = {call}; print({shown});\n" if result else f"    {call};\n"
-    text += f"fn plains() {{\n{calls}    print(n1, \" \", g1, m1, f1, t1, u1);\n}}\n"
+    text += f"fn plains() {{\n{calls}    print({last});\n}}\n"
     p.scopes, p.plain, p.functions = [], 0, OTHERS + PLAIN + [f for f in plain if "i64[2][>..]&" not in f[1]]
     return text + "".join(p.function(3, p.name("job"), True) for _ in range(p.r.randint(0, 2))) + p.function(3, "main", True).replace("\n", "\n    plains();\n", 1)
 
 
 if __name__ == "__main__":
-    print(program(int(sys.argv[1]), "--brings" in sys.argv))
+    print(program(int(sys.argv[1]), "--brings" in sys.argv, "--shared" in sys.argv))

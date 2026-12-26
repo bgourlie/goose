@@ -121,6 +121,7 @@ using Operand = variant<Val, Place, StorageRef, SinkRef, Text>;
     X(KEEP_RESULT,   "keep result",    "N@",    '0', "M",    "rn0",      "") \
     X(LOAD,          "load",           "p",     '1', "",     "r",        "*0>%") \
     X(STORE,         "store",          "pv",    '0', "",     "w .",      "1>0") \
+    X(STORE_INIT,    "store init",     "pv",    '0', "",     "w .",      "1>0") \
     X(REF,           "ref",            "p",     '1', "",     ".",        "&0>%") \
     X(LEN,           "len",            "a",     '1', "",     "n",        "") \
     X(SLICE,         "slice",          "avvv",  '1', "T",    "n . . .",  "[0>%") \
@@ -262,19 +263,21 @@ inline bool Loops(const Op &o) { return o.kind == OP_LOOP || o.kind == OP_COUNT 
 // what lasts at least as long as that storage. Which storage, is said by its
 // index, or by the class of the parameters that all lead into it. Several are
 // those that it may be, and none at all say nothing. NOWHERE, alone, is for what
-// holds references or slices, but has none in it.
+// holds references or slices, but has none in it. A global is one by its index in
+// the module, also where the function does not name it.
 struct Root {
     enum How : uint8_t { STATIC, IN, OUTLIVES, NOWHERE } how = STATIC;
-    int storage = -1;           // Function::storage, or
+    int storage = -1;           // Function::storage, or Module::globals, or
     int cls = 0;                // a class, from 1.
     int function = -1;          // Whose it is: Module::functions, or -1 for this function's.
+    static constexpr int GLOBAL = -2;       // It is no function's.
     bool operator==(const Root &) const = default;
 };
 using Roots = vector<Root>;
 
 // Whether a parameter that has these roots says what a class is: the one that is
 // its only root.
-inline bool NamesClass(const Roots &roots) { return roots.size() == 1 && roots[0].cls && roots[0].function < 0; }
+inline bool NamesClass(const Roots &roots) { return roots.size() == 1 && roots[0].cls && roots[0].function == -1; }
 
 // `roots`, `known`: only of a parameter. Known is what is so in every call, if the
 // value leads into a class. EXACT: the caller has a root for it that is `in`, not
@@ -289,8 +292,9 @@ struct Value {
 
 // Where storage comes from. A nested function's captured variables and arrays
 // passed by value are storage that the caller hands over; an owned one is the
-// function's alone.
-enum StorageKind : uint8_t { L_LOCAL, L_CAPTURED, L_OWNED };
+// function's alone. A global is the program's, which no caller hands over: the entry
+// has its name, type and roots from the module.
+enum StorageKind : uint8_t { L_LOCAL, L_CAPTURED, L_OWNED, L_GLOBAL };
 
 // `given`: only of an owned one. The roots of what is in it when the function
 // begins, while `roots` are those of all that is ever in it.
@@ -304,6 +308,7 @@ struct Storage {
     StorageKind kind = L_LOCAL;
     Roots roots, given;
     bool once = false;
+    int global = -1;            // Module::globals.
 };
 
 // What a region writes to: the elements of an array of the type given, or text.
@@ -319,6 +324,16 @@ struct Sink { string name; TypeId type = NOTYPE; };
 // `mir`: it has been lowered (lower.h).
 //
 // `cycle`: those that can call each other have the same number, from 1. 0 says nothing.
+//
+// Its storage has an entry for each global that it names, or that something it calls names.
+// `reaches`: those that it, or something it calls, only gets to through references. uses.h
+// works both out.
+//
+// `starts`: it is what the program does before main, and gives each global its contents.
+//
+// `external`: it is C, or like it, and so `declared`. `pure`: it does nothing but to give
+// its result, so a call may be left out, or made one with an equal one. `symbol` is what it is
+// called in C, or if it is not external, as what C can call it. Then it is `exported`, too.
 struct Function {
     string name;                // Unique in the module: one per specialization.
     int pos = -1;
@@ -334,8 +349,14 @@ struct Function {
     int nextop = 0, nextblock = 0;
     bool exported = false, declared = false, returnsfrom = false, mir = false;
     bool checkfree = false;     // The program says that no check of an index or a slice is left in it.
+    bool starts = false, external = false, pure = false;
+    string symbol;
     int cycle = 0;
+    vector<int> reaches;        // Module::globals.
     vector<int> leaves;         // Module::functions, or -1.
+
+    // Whether the program can be entered here, and not only by a call in it.
+    bool Entry() const { return starts || name == "main" || (!external && !symbol.empty()); }
 };
 
 // A failure in a library file is reported where the program called it (spec
@@ -346,6 +367,18 @@ struct Pos {
     auto operator<=>(const Pos &) const = default;
 };
 
+// Storage that a running program has from its beginning to its end. In a constant is `data`
+// from the beginning, all integers in it in order, and nothing changes it. Any other gets its
+// contents from the function that `starts`, in the order in which they are here. `let`: it
+// gets none by name again.
+struct Global {
+    string name;                // With a :: in it.
+    TypeId type = NOTYPE;
+    Roots roots;
+    bool let = false, constant = false;
+    vector<uint64_t> data;
+};
+
 struct Module {
     bool debug = false;         // Overflow, and conversions that lose bits, abort.
     // What of the program is not in here: what it does before main, or some of the
@@ -354,6 +387,7 @@ struct Module {
     vector<File> files;
     vector<Pos> positions;
     deque<Type> types;          // Adding one leaves references to the others valid.
+    vector<Global> globals;
     vector<Function> functions;
 
     TypeId Intern(const Type &t) {
@@ -423,6 +457,51 @@ struct Module {
         for (size_t i = 0; i < functions.size(); i++)
             if (functions[i].name == name) return (int)i;
         return -1;
+    }
+
+    // What a function has of a global.
+    Storage StorageOf(int global) const {
+        auto &g = globals[global];
+        Storage s;
+        s.name = g.name;
+        s.type = g.type;
+        s.kind = L_GLOBAL;
+        s.roots = g.roots;
+        s.global = global;
+        return s;
+    }
+    int Start() const {
+        for (size_t i = 0; i < functions.size(); i++) if (functions[i].starts) return (int)i;
+        return -1;
+    }
+    // Where the program can be entered: first what it does before main, then main, then what C can call.
+    vector<int> Entries() const {
+        vector<int> all;
+        if (auto start = Start(); start >= 0) all.push_back(start);
+        if (auto main = FindFunction("main"); main >= 0) all.push_back(main);
+        for (size_t i = 0; i < functions.size(); i++) if (functions[i].Entry() && !functions[i].starts && functions[i].name != "main") all.push_back((int)i);
+        return all;
+    }
+    // Why nothing can be said of all that the program does, or "": something is not here, or, if `calls`, may be called
+    // in ways that are not here. What is in C is not missing: it gets integers, and does nothing to what the program has.
+    string Lacks(bool calls = true) const {
+        if (lacksstart) return "what the program does before main is not in the module";
+        for (auto &f : functions) if (f.declared && !f.external) return cat(f.name, " has no body here");
+        if (lacksfunctions) return "some of the program's functions are not in the module";
+        for (auto &f : functions) if (calls && f.exported && f.symbol.empty()) return cat(f.name, " is exported");
+        return "";
+    }
+    // How many integers and booleans are in a value of the type. -1 if there is something else in it.
+    int64_t Scalars(TypeId t) const {
+        int64_t n = 1;
+        // An element's type comes before the array's, unless the table is wrong.
+        for (auto end = (TypeId)types.size();; end = t, t = types[t].sub) {
+            if (t < 0 || t >= end) return -1;
+            if (types[t].kind != T_FIXED) break;
+            if (types[t].count && n > INT64_MAX / types[t].count) return -1;
+            n *= types[t].count;
+        }
+        return types[t].kind == T_INT || types[t].kind == T_BOOL ? n : -1;
     }
 
 private:

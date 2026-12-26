@@ -15,11 +15,12 @@ namespace goose::hir {
 
 struct Outcome {
     enum How {
-        ENDED,                  // main returned, or `exit` was reached.
+        ENDED,                  // It returned, or `exit` was reached.
         FAILED,                 // The message is that of the program's failure.
         MISTAKE,                // The message says where the HIR breaks a rule.
         STOPPED,                // It took too many steps, or too much memory.
     } how = ENDED;
+    bool exited = false;        // By `exit`, so nothing of the program runs after this.
     int64_t code = 0;           // Of the process.
     string message;
 };
@@ -60,6 +61,7 @@ struct Interpreter {
         TypeId type = NOTYPE;
         bool there = false, filled = false;
         bool text = false;      // That is written in the program.
+        int global = -1;        // Which one it is.
         uint64_t born = 0;
         Cells cells;            // Unless it is on a stack.
         Stack *stack = nullptr;
@@ -84,6 +86,7 @@ struct Interpreter {
     Object never;               // Where the elements of a fixed-size array refer to before they are stored.
     vector<Object *> unused;
     map<string, Object> texts;
+    deque<Object> globals;      // Module::globals.
 
     struct Spot { Object *o; int64_t at; TypeId type; uint64_t when; };
 
@@ -127,6 +130,7 @@ struct Interpreter {
         vector<Building *> sinks;
         vector<pair<int, Object *>> classes;    // What the parameters of each class lead into.
         size_t stack;           // The first in `stacks` that it may use.
+        vector<char> may;       // Of each global, whether this function and all that have called it say that they touch it. If anybody asks.
         vector<int64_t> tops;   // Of the stack of each result, where the top was. In HIR there is none.
     };
 
@@ -174,20 +178,20 @@ struct Interpreter {
     [[noreturn]] void Mistake(const string &message) {
         auto &f = *Whose();
         Problem p { f.name, op ? op->id : -1, op ? op->pos : f.pos, op ? OpText(m, f, *op) : "", message };
-        throw Stop { { Outcome::MISTAKE, 0, ProblemText(m, p) } };
+        throw Stop { { Outcome::MISTAKE, false, 0, ProblemText(m, p) } };
     }
 
     // A failure in a library file is reported where the program called it.
     [[noreturn]] void Fail(const string &message, bool placed = true) {
         if (placed && !CanAbort(m, *Whose(), *op)) Mistake(cat("it ends the program", UNSAID));
         auto pos = op->pos;
-        for (auto i = nframes; --i > 0 && frames[i].f->name != "main" && pos >= 0 && m.files[m.positions[pos].file].library;) pos = frames[i].call->pos;
+        for (auto i = nframes; --i > 0 && !frames[i].f->Entry() && pos >= 0 && m.files[m.positions[pos].file].library;) pos = frames[i].call->pos;
         auto s = cat("goose runtime error: ", message);
         if (placed && pos >= 0) Append(s, " (", m.files[m.positions[pos].file].name, ":", m.positions[pos].line, ")");
-        throw Stop { { Outcome::FAILED, 1, s } };
+        throw Stop { { Outcome::FAILED, true, 1, s } };
     }
 
-    [[noreturn]] void Limit(const string &message) { throw Stop { { Outcome::STOPPED, 0, message } }; }
+    [[noreturn]] void Limit(const string &message) { throw Stop { { Outcome::STOPPED, false, 0, message } }; }
 
     // A call is its caller's, also when its own frame is there.
     bool enters = false;        // Its own frame is there, and it has not begun.
@@ -228,6 +232,10 @@ struct Interpreter {
     }
     void Saw(const Object &o, uint8_t does, const char *what) {
         if (!Said(&o, nullptr, does)) Mistake(cat(what, " ", o.name, UNSAID));
+        if (o.global >= 0) {
+            if (m.globals[o.global].constant && does & ~(READS | DEEP | LENGTH | REFERS)) Mistake(cat(o.name, " is a constant"));
+            if (asks && !fr->may[o.global]) Mistake(cat("nobody says that it gets to ", o.name));
+        }
         Touched(o, does);
     }
     void Saw(const Building &b, uint8_t does, const char *what) { if (!Said(nullptr, &b, does)) Mistake(cat(what, " what it builds", UNSAID)); }
@@ -366,7 +374,7 @@ struct Interpreter {
         fill(begin(went), end(went), nullptr);
         if (!p.onvalue) {
             auto &o = *fr->storage[p.base];
-            if (!o.filled && (p.steps.empty() ? !parts : Ty(o.type).kind != T_FIXED)) Mistake(cat(o.name, " has no contents yet"));
+            if (!o.filled && (p.steps.empty() ? !parts : o.global >= 0 || Ty(o.type).kind != T_FIXED)) Mistake(cat(o.name, " has no contents yet"));
             at = { &o, 0, o.type, now };
             level = 0;
             Went(0, &o);
@@ -392,14 +400,15 @@ struct Interpreter {
     static bool Same(const Object *a, const Object *b) { return a == b || (a->text && b->text); }
 
     // Where one of a frame's roots is.
-    static Object *Rooted(const Root &r, const Frame &f) {
+    Object *Rooted(const Root &r, const Frame &f) {
+        if (r.function == Root::GLOBAL) return &globals[r.storage];
         if (!r.cls) return f.storage[r.storage];
         for (auto &[cls, o] : f.classes) if (cls == r.cls) return o;
         return nullptr;
     }
 
     // Whether a reference or slice leads to where one of a frame's roots says.
-    bool Leads(const Cell &c, const Root &r, const Frame &f) const {
+    bool Leads(const Cell &c, const Root &r, const Frame &f) {
         if (r.how == Root::STATIC || r.how == Root::NOWHERE) return r.how == Root::STATIC && c.to->text;
         auto o = Rooted(r, f);
         // Storage that is not there now does not end later than what is. A class
@@ -480,6 +489,7 @@ struct Interpreter {
         o->roots = &storage.roots;
         o->frame = nframes - 1;
         o->depth = nactive;
+        o->global = -1;
         if (sizes[o->type] >= LARGE) Limit(cat(o->name, " is too large"));
         if (Ty(o->type).kind == T_FIXED) {
             o->cells.assign((size_t)sizes[o->type], { 0, 0, &never });
@@ -813,11 +823,19 @@ struct Interpreter {
         held += layout.cells;
         fr->storage.assign(f.storage.size(), nullptr);
         fr->sinks.assign(f.sinks.size(), nullptr);
+        if (globals.empty()) return;
+        for (size_t i = 0; i < f.storage.size(); i++) if (f.storage[i].kind == L_GLOBAL) fr->storage[i] = &globals[f.storage[i].global];
+        if (!asks) return;
+        fr->may.assign(globals.size(), false);
+        for (auto &s : f.storage) if (s.kind == L_GLOBAL) fr->may[s.global] = true;
+        for (auto g : f.reaches) fr->may[g] = true;
+        for (size_t i = 0; i < globals.size() && nframes > 1; i++) fr->may[i] &= frames[nframes - 2].may[i];
     }
+    bool asks = false;          // Whether functions have to say which globals they get to. In a part of a program nobody knows.
 
     void Call(const Op &o) {
         auto &f = m.functions[o.callee];
-        if (f.declared) Limit(cat("it calls ", f.name, ", which has no body here"));
+        if (f.declared) Limit(cat("it calls ", f.name, f.external ? ", which is in C" : ", which has no body here"));
         vector<Cells> values;
         vector<Object *> storage;
         for (auto &a : o.args) {
@@ -1260,7 +1278,7 @@ struct Interpreter {
             for (auto id : fr->f->with) if (fr->f->storage[id].kind == L_OWNED) fr->storage[id]->there = false;
             op = fr->call;
             held -= fr->layout->cells;
-            if (!--nframes) return;
+            if (!--nframes) { given = exit ? std::move(exit->values) : Cells {}; return; }
             fr = &frames[nframes - 1];
             if (!through) Returned(*exit);
             else if (!op->blocks.empty()) {
@@ -1367,11 +1385,13 @@ struct Interpreter {
             case OP_LOAD:
                 Set(o.results[0], Read(Find(o.args[0])));
                 break;
-            case OP_STORE: {
+            case OP_STORE:
+            case OP_STORE_INIT: {
                 auto p = Find(o.args[0], true);
                 if (p.o->text) Mistake("text is never changed");
                 auto value = Read(o.args[1]);
                 auto &place = get<Place>(o.args[0]);
+                if (o.kind == OP_STORE_INIT ? p.o->filled : p.o->global >= 0 && !p.o->filled) Mistake(cat(p.o->name, p.o->filled ? " has contents already" : " has no contents yet"));
                 if (p.o->filled && !place.onvalue && place.steps.empty() && fr->f->storage[place.base].once)
                     Mistake(cat(p.o->name, " has a value already"));
                 if (!p.o->filled && place.steps.empty()) {
@@ -1542,7 +1562,7 @@ struct Interpreter {
                     Fail(s);
                 }
             case OP_EXIT:
-                throw Stop { { Outcome::ENDED, Num(o.args[0]), "" } };
+                throw Stop { { Outcome::ENDED, true, Num(o.args[0]), "" } };
             case OP_UNREACHABLE:
                 Claimed("it is reached");
             default:
@@ -1551,27 +1571,58 @@ struct Interpreter {
         }
     }
 
-    // Runs main. The module has to be one that Verify has nothing against.
-    Outcome Run() {
+    // Runs what the program does before main, and main. The module has to be one that Verify has nothing against.
+    Outcome Run() try {
         for (auto &t : m.types) {
             auto size = t.kind == T_FIXED ? sizes[t.sub] * min(t.count, LARGE) : 1;
             sizes.push_back(min(size, LARGE));
         }
         for (size_t i = 0; i < m.types.size(); i++) bytes.push_back(m.RoomOf((TypeId)i).size);
         layouts.resize(m.functions.size());
-        if (m.lacksstart) return { Outcome::STOPPED, 0, "what the program does before main is not in the module" };
+        auto Stopped = [](const string &why) { return Outcome { Outcome::STOPPED, false, 0, why }; };
+        if (m.lacksstart) return Stopped("what the program does before main is not in the module");
         auto main = m.FindFunction("main");
-        if (main < 0 && m.lacksfunctions) return { Outcome::STOPPED, 0, "main is not in the module" };
-        if (main < 0) return { Outcome::MISTAKE, 0, "there is no main" };
-        auto &f = m.functions[main];
-        if (f.declared) return { Outcome::STOPPED, 0, "main has no body here" };
-        if (all_of(m.functions.begin(), m.functions.end(), [](auto &f) { return f.mir; }))
+        if (main < 0 && m.lacksfunctions) return Stopped("main is not in the module");
+        if (main < 0 && m.Entries().empty() && any_of(m.functions.begin(), m.functions.end(), [](auto &f) { return f.exported; }))
+            return Stopped("there is no main, and nothing else that can be called from here");
+        if (main < 0 && m.Entries().empty()) return { Outcome::MISTAKE, false, 0, "there is no main" };
+        if (main >= 0 && m.functions[main].declared) return Stopped("main has no body here");
+        if (all_of(m.functions.begin(), m.functions.end(), [](auto &f) { return f.mir || f.external; }))
             if (Plan plan(m); plan.wrong.empty()) {
-                most = plan.of[main].all;
+                most = plan.all;
                 planned = std::move(plan.of);
             }
+        asks = !m.globals.empty() && m.Lacks().empty();
+        for (auto &g : m.globals) {
+            auto &o = globals.emplace_back();
+            o.name = "@" + g.name;
+            o.type = g.type;
+            o.there = true;
+            o.born = ++now;
+            o.roots = &g.roots;
+            o.global = (int)globals.size() - 1;
+            o.filled = g.constant;
+            if (sizes[g.type] >= LARGE) return Stopped(cat(o.name, " is too large"));
+            for (auto bits : g.data) o.cells.push_back({ bits });
+            if (Ty(g.type).kind == T_FIXED) o.cells.resize((size_t)sizes[g.type], { 0, 0, &never });
+            if (Ty(g.type).kind == T_GROW) o.stack = &o.alone;
+        }
+        Outcome end;
+        for (auto i : { m.Start(), main }) if (i >= 0 && end.how == Outcome::ENDED && !end.exited) end = Enter(i, {});
+        return end;
+    } catch (const bad_alloc &) {
+        return { Outcome::STOPPED, false, 0, "there is not enough memory" };
+    }
+
+    // Calls a function from outside, once everything before that has returned. What it gives is in `given`.
+    Cells given;
+    Outcome Enter(int function, const vector<uint64_t> &args) {
+        auto &f = m.functions[function];
+        op = nullptr;
         try {
             Push(f, nullptr);
+            for (size_t i = 0; i < args.size(); i++) SetNum(f.params[i], args[i]);
+            Classes();
             Enter(f.body, nullptr);
             while (nactive) {
                 auto &a = active[nactive - 1];
@@ -1590,7 +1641,7 @@ struct Interpreter {
         } catch (const Stop &stop) {
             return stop.outcome;
         } catch (const bad_alloc &) {
-            return { Outcome::STOPPED, 0, "there is not enough memory" };
+            return { Outcome::STOPPED, false, 0, "there is not enough memory" };
         }
         return {};
     }

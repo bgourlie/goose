@@ -17,6 +17,14 @@ fn keep() with own @xs: i64[>..] { return }
 fn put(%v: i64[1]) with @x: i64[1] { store @x, %v return }
 """
 
+# How a text begins that is not only what is in main.
+WHOLE = "fn ", "declare ", "mir ", "global ", "const ", "start ", "export ", "extern "
+
+
+def module(text):
+    return HEAD + (text if text.startswith(WHOLE) else f"fn main() {{ {text} }}") + OTHERS
+
+
 # An array @a with 1, 2 and 3.
 A = "local @a: i64[>..] build init @a as $a { write $a, 1:i64 write $a, 2:i64 write $a, 3:i64 } "
 # An array of a reference to storage that has ended, which may be there but not be read.

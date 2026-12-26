@@ -100,7 +100,11 @@ static const Damage damages[] = {
     { "a parameter that is no value", [](auto &, auto &f) { f.params[0] = 99; } },
     { "it is handed what is no storage", [](auto &m, auto &) { m.functions[0].with[0] = -1; } },
     { "it is handed @w, which is a local", [](auto &m, auto &) { m.functions[0].storage[0].kind = L_LOCAL; } },
-    { "it is handed @w, which is a local", [](auto &m, auto &) { m.functions[0].storage[0].kind = (StorageKind)3; } },
+    { "it is handed @w, which is a local", [](auto &m, auto &) { m.functions[0].storage[0].kind = (StorageKind)4; } },
+    { "it is handed @w, which is a global", [](auto &m, auto &) { m.functions[0].storage[0].kind = L_GLOBAL; } },
+    { "@w is no global", [](auto &m, auto &) { m.functions[0].storage[0].kind = L_GLOBAL; } },
+    { "@w is a global, and is not", [](auto &m, auto &) { m.functions[0].storage[0].global = 0; } },
+    { "only what is in C says that it is pure", [](auto &m, auto &) { m.functions[0].pure = true; } },
     { "@w has no type", [](auto &m, auto &) { m.functions[0].storage[0].type = 99; } },
     { "a result without a type", [](auto &m, auto &) { m.functions[0].results[1] = NOTYPE; } },
     { "it may return from another function, but has no return from", [](auto &, auto &f) { f.declared = true; f.body = {}; f.leaves = { 0 }; } },
@@ -239,6 +243,59 @@ static const Damage damages[] = {
     { "g gives 1 values, not 0", [](auto &, auto &f) { TheCall(f).results.clear(); } },
 };
 
+static const char *sharing = R"(
+module debug
+file 0 "a.goose"
+global @::g: i64
+const @::c: i8[2] = [1, 2]
+global @::r: i64& in @::g
+start fn start() uses @::g, @::c, @::r { store init @::g, 1:i64 %r = ref @::g store init @::r, %r return }
+export "f" fn f(%x: i64) -> i64 uses @::g { %g = load @::g call h(%g) !1 return %g }
+fn g(%r: i64&) reaches @::g { store %r.*, 1:i64 return }
+extern fn h(%x: i64) = "h"
+fn i() -> i64[2] { exit 0:i64 }
+)";
+enum { START, F, G, H, I };
+// The start says of @::r what the module does.
+static void Again(Module &m) { m.functions[START].storage[2].roots = m.globals[2].roots; }
+static const Damage shared[] = {
+    { "@g is no name for a global", [](auto &m, auto &) { m.globals[0].name = "g"; } },
+    { "@a::b.c is no name for a global", [](auto &m, auto &) { m.globals[0].name = "a::b.c"; } },
+    { "there are two @::g", [](auto &m, auto &) { m.globals[1].name = "::g"; } },
+    { "@::g has no type", [](auto &m, auto &) { m.globals[0].type = 99; } },
+    { "@::g has contents from the beginning, but is no constant", [](auto &m, auto &) { m.globals[0].data.push_back(1); } },
+    { "@::c is a constant, which has neither roots nor a let", [](auto &m, auto &) { m.globals[1].let = true; } },
+    { "@::c is a constant, which has neither roots nor a let", [](auto &m, auto &) { m.globals[1].roots.push_back({}); } },
+    { "@::r is an i64&, which is no constant", [](auto &m, auto &) { m.globals[2].constant = true; } },
+    { "@::c has 1 integers, not 2", [](auto &m, auto &) { m.globals[1].data.pop_back(); } },
+    { "@::c has what is no i8", [](auto &m, auto &) { m.globals[1].data[0] = 128; } },
+    { "@::r has a root that is no global", [](auto &m, auto &) { m.globals[2].roots[0].storage = 3; Again(m); } },
+    { "@::r has a root that is no global", [](auto &m, auto &) { m.globals[2].roots[0].cls = 1; Again(m); } },
+    { "@::r has a root in a function", [](auto &m, auto &) { m.globals[2].roots[0].function = -1; Again(m); } },
+    { "@::r has a root in a function", [](auto &m, auto &) { m.globals[2].roots[0].function = F; Again(m); } },
+    { "@::r has a root of no kind", [](auto &m, auto &) { m.globals[2].roots[0].how = (Root::How)9; Again(m); } },
+    { "what it says of @::g is not what the module says", [](auto &m, auto &f) { f.storage[0].type = m.Bool(); } },
+    { "what it says of @::g is not what the module says", [](auto &, auto &f) { f.storage[0].name = "::h"; } },
+    { "what it says of @::g is not what the module says", [](auto &, auto &f) { f.storage[0].once = true; } },
+    { "what it says of @::g is not what the module says", [](auto &, auto &f) { f.storage[0].given.push_back({}); } },
+    { "what it says of @::r is not what the module says", [](auto &m, auto &) { m.functions[START].storage[2].roots.clear(); } },
+    { "@::g is no global", [](auto &, auto &f) { f.storage[0].global = 3; } },
+    { "it uses @::g twice", [](auto &, auto &f) { f.storage.push_back(f.storage[0]); } },
+    { "what it reaches are no globals, in order, that it does not use", [](auto &, auto &f) { f.reaches = { 3 }; } },
+    { "what it reaches are no globals, in order, that it does not use", [](auto &, auto &f) { f.reaches = { 2, 1 }; } },
+    { "what it reaches are no globals, in order, that it does not use", [](auto &, auto &f) { f.reaches = { 1, 1 }; } },
+    { "what it reaches are no globals, in order, that it does not use", [](auto &, auto &f) { f.reaches = { 0 }; } },
+    { "a local that is a global", [](auto &, auto &f) { Op o; o.kind = OP_LOCAL; o.id = f.nextop++; o.args = { StorageRef { 0 } }; f.body.ops.insert(f.body.ops.begin(), o); } },
+    { "it is in C, and so has no body here, and is not exported", [](auto &m, auto &) { m.functions[H].declared = false; } },
+    { "it is in C, and so has no body here, and is not exported", [](auto &m, auto &) { m.functions[H].exported = true; } },
+    { "it has a name in C, but is not exported, or not here", [](auto &, auto &f) { f.exported = false; } },
+    { "it has a name in C, but is not exported, or not here", [](auto &, auto &f) { f.declared = true; } },
+    { "its name in C is not one that it can have", [](auto &m, auto &) { m.functions[H].symbol.clear(); } },
+    { "C takes and gives integers and booleans, and gives at most one", [](auto &m, auto &) { m.functions[H].returnsfrom = true; } },
+    { "C takes and gives integers and booleans, and gives at most one", [](auto &m, auto &) { m.functions[I].exported = true; m.functions[I].symbol = "i"; } },
+    { "what the program does before main has a body", [](auto &m, auto &) { m.functions[START].exported = true; } },
+};
+
 static string Said(Module &m) {
     string s;
     for (auto &p : Verify(m)) Append(s, ProblemText(m, p), "\n");
@@ -323,8 +380,9 @@ static const Missing missing[] = {
     { "in f: %v = load %p[0:i64 < 1:i64]: it is in @x, which was not found", [](auto &k) { Lose(k[1].reached, P); } },
 };
 
-static string Watched(Module &m, const function<void(vector<LeadsTo::Known> &)> &make, int64_t steps) {
+static string Watched(const Module &module, const function<void(vector<LeadsTo::Known> &)> &make, int64_t steps) {
     vector<Problem> none;
+    auto m = Hosted(module);
     LeadsTo to { m, none };
     to.keeps = true;
     to.Find();
@@ -422,6 +480,17 @@ static int Known() {
             printf("FAIL damage\n     expected: %s\n     got: %s", d.message, s.empty() ? "nothing\n" : s.c_str());
         }
     }
+    auto both = ReadModule(sharing);
+    if (auto s = Said(both); !s.empty()) { printf("FAIL the undamaged module with globals:\n%s", s.c_str()); return 1; }
+    for (auto &d : shared) {
+        auto m = both;
+        d.make(m, m.functions[F]);
+        auto s = Said(m);
+        PrintModule(m, true);
+        if (s.find(d.message) != string::npos) continue;
+        failed++;
+        printf("FAIL damage\n     expected: %s\n     got: %s", d.message, s.empty() ? "nothing\n" : s.c_str());
+    }
     for (auto &u : unverified) {
         auto m = ReadModule(cat("module debug mir fn main() { ", u.text, " } mir fn g() { local @b: i64[>..] take 1, @b give @b return }"));
         if (auto s = Ran(m); Said(m).empty() || s.find(u.message) == string::npos) {
@@ -445,7 +514,7 @@ static int Known() {
     auto leads = ReadModule(leading);
     for (auto &d : missing)
         if (auto s = Watched(leads, d.make, INT64_MAX); s != d.message) { failed++; printf("FAIL damage\n     expected: %s\n     got: %s\n", d.message, s.c_str()); }
-    printf("%d passed, %d failed\n", (int)(size(damages) + size(missing) + size(unverified)) + 3 - failed, failed);
+    printf("%d passed, %d failed\n", (int)(size(damages) + size(shared) + size(missing) + size(unverified)) + 3 - failed, failed);
     return failed ? 1 : 0;
 }
 
@@ -488,9 +557,33 @@ struct Random {
     Root AnyRoot(const Module &m, const Function &f) {
         Root r { (Root::How)Below(4) };
         if (r.how == Root::STATIC || r.how == Root::NOWHERE) return r;
+        if (!m.globals.empty() && Below(2)) { r.function = Root::GLOBAL; r.storage = Index(m.globals.size()); return r; }
         if (!Below(3)) r.function = Index(m.functions.size());
         if (Below(2)) r.cls = Below(3) + 1; else r.storage = Index(f.storage.size());
         return r;
+    }
+
+    void Global(Module &m, Function &f) {
+        auto g = Index(m.globals.size());
+        auto &any = m.globals[Below(m.globals.size())];
+        switch (Below(16)) {
+            case 0:  f.storage.push_back(InRange(m.globals, g) ? m.StorageOf(g) : Storage { "::none", 0, L_GLOBAL, {}, {}, false, g }); break;
+            case 1:  if (!f.storage.empty()) f.storage[Below(f.storage.size())].global = g; break;
+            case 2:  if (!f.storage.empty()) f.storage[Below(f.storage.size())].kind = L_GLOBAL; break;
+            case 3:  f.reaches.push_back(g); break;
+            case 4:  if (!f.reaches.empty()) f.reaches.pop_back(); break;
+            case 5:  any.let = !any.let; break;
+            case 6:  any.constant = !any.constant; break;
+            case 7:  any.type = Index(m.types.size()); break;
+            case 8:  any.roots.push_back(AnyRoot(m, f)); break;
+            case 9:  if (!any.data.empty()) any.data[Below(any.data.size())] = Below(2) ? gen() : 0; break;
+            case 10: if (any.data.empty()) any.data.push_back(0); else any.data.pop_back(); break;
+            case 11: m.globals.pop_back(); break;
+            case 12: if (InRange(m.globals, g)) swap(any, m.globals[g]); break;
+            case 13: f.starts = !f.starts; break;
+            case 14: f.symbol = f.symbol.empty() ? "c" : ""; break;
+            default: (Below(2) ? f.external : f.pure) = Below(2) != 0; break;
+        }
     }
 
     void Damage(Module &m) {
@@ -505,6 +598,8 @@ struct Random {
             if (o.args.empty()) o.args.push_back(Any(m, f));
             return o.args[Below(o.args.size())];
         };
+        // What has to do with globals, for as long as there are any.
+        if (!m.globals.empty() && !Below(4)) return Global(m, f);
         switch (Below(36)) {
             case 0:  o.kind = (OpKind)Below(OP_COUNT_ + 1); break;
             case 1:  Arg() = Any(m, f); break;

@@ -202,9 +202,10 @@ private:
     //
     // The results of a `return … from` go to a stack that the function does not know. An array
     // that is not on one of its own stacks may be there, too. If that changes while there is some
-    // of a result, or gets longer while they wait, they have to be somewhere else.
+    // of a result, or gets longer while they wait, they have to be somewhere else. A global has a
+    // stack for itself. If a result goes there, nothing may use the global until it is done.
 
-    bool Own(int storage) const { return f->storage[storage].kind == L_LOCAL && as[storage] < 0; }
+    bool Own(int storage) const { return f->storage[storage].kind == L_GLOBAL || (f->storage[storage].kind == L_LOCAL && as[storage] < 0); }
     void FindOwn(const Block &b) {
         for (auto &o : b.ops) {
             auto p = o.args.empty() ? nullptr : get_if<Place>(&o.args[0]);

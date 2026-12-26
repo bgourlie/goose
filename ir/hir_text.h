@@ -12,7 +12,8 @@ namespace goose::hir {
 // ---- Names ------------------------------------------------------------------
 
 // A name starts with a letter or _, and goes on with those, digits and #. Parts
-// of a function's, or an operation's, are joined by dots.
+// of a function's, or an operation's, are joined by dots. A global's has a :: in
+// it, and no other storage has: @::count, @image::pool.
 inline bool NameStart(char c) { return isalpha((uint8_t)c) || c == '_'; }
 inline bool NameChar(char c) { return NameStart(c) || isdigit((uint8_t)c) || c == '#'; }
 
@@ -23,6 +24,14 @@ inline bool ValidName(string_view name, bool dots) {
     }
     return !name.empty() && name.back() != '.';
 }
+
+inline bool ValidGlobal(string_view name) {
+    auto at = name.find("::");
+    return at != string_view::npos && (!at || ValidName(name.substr(0, at), false)) && ValidName(name.substr(at + 2), false);
+}
+
+// What C can call something, or something in C: a word of C is one, too, which c.h refuses.
+inline bool ValidSymbol(string_view name) { return ValidName(name, false) && name.find('#') == string_view::npos; }
 
 // ---- Printing ---------------------------------------------------------------
 
@@ -108,6 +117,7 @@ struct Printer {
             if (r.how == Root::STATIC || r.how == Root::NOWHERE) { s += r.how == Root::STATIC ? "static" : "nowhere"; continue; }
             s += r.how == Root::IN ? "in " : "outlives ";
             auto owner = r.function < 0 ? f : Has(m.functions, r.function) ? &m.functions[r.function] : nullptr;
+            if (r.function == Root::GLOBAL) { Append(s, "@", Has(m.globals, r.storage) ? m.globals[r.storage].name : "?"); continue; }
             if (r.cls) Append(s, "#", r.cls); else Append(s, "@", owner && Has(owner->storage, r.storage) ? owner->storage[r.storage].name : "?");
             if (r.function >= 0) { s += " of "; Callee(r.function); }
         }
@@ -278,7 +288,10 @@ struct Printer {
 
     void Print(const Function &fn) {
         f = &fn;
-        Append(s, fn.exported ? "export " : "", fn.declared ? "declare " : "", fn.mir ? "mir " : "", fn.checkfree ? "checkfree " : "", "fn ", fn.name, "(");
+        s += fn.exported ? "export " : "";
+        if (!fn.external && !fn.symbol.empty()) { QuotedText(s, fn.symbol); s += ' '; }
+        Append(s, fn.external ? "extern " : fn.declared ? "declare " : "", fn.pure ? "pure " : "", fn.mir ? "mir " : "", fn.checkfree ? "checkfree " : "",
+               fn.starts ? "start " : "", "fn ", fn.name, "(");
         for (size_t i = 0; i < fn.params.size(); i++) {
             auto v = fn.params[i];
             if (i) s += ", ";
@@ -309,9 +322,48 @@ struct Printer {
             for (auto &to : fn.leaves) Append(s, &to == &fn.leaves[0] ? " " : ", ", Has(m.functions, to) ? m.functions[to].name : "?");
             s += fn.leaves.empty() ? "}" : " }";
         }
+        // In the module's order, whichever comes first here.
+        vector<int> uses;
+        for (auto &l : fn.storage) if (l.kind == L_GLOBAL) uses.push_back(l.global);
+        sort(uses.begin(), uses.end());
+        auto Globals = [&](const char *lead, const vector<int> &all) {
+            for (auto &g : all) { Append(s, &g == &all[0] ? lead : ", ", "@", Has(m.globals, g) ? m.globals[g].name : "?"); }
+        };
+        Globals(" uses ", uses);
+        Globals(" reaches ", fn.reaches);
         if (fn.cycle) Append(s, " cycle ", fn.cycle);
+        if (fn.external) { s += " = "; QuotedText(s, fn.symbol); }
         Position(fn.pos);
         if (!fn.declared) Body(fn.body, 0);
+        s += '\n';
+    }
+
+    void Data(TypeId t, const vector<uint64_t> &data, size_t &next) {
+        auto &ty = m.types[t];
+        if (ty.kind != T_FIXED) {
+            if (next >= data.size()) s += '?';
+            else if (ty.kind == T_BOOL) s += data[next] ? "true" : "false";
+            else if (ty.sign) Append(s, (int64_t)data[next]);
+            else Append(s, data[next]);
+            next++;
+            return;
+        }
+        s += '[';
+        for (int64_t i = 0; i < ty.count && next <= data.size(); i++) {
+            if (i) s += ", ";
+            Data(ty.sub, data, next);
+        }
+        s += ']';
+    }
+    void Print(const Global &g) {
+        Append(s, g.constant ? "const " : "global ", g.let ? "let " : "", "@", g.name, ": ");
+        TypeText(s, m, g.type);
+        Print(g.roots);
+        if (g.constant) {
+            s += " = ";
+            size_t next = 0;
+            if (m.Scalars(g.type) >= 0) Data(g.type, g.data, next); else s += '?';
+        }
         s += '\n';
     }
 
@@ -323,6 +375,8 @@ struct Printer {
             QuotedText(s, m.files[i].name);
             Append(s, m.files[i].library ? " library" : "", "\n");
         }
+        if (!m.globals.empty()) s += '\n';
+        for (auto &g : m.globals) Print(g);
         for (auto &fn : m.functions) {
             s += '\n';
             if (why) if (auto &w = (*why)[&fn - m.functions.data()]; !w.empty()) Append(s, "// not lowered: ", w, "\n");
@@ -397,8 +451,11 @@ struct Reader {
             }
             auto start = i;
             if (c == '%' || c == '@' || c == '$') {
-                if (!NameAt(++i)) Bad(cat("a name must follow ", c));
+                i++;
+                auto Global = [&] { return c == '@' && src.substr(i).starts_with("::") && NameAt(i + 2); };
+                if (!NameAt(i) && !Global()) Bad(cat("a name must follow ", c));
                 while (i < src.size() && NameChar(src[i])) i++;
+                if (Global()) for (i += 2; i < src.size() && NameChar(src[i]);) i++;
                 toks.push_back({ c == '%' ? K_VALUE : c == '@' ? K_STORAGE : K_SINK,
                                  string(src.substr(start + 1, i - start - 1)), line });
             } else if (isdigit((uint8_t)c) || (c == '-' && i + 1 < src.size() && isdigit((uint8_t)src[i + 1]))) {
@@ -535,9 +592,12 @@ struct Reader {
         if (Take("true")) return m.Immediate(m.Bool(), 1);
         if (Take("false")) return m.Immediate(m.Bool(), 0);
         if (Cur().kind != K_NUMBER) Expected("a value");
-        auto &num = toks[at++];
+        auto num = toks[at++];
         Expect(":");
         auto t = ReadType();
+        return Literal(num, t);
+    }
+    Val Literal(const Token &num, TypeId t) {
         auto ty = m.types[t];
         if (ty.kind != T_INT) Fail(cat(num.s, " cannot be a ", TypeText(m, t)), num.line);
         auto OutOfRange = [&]() { Fail(cat(num.s, " does not fit in ", TypeText(m, t)), num.line); };
@@ -638,6 +698,13 @@ struct Reader {
         if (m.types[t].kind == T_GROW) Fail(cat(TypeText(m, t), " cannot be a value"), name.line);
         return Define(values, f->values, "%", Value { name.s, t }, name.line);
     }
+    // They come before all functions, but one can lead to another.
+    unordered_map<string, int> globals;
+    int Global(const string &name, int line) {
+        auto it = globals.find(name);
+        if (it == globals.end()) Fail(cat("there is no @", name), line);
+        return it->second;
+    }
     int Class() {
         Expect("#");
         auto n = (int)Number("a class", INT_MAX);
@@ -654,6 +721,13 @@ struct Reader {
             if (Take("outlives")) r.how = Root::OUTLIVES;
             else if (Take("in")) r.how = Root::IN;
             else Expected("static, in or outlives");
+            if (Cur().kind == K_STORAGE && Cur().s.find("::") != string::npos) {
+                r.function = Root::GLOBAL;
+                r.storage = Global(Cur().s, Cur().line);
+                at++;
+                continue;
+            }
+            if (!f) Fail("a global leads to others, or to text, and to nothing of a function");
             Named n { (int)(f - m.functions.data()), where, (int)index, roots.size() - 1, "", "", Cur().line };
             if (Is("#")) r.cls = Class(); else n.name = Name(K_STORAGE, "storage or a class");
             if (Take("of")) n.of = Name(K_NAME, "a function's name");
@@ -676,6 +750,7 @@ struct Reader {
         auto once = Take("once");
         auto &name = Cur();
         if (name.kind != K_STORAGE) Expected("storage");
+        if (name.s.find("::") != string::npos) Fail(cat("only a global has a :: in its name, as @", name.s, " has"));
         at++;
         Expect(":");
         auto t = ReadType();
@@ -763,7 +838,7 @@ struct Reader {
         }();
         auto line = Cur().line;
         auto name = Name(K_NAME, "an operation");
-        if (Cur().kind == K_NAME && (name == "build" || (name == "for" && Is("ref")) || (name == "return" && Is("from")) || ((name == "take" || name == "keep") && Is("result"))))
+        if (Cur().kind == K_NAME && (name == "build" || (name == "for" && Is("ref")) || (name == "store" && Is("init")) || (name == "return" && Is("from")) || ((name == "take" || name == "keep") && Is("result"))))
             Append(name, " ", toks[at++].s);
         auto it = kinds.find(name);
         if (it == kinds.end()) Fail(cat("unknown operation ", name), line);
@@ -991,7 +1066,15 @@ struct Reader {
                 Expect("}");
             }
         }
+        if (Take("uses"))
+            for (auto g : Globals())
+                Define(storage, fn.storage, "@", Storage { m.globals[g].name, m.globals[g].type, L_GLOBAL, m.globals[g].roots, {}, false, g }, toks[at - 1].line);
+        if (Take("reaches")) fn.reaches = Globals();
         if (Take("cycle") && !(fn.cycle = (int)Number("a cycle's number", HIGHEST))) Fail("cycles are numbered from 1", toks[at - 1].line);
+        if (fn.external) {
+            Expect("=");
+            fn.symbol = Name(K_TEXT, "what it is called in C");
+        }
         fn.pos = ReadPos();
     }
 
@@ -1005,6 +1088,61 @@ struct Reader {
             if (Is("}")) depth--;
             at++;
         } while (depth);
+    }
+
+    // All integers in a constant, in order.
+    void ReadData(TypeId t, vector<uint64_t> &data) {
+        auto ty = m.types[t];
+        if (ty.kind == T_BOOL) {
+            data.push_back(Is("true"));
+            if (!Take("true") && !Take("false")) Expected("true or false");
+        } else if (ty.kind == T_INT) {
+            if (Cur().kind != K_NUMBER) Expected("a number");
+            at++;
+            data.push_back(Literal(toks[at - 1], t).bits);
+        } else if (ty.kind == T_FIXED) {
+            Expect("[");
+            for (int64_t i = 0; i < ty.count; i++) {
+                if (i) Expect(",");
+                ReadData(ty.sub, data);
+            }
+            Expect("]");
+        } else {
+            Fail(cat("there is no constant of type ", TypeText(m, t)));
+        }
+    }
+    bool AtGlobal() const { return Is("global") || Is("const"); }
+    void ReadGlobals() {
+        // One can lead to another that comes later.
+        for (auto i = at; toks[i].kind != K_END && toks[i].s != "fn"; i++) {
+            if (toks[i].kind != K_STORAGE || toks[i - 1].kind != K_NAME || (toks[i - 1].s != "global" && toks[i - 1].s != "const" && toks[i - 1].s != "let")) continue;
+            if (toks[i].s.find("::") == string::npos) Fail(cat("the name of a global has a :: in it, and @", toks[i].s, " has none"), toks[i].line);
+            if (!globals.try_emplace(toks[i].s, (int)globals.size()).second) Fail(cat("@", toks[i].s, " is already defined"), toks[i].line);
+        }
+        while (AtGlobal()) {
+            begun = at;
+            hir::Global g;
+            if (!(g.constant = Take("const"))) Expect("global");
+            g.let = Take("let");
+            g.name = Name(K_STORAGE, "storage");
+            Expect(":");
+            g.type = ReadType();
+            g.roots = ReadRoots(Named::STORAGE, 0);
+            if (g.constant) {
+                Expect("=");
+                ReadData(g.type, g.data);
+            }
+            m.globals.push_back(std::move(g));
+        }
+    }
+
+    vector<int> Globals() {
+        vector<int> all;
+        do {
+            auto name = Name(K_STORAGE, "a global");
+            all.push_back(Global(name, toks[at - 1].line));
+        } while (Take(","));
+        return all;
     }
 
     Module Read() {
@@ -1025,15 +1163,23 @@ struct Reader {
             file.library = Take("library");
             m.files.push_back(std::move(file));
         }
+        ReadGlobals();
         // The signatures first: a body may call what comes after it.
         vector<size_t> bodies;
         while (Cur().kind != K_END) {
             begun = at;
             auto &fn = m.functions.emplace_back();
             fn.exported = Take("export");
-            fn.declared = Take("declare");
+            if (fn.exported && Cur().kind == K_TEXT) {
+                if (Cur().s.empty()) Fail("what it is called in C is not empty");
+                fn.symbol = toks[at++].s;
+            }
+            fn.external = fn.symbol.empty() && Take("extern");
+            fn.pure = fn.external && Take("pure");
+            fn.declared = fn.external || Take("declare");
             fn.mir = Take("mir");
             fn.checkfree = Take("checkfree");
+            fn.starts = Take("start");
             Expect("fn");
             Signature(fn);
             bodies.push_back(at);
@@ -1048,7 +1194,7 @@ struct Reader {
             sinks.clear();
             labels.clear();
             for (auto v : f->params) values[f->values[v].name] = v;
-            for (auto l : f->with) storage[f->storage[l].name] = l;
+            for (size_t l = 0; l < f->storage.size(); l++) storage[f->storage[l].name] = (int)l;
             f->body = ReadBlock();
         }
         for (auto &n : named) Resolve(n);

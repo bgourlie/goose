@@ -15,6 +15,7 @@ open.
 | [verify.h](verify.h) | the verifier: whether a module is what this file says |
 | [assigned.h](assigned.h) | whether [every variable has a value](#variables-without-a-value) when it is used |
 | [interp.h](interp.h) | the interpreter: runs a module, and checks what the verifier cannot |
+| [uses.h](uses.h) | which [globals](#globals) each function uses and reaches |
 | [leads.h](leads.h) | [where references lead](#where-references-lead), without the roots, and a run that is compared with that |
 | [translate.h](translate.h) | the translator: makes HIR of a program that the type checker has accepted |
 | [from_goose.cpp](from_goose.cpp) | from a file to HIR: the compiler's parser and checker, then the translator |
@@ -36,7 +37,7 @@ open.
 cmake --build build --target goose goose-ir goose-ir-shape goose-ir-past goose-with-ir
 build/ir/goose-ir print ir/test/programs/receiver_push.hir     # --types adds types
 build/ir/goose-ir verify ir/test/programs/receiver_push.hir    # says what is wrong
-build/ir/goose-ir run ir/test/programs/receiver_push.hir       # does what the program does
+build/ir/goose-ir run ir/test/programs/receiver_push.hir       # does what the program does. --call 'NAME(1, 2)' calls what it exports after that
 build/ir/goose-ir check ir/test/programs/receiver_push.hir     # which variables may have no value
 build/ir/goose-ir leads ir/test/programs/receiver_push.hir     # where references may lead
 build/ir/goose-ir mir ir/test/programs/receiver_push.hir       # as MIR. --mir verifies or runs that
@@ -83,6 +84,8 @@ A test goes where it fits first:
 | [runs.py](test/runs.py) | small HIR programs, with what they do |
 | [places.py](test/places.py) | Goose functions that return arrays by their names, with what MIR has to do with those, and how many elements are copied |
 | [wrong.py](test/wrong.py) | HIR that the verifier has to refuse, or to accept |
+| [shared.py](test/shared.py) | the same as in `runs.py` and `wrong.py` for modules with [globals and C functions](#globals), and calls from the command line |
+| [libraries.py](test/libraries.py) | programs that [a program in C starts and calls](#a-program-for-c), for `whole.py` |
 | [does.py](test/does.py) | leaves out one thing in [the table of operations](#what-operations-do) at a time, which the interpreter has to notice in one of the HIR programs here |
 | [assigned.py](test/assigned.py) | programs that use variables without a value, with what the checker and [the analysis](#variables-without-a-value) have to say. It also takes the compiler's own tests of that, those in [unassigned.txt](test/unassigned.txt) at least, and random programs from [unassigned.py](test/unassigned.py) |
 | [leads.py](test/leads.py) | programs with the places that [their references may lead to](#where-references-lead). It also runs those of `failures.py`, `WRONG`, `runs.py`, `goose/`, `programs/` and `covered.txt`, and random programs from [leading.py](test/leading.py), to see that no reference leads elsewhere |
@@ -90,8 +93,8 @@ A test goes where it fits first:
 | [types.hir](test/types.hir) | what `goose-ir print --types` has to give |
 | [shape.cpp](test/shape.cpp) | modules that cannot be written as text, and random ones |
 
-It covers part of the language so far: integers and booleans, locals, control
-flow, calls and captured variables, references and slices, fixed-size arrays and
+It covers part of the language so far: integers and booleans, locals and globals, control
+flow, calls and captured variables, functions in C and for it, references and slices, fixed-size arrays and
 those that grow, of fixed-size elements, `defer`, `return … from`, text
 constants and `print`. Among what does not fit yet are the default value of a
 slice, `str` and `format`, and `check_length`, which depends on the size of the
@@ -119,7 +122,8 @@ fn half(%n: i64) -> i64 !3 {
 ```
 
 `debug` or `release` is part of the module, since it decides what overflow
-does. The program starts at `main`, which takes nothing and gives nothing.
+does. The program starts at `main`, which takes nothing and gives nothing, once [its globals](#globals)
+have their contents. A program that [C calls](#a-program-for-c) needs no `main`.
 
 A function is one specialization. Functions have unique names in a module, and
 values, storage, sinks and labels in their function, so two of the same name in
@@ -138,7 +142,7 @@ build.
 `goose runtime error: MESSAGE (FILE:LINE)`. The position is the operation's. If
 that is in a `library` file, it is that of the innermost active call at a
 position in one of the program's own files
-([spec §9.3](../docs/goose_spec.md#93-what-the-runtime-still-checks)).
+([spec §9.3](../docs/goose_spec.md#93-what-the-runtime-still-checks)), but no further out than a function that C can call, whoever has called it.
 Recursion without end fails as well, with `native call stack overflow` and no
 position, or runs forever ([reading 10](readings.md#10-running-out-of-stack)).
 
@@ -165,6 +169,63 @@ copied, and how many a call in MIR would have to, because they are not where the
 builds. Those that a `return … from` brings count each time that they are put aside, or moved down.
 Where a function that is HIR has its results, nobody can say.
 
+### Globals
+
+```
+const @::primes: i64[3] = [2, 3, 5]
+global @::count: i64
+global let @prog::names: u8[:][>..] static
+global @::at: i64& in @::count
+
+start fn start() uses @::primes, @::count, @prog::names, @::at {
+    %v = load @::primes[0:i64 < 3:i64]
+    store init @::count, %v
+    build init @prog::names as $n { … }
+    %r = ref @::count
+    store init @::at, %r
+    return
+}
+
+fn next() uses @::count reaches @prog::names !7 { … }
+```
+
+A **global** is storage that is there as long as the program is. Its name has a `::` in it, which no other name has.
+`let` is one that gets no other value by its name. By way of a reference it can, and what is in it can change. It can have [roots](#roots), which name only
+globals and `static`.
+
+A `const` has its contents from the beginning, and they never change. They are integers, booleans, or arrays of a fixed
+size of those, and are written out: the elements in brackets.
+
+**One function gives the others their contents**, the `start fn`. It runs before `main`, takes and gives nothing, and
+nobody calls it. `store init` and `build init` of a global are only in there, one for each, in the order in which the globals
+are declared, on each way that gets to a `return`, and not in a `defer` that only the `return` runs. If the program ends before that, the rest have none. Until its turn has come, the
+start and what it calls use a global for nothing. A constant can be used at any time. The verifier sees to all this.
+
+**A function says which globals it has to do with.** After `uses` are those that it names, and those that what it calls uses. They
+are storage of the function like what is handed over with `with`, but are not handed over. (There can be more of them than that,
+once a pass has taken out what named one.) After `reaches` are others
+that it, or what it calls, may get to by a reference, in the order in which they are declared. So one that is neither is not touched by a call. The verifier compares `uses` with
+the text. Who makes a module fills in `reaches` with [uses.h](uses.h), by way of [where references lead](#where-references-lead).
+For a module that has all of the program, `verify` works it out again, and says so if something is missing. A run finds
+it, too: `nobody says that it gets to @::g`.
+
+### Functions in C, and for C
+
+```
+extern fn put(%c: i32) -> i32 = "putchar"
+extern pure fn size(%c: i32) -> i32 = "size_of"
+export "counter_add" fn add(%n: i64) -> i64 uses @::count !9 { … }
+```
+
+An `extern fn` is in C, and called by the name after the `=`. That can do anything to what C has, and nothing to what the
+program has: C is given only numbers yet. `pure` is what the program says of it
+([spec §7.10](../docs/goose_spec.md#710-extern-fn)). The C says it to its compiler (`GS_PURE`), and nothing else goes by it so far. `run` stops at such a call,
+with `stopped: it calls put, which is in C`.
+
+A function that is **exported** under a name can be called by C, one call after another, once `main` has returned, or instead of a
+`main`. What passes between C and a program are integers and booleans, and one result at most. `goose-ir run --call
+'counter_add(5)'` does such a call after that, and prints what it gives, and can be there several times.
+
 ### Each function by itself
 
 A module does not need to have all of the program:
@@ -188,9 +249,9 @@ What of the program is not in the module is said by its first line. `module debu
 what the program does before `main`, to give its global variables their values. `module debug
 lacks functions`: some of the functions that it can get to. `lacks start functions`: both.
 
-A function that is **exported** can also be called by what is not in the module: by C, by
-a new thread, by a function that is not covered, or by what gives a global variable its value. If C or a new thread can get to a
-function, also by way of others, there are no roots in it: the checker has not seen what
+An exported function without a name for C, as `sum` is here, can also be called by what is not in the module: by C in a way
+that has no form yet, by a new thread, by a function that is not covered, or by what gives a global variable its value. If C
+or a new thread can get to a function, also by way of others, there are no roots in it: the checker has not seen what
 such a call gives it.
 
 A `checkfree fn` is one that the program declares so ([spec §7.14](../docs/goose_spec.md#714-checkfree-fn-no-bounds-check-left)).
@@ -202,19 +263,19 @@ parameters, results or captured variables have no form in HIR cannot be declared
 none that calls it, or returns to it, is covered. Where a program is covered as a whole, its
 functions are the same both ways, but for one thing: a function that is only called where the
 program never gets also counts here. If it is not covered, the module lacks it, and what it
-calls is exported.
+calls is exported. By itself, no function with a global or a function in C is covered yet.
 
 A run stops at a call of a declared function, and does not begin if the module lacks `main` or
 what comes before it. `check` and `leads` need all that a program does. Neither covers a module
-that lacks something or has a declared function. Nor does `leads` cover one with an exported function, or `check` one
-with an exported function that captures variables.
+that lacks something or has a declared function. Nor does `leads` cover one with a function that is exported without a name
+for C, or `check` one with an exported function that captures variables.
 
 ## Names
 
 | | |
 |---|---|
 | `%x` | A **value**. Given once, by an operation, a parameter or a binder. |
-| `@x` | **Storage**: a local, or storage the caller hands over. |
+| `@x` | **Storage**: a local, storage the caller hands over, or a [global](#globals), which has a `::` in its name. |
 | `$x` | A **sink**: an array or a line of text being built. |
 | `:x` | A label. |
 
@@ -432,6 +493,7 @@ says that the program can end. Nor is it asked of the table that there can be no
 | `local @x: T` | New storage, without contents. |
 | `%v = load P` | |
 | `store P, %v` | The first store to a local gives it its contents. |
+| `store init @::g, %v` | Gives [a global](#globals) its contents, in the `start fn`. |
 | `%r = ref P` | A reference to P. |
 | `%n = len A` | The number of elements. |
 | `%s = slice A, %lo, %hi, %n` | A view of the elements from `%lo` up to `%hi`. `%n` is the length they were checked against, a claim like an index's. |
@@ -733,7 +795,7 @@ HIR shows some uses otherwise than the source:
 
 Roots are what the checker found out. `goose-ir leads` works out by itself where each
 reference and slice may lead, from the operations and the calls, through all the functions
-that `main` leads to. It gives a line for each result or loop variable that is one, or is
+that `main`, the `start fn` and what C can call lead to. It gives a line for each result or loop variable that is one, or is
 an array of them, one with `in` for each place that is reached through one, and one with
 `over` for the elements that a loop goes over by way of a slice in storage, which can
 change on the way:
@@ -747,7 +809,7 @@ in main.use, a.goose:12: %v = load %p.*[0:i64 < 2:i64] !12: %v leads into **%p
 
 | | |
 |---|---|
-| `@a` | That storage, or something in it. |
+| `@a` | That storage, or something in it. A global is the same for all functions. |
 | `text` | Text. |
 | `*%p` | What the parameter `%p` led into when the function began. |
 | `**%p` | What the references in that led into then. |
@@ -996,7 +1058,7 @@ mir fn fill(%xs: i64[>..]&, %n: i64) !2 {
 A function cannot tell where the target's results go. So [lower.h](lower.h) puts them aside if
 an array could change that is not on one of the function's own stacks: one of its caller's, a
 captured one, or one that is a result itself. For an array that a function has made on a stack
-of its own nothing is needed. The stacks that the results go to are further down.
+of its own nothing is needed, nor for a global, which has a stack for itself. The stacks that the results go to are further down.
 
 ### What is checked
 
@@ -1051,8 +1113,8 @@ error with a Goose program. HIR as text is not judged. All checks are in the C, 
 
 There is C for all that has HIR and MIR, but not if
 
-* a function is exported or has no body in the module, the module lacks something else, or
-  there is no `main`,
+* a function is exported without [a name for C](#functions-in-c-and-for-c) or has no body in the module, the module lacks something
+  else, or there is no `main`, or, for [a program in C](#a-program-for-c), nothing that C can call,
 * a function is [not made into MIR](#mir),
 * an array of more than 4,096 bytes is a value: a parameter, a result, or what a `load` gives. Or it is a
   variable that is on no data stack because nothing uses it, or a `T[0]` of such,
@@ -1066,6 +1128,22 @@ array as it is that comes by a pointer, and whether it has to be told where it w
 from, since [a failure](#a-module) in a library is one of the program's line. Each function
 gives its text and a list of what it needs besides, and what that is called does not depend on
 which function came first.
+
+Globals are variables in C, and a constant is a `static const`. An array that can grow has a data stack of its own then, from
+the first numbers on, that no function uses for anything else.
+
+#### A program for C
+
+```sh
+build/ir/goose-ir c --header NAME.h NAME.goose > NAME.c
+```
+
+With `--header`, there is no `main` in the C, and NAME.h is what a program in C includes to start this one: `goose_init`,
+`goose_exit` and the functions exported under a name, as the compiler's own `--header` has them
+([spec §7.11](../docs/goose_spec.md#711-exporting-goose-functions-to-c)). `goose_init` runs the `start fn`, and `main` if there is
+one. Another does nothing until `goose_exit` has been called. An exported function first looks whether the program
+has been started, and whether nothing of it is running: C that Goose code has called may not call back.
+So all data stacks but those of the globals are empty then, and what C calls has all of them, as `main` has.
 
 If `GS_CHECK_TOPS` is defined for the C compiler, the top of a data stack is compared after each call that builds
 there with where the array ends that it says it has built. The tests do that.
@@ -1239,7 +1317,9 @@ where references may lead.
 | `r = v`, `r .= x`, `r .== s` | A `store` through the reference that was in `r` before `v` was evaluated, one of a reference in `r`, and an `eq` of two references. |
 | `f(x)`, `f(a)`, where a reference or a slice is wanted | `ref @x`, and `slice @a, 0, %n, %n`, each when its turn comes. |
 | `"text"`, where a slice is wanted | `text`. Where it is the contents of an array, that is copied. |
-| a global that is an integer constant, or a `let` that is `true` or `false` | An immediate, in the type that is wanted where it is used. |
+| a `let` or `const` whose value is an integer that the checker has worked out, or is `true` or `false`, if no reference can change it, nor what it was worked out from | An immediate, in the type that is wanted where it is used. If something refers to it, there is a `const` for that. |
+| a `const` that is an array of a fixed size, of literals, with a minus or without, and of constants as above by their names | A `const`, if it has up to 65,536 numbers. |
+| any other global | A `global`, and its initializer in the `start fn`, also if nothing uses it. It is only left out if HIR has no form for it and its initializer does nothing. |
 | `x += v` | `x` is loaded, `v` is computed, and then the sum is stored. |
 | `a / b`, `a % b` | `check.divisor` comes first, even if `b` is a constant. |
 | a call that never returns | `unreachable` follows. The rest of the block is left out, as it is after any other exit. |

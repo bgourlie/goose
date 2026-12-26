@@ -66,7 +66,8 @@ def look(args, file):
         (_, head), (_, wholehead) = functions[0], whole[0]
         # The files are numbered as they are met.
         same = head.replace(b" lacks functions\n", b"\n", 1).startswith(wholehead) and len(functions) >= len(whole)
-        if not same or any(body not in (b, b"export " + b) for (_, body), (_, b) in zip(functions[1:], whole[1:])):
+        # Alone, no function has globals yet, nor calls C or is called by it.
+        if not re.search(rb"^(global|const|start|extern|export \") ?", b"".join(b for _, b in whole), re.M) and (not same or any(body not in (b, b"export " + b) for (_, body), (_, b) in zip(functions[1:], whole[1:]))):
             return "it is not what the program is as a whole", None, []
     code, mir, err = goose_ir(args, "mir", "--functions", *how)
     whole = b"".join(line for line in mir.splitlines(True) if not line.startswith(b"// not lowered: "))

@@ -11,6 +11,9 @@
 // An array is one thing here: which element a reference is in, or leads to, is not
 // told apart.
 //
+// Globals are storage that every function has in common with its callers. All that a program does begins with a
+// function which stands for what is outside of it, and has all of them (Hosted).
+//
 // It also says what each function, with all that it calls, does to each thing that it is given.
 //
 // Watcher runs a program, and compares.
@@ -34,6 +37,50 @@ struct Places {
     auto end() const { return all.end(); }
 };
 
+// The module with one function more, at its end. That does what is done to a program from outside: first what comes
+// before main, then main, and then, in any order and any number of times, what C can call.
+constexpr const char *OUTSIDE = "(outside)";
+inline Module Hosted(Module m) {
+    Function f;
+    f.name = OUTSIDE;
+    f.pos = m.AddPos({});
+    for (size_t g = 0; g < m.globals.size(); g++) f.storage.push_back(m.StorageOf((int)g));
+    auto New = [&](OpKind kind, int blocks) {
+        Op o;
+        o.kind = kind;
+        o.id = f.nextop++;
+        o.pos = f.pos;
+        for (auto i = 0; i < blocks; i++) o.blocks.emplace_back().id = f.nextblock++;
+        return o;
+    };
+    auto Call = [&](Block &b, int function) {
+        auto o = New(OP_CALL, 0);
+        o.callee = function;
+        auto &g = m.functions[function];
+        for (auto p : g.params) o.args.push_back(Val { -1, g.values[p].type });
+        for (auto t : g.results) {
+            if (m.types[t].kind == T_GROW) continue;
+            o.results.push_back((int)f.values.size());
+            f.values.emplace_back().type = t;
+        }
+        b.ops.push_back(std::move(o));
+    };
+    f.body.id = f.nextblock++;
+    auto later = New(OP_LOOP, 1);
+    for (auto i : m.Entries()) {
+        if (m.functions[i].declared) continue;
+        if (m.functions[i].starts || m.functions[i].name == "main") Call(f.body, i);
+        if (m.functions[i].symbol.empty()) continue;
+        auto one = New(OP_IF, 2);
+        one.args.push_back(Val { -1, m.Bool() });
+        Call(one.blocks[0], i);
+        later.blocks[0].ops.push_back(std::move(one));
+    }
+    f.body.ops.push_back(std::move(later));
+    m.functions.push_back(std::move(f));
+    return m;
+}
+
 struct LeadsTo : FlowWalk<Places> {
     static constexpr int TEXT = 0;      // All text is taken for one storage.
 
@@ -50,6 +97,9 @@ struct LeadsTo : FlowWalk<Places> {
     struct Known {
         vector<Name> names;             // By number. That of storage is its own and 1.
         vector<int> handed;             // Those of storage that the caller has.
+        vector<int> theirs;             // The storage that has a name in the caller as well: what the function is handed, and globals.
+        vector<int> global;             // Of each global, its storage, or -1.
+        vector<set<pair<int, int>>> is; // Of each name, what it can be: another function's name.
         vector<int> slots;              // Of each value, where in the state it is, or -1 if it is no reference.
         vector<int> holding;            // The names of what holds references.
         size_t size = 0;                // Of the state, outside of any region.
@@ -90,7 +140,14 @@ struct LeadsTo : FlowWalk<Places> {
             auto &of = known[i];
             of.names.push_back({});
             for (size_t l = 0; l < g.storage.size(); l++) of.names.push_back({ (int)l });
-            for (auto l : g.with) if (g.storage[l].kind != L_OWNED) of.handed.push_back(l + 1);
+            of.theirs = g.with;
+            of.global.assign(m.globals.size(), -1);
+            for (size_t l = 0; l < g.storage.size(); l++) {
+                if (g.storage[l].kind != L_GLOBAL) continue;
+                of.theirs.push_back((int)l);
+                of.global[g.storage[l].global] = (int)l;
+            }
+            for (auto l : of.theirs) if (g.storage[l].kind != L_OWNED) of.handed.push_back(l + 1);
             auto Levels = [&](Name name, TypeId t) {
                 for (auto n = Depth(t); name.level < n;) {
                     name.level++;
@@ -100,7 +157,7 @@ struct LeadsTo : FlowWalk<Places> {
                 }
             };
             for (size_t p = 0; p < g.params.size(); p++) Levels({ -1, (int)p }, g.values[g.params[p]].type);
-            for (auto l : g.with) {
+            for (auto l : of.theirs) {
                 if (Depth(g.storage[l].type)) of.names[l + 1].next = (int)of.names.size();
                 Levels({ l }, g.storage[l].type);
             }
@@ -117,8 +174,9 @@ struct LeadsTo : FlowWalk<Places> {
             of.over.resize(g.nextop);
             of.holds.resize(g.nextop);
             of.does.resize(of.names.size());
+            of.is.resize(of.names.size());
         }
-        if (auto main = m.FindFunction("main"); main >= 0) todo.insert(main);
+        todo.insert(m.FindFunction(OUTSIDE));
         while (!todo.empty()) {
             // A function that is called comes after most of its callers.
             fn = *todo.rbegin();
@@ -391,7 +449,7 @@ struct LeadsTo : FlowWalk<Places> {
         auto left = Leave(o);
         State there { left.reached, {} };
         auto Add = [&](int i) { there.has.push_back(i < 0 ? Places {} : left.has[i]); };
-        for (auto l : f->with) Add(k->names[l + 1].in);
+        for (auto l : k->theirs) Add(k->names[l + 1].in);
         for (auto n : k->handed) Add(k->names[n].written);
         there.has.insert(there.has.end(), results.begin(), results.end());
         auto &exit = k->exits[to];
@@ -409,6 +467,7 @@ struct LeadsTo : FlowWalk<Places> {
 
     void Call(const Op &o) {
         auto &callee = m.functions[o.callee];
+        if (callee.external) return;    // It is given no references, and gives none.
         auto &g = known[o.callee];
         // What the callee's names are here.
         vector<Places> is(g.names.size());
@@ -420,12 +479,17 @@ struct LeadsTo : FlowWalk<Places> {
             if (callee.storage[callee.with[i]].kind == L_OWNED) k->does[get<StorageRef>(storage[i]).id + 1] |= EMPTIES;
             given |= is[callee.with[i] + 1];
         }
+        for (size_t i = 0; i < g.global.size(); i++) {
+            if (g.global[i] < 0) continue;
+            is[g.global[i] + 1] = { { k->global[i] + 1 } };
+            given |= is[g.global[i] + 1];
+        }
         for (size_t n = 0; n < is.size(); n++) {
             auto &name = g.names[n];
             if (name.level == 1 && name.param >= 0) is[n] = Of(o.args[name.param]);
             if (name.next >= 0) is[name.next] = In(is[n]);
         }
-        for (auto n : g.handed) for (auto here : is[n]) k->does[here] |= g.does[n];
+        for (auto n : g.handed) for (auto here : is[n]) { k->does[here] |= g.does[n]; g.is[n].insert({ fn, here }); }
         auto news = !g.called;
         g.callers.insert(fn);
         for (auto a : g.handed) for (auto b : g.handed)
@@ -448,7 +512,7 @@ struct LeadsTo : FlowWalk<Places> {
             // addition.
             auto next = left.has.begin();
             for (auto n : given) Empty(n);
-            for (auto l : callee.with) {
+            for (auto l : g.theirs) {
                 auto in = k->names[is[l + 1].all[0]].in;
                 if (in >= 0 && callee.storage[l].kind != L_OWNED) at.has[in] |= Here(*next);
                 next++;
@@ -475,6 +539,33 @@ struct LeadsTo : FlowWalk<Places> {
 
     // ---- What was found ----
 
+    // The globals that each function gets to without a name for them, by way of references.
+    vector<vector<int>> Reaches() const {
+        vector<vector<Places>> can(known.size());       // Of each name, which globals it can be.
+        for (size_t i = 0; i < known.size(); i++) {
+            can[i].resize(known[i].names.size());
+            for (size_t g = 0; g < m.globals.size(); g++) if (auto l = known[i].global[g]; l >= 0) can[i][l + 1] = { { (int)g } };
+        }
+        for (auto again = !m.globals.empty(); again;) {
+            again = false;
+            // Those that are called come after most of their callers.
+            for (auto i = known.size(); i-- > 0;)
+                for (size_t n = 0; n < known[i].is.size(); n++)
+                    for (auto [f, name] : known[i].is[n]) {
+                        auto before = can[i][n].all.size();
+                        can[i][n] |= can[f][name];
+                        again |= can[i][n].all.size() > before;
+                    }
+        }
+        vector<vector<int>> all(known.size());
+        for (size_t i = 0; i < known.size(); i++) {
+            Places reached;
+            for (auto n : known[i].handed) if (known[i].does[n]) reached |= can[i][n];
+            for (auto g : reached) if (known[i].global[g] < 0) all[i].push_back(g);
+        }
+        return all;
+    }
+
     string NameText(const hir::Function &g, const Known &of, int n) const {
         if (n == TEXT) return "text";
         auto &name = of.names[n];
@@ -495,7 +586,7 @@ struct LeadsTo : FlowWalk<Places> {
             f = &m.functions[i];
             k = &known[i];
             op = nullptr;
-            if (!k->called) continue;
+            if (!k->called || f->name == OUTSIDE) continue;
             for (auto [a, b] : k->same) if (a < b) all.push_back(Here(cat(NameText(*f, *k, a), " may be ", NameText(*f, *k, b))));
             for (auto n : k->handed) if (k->does[n]) all.push_back(Here(cat("does ", DoesText(k->does[n]), " to ", NameText(*f, *k, n))));
             List(f->body, all);

@@ -9,7 +9,8 @@
 //
 // Either a program is made into HIR as a whole, or given up if it uses anything not
 // covered yet, with the first thing that was in the way. Or each of its functions is
-// tried by itself, and what the others are is only declared.
+// tried by itself, and what the others are is only declared. Then none has to do with a
+// global, or with a function in C.
 #pragma once
 
 namespace goose::hir {
@@ -41,12 +42,19 @@ struct Translator {
     }
 
     // The functions that main leads to, with main as the first, and those that the
-    // exported ones do.
+    // exported ones do. Then what the program does before main, and what only that leads to.
+    // What each function has to do with globals that it does not name is not said yet (uses.h).
     void Program() {
+        whole = true;
         for (auto g : ast.globals) Global(g);
+        for (auto &[vd, g] : globals) m.globals[g].roots = ClaimOf(vd, m.globals[g].type);
         Reach();
         size_t i = 0;
-        for (auto sp : entries) for (Declare(sp, sp->sf->line); i < made.size(); i++) Define(made[i], (int)i, true);
+        auto Rest = [&] { for (; i < made.size(); i++) if (made[i]) Define(made[i], (int)i, true); };
+        for (auto sp : entries) { Declare(sp, sp->sf->line); Rest(); }
+        Before();
+        Rest();
+        table.resize(made.size());
         Export();
     }
 
@@ -66,9 +74,9 @@ struct Translator {
     vector<Tried> tried;
 
     // Each function by itself. What a covered one calls or returns to, but is not
-    // covered itself, is only declared. A program that is covered as a whole gets what
-    // Program() makes of it, but for what follows from functions that are only called
-    // where that is never reached.
+    // covered itself, is only declared. A program that is covered as a whole, and has no
+    // globals and no functions in C, gets what Program() makes of it, but for what follows from
+    // functions that are only called where that is never reached.
     void Functions() {
         tried = Translator { ast, m.debug }.Try();
         Constants();
@@ -164,7 +172,11 @@ private:
     unordered_map<int, int> files;  // Index in Ast::sources to that in Module::files,
     vector<int> sources;            // and back.
     vector<int> depths;             // How deeply each type is nested.
+    bool whole = false;             // It is made into HIR as a whole.
     unordered_map<const VarDef *, Val> constants;
+    unordered_map<const VarDef *, int> globals;     // In Module::globals.
+    unordered_map<const VarDef *, NotCovered> lacking;      // Globals that the program has, and the module cannot.
+    map<string, int> globalnames;
     unordered_map<const VarDef *, Root> owners;     // The storage of each variable that has any, and each class of parameters.
 
     enum { VALUES, STORAGE, SINKS, LABELS };
@@ -386,7 +398,7 @@ private:
         if (auto it = indices.find(sp); it != indices.end()) return it->second;
         auto sf = sp->sf;
         auto main = sf == ast.MainFunction();
-        if (sf->isextern) throw NotCovered { "an extern fn", l };
+        if (sf->isextern) return External(sp, l);
         if (sp->coro || sf->iscoro) throw NotCovered { "a coroutine", l };
         // The checker lets a `return … from main` in a function of its own give one.
         if (main && !sp->rets.empty()) throw NotCovered { "a result of main", sf->line };
@@ -395,6 +407,7 @@ private:
         for (auto t : sp->rets) f.results.push_back(TypeOf(t, sf->line));
         for (auto p : sp->params) TypeOf(p->type, p->line);
         for (auto vd : captured[sp]) TypeOf(vd->type, vd->line);
+        if (Numbers(sp)) f.symbol = sf->cname;
         f.name = main ? "main" : Unique(functionnames, NameOf(sf));
         f.pos = PosOf(sf->line);
         made.push_back(sp);
@@ -402,15 +415,53 @@ private:
         return indices[sp] = (int)made.size() - 1;
     }
 
-    // `body`: with its body, and not only declared.
-    void Define(FnSpec *sp, int index, bool body) {
+    // One in C, of which there is nothing else to say.
+    int External(FnSpec *sp, Line l) {
+        auto sf = sp->sf;
+        if (!whole) throw NotCovered { "an extern fn", l };
+        if (!sf->dylib.empty()) throw NotCovered { "a function of a shared library", l };
+        if (sf->readsalltops || sf->takesloc) throw NotCovered { "a function of the runtime that is more than C", l };
+        Function f;
+        for (auto t : sp->argtypes) f.values.emplace_back().type = TypeOf(t, sf->line);
+        for (auto t : sp->rets) f.results.push_back(TypeOf(t, sf->line));
+        for (size_t i = 0; i < f.values.size(); i++) {
+            f.values[i].name = cat("p", i);
+            f.params.push_back((int)i);
+            if (!IsNumber(f.values[i].type)) throw NotCovered { "a C function that is given more than numbers", l };
+        }
+        if (f.results.size() > 1 || !all_of(f.results.begin(), f.results.end(), [&](auto t) { return IsNumber(t); })) throw NotCovered { "a C function that gives more than a number", l };
+        f.resultroots.resize(f.results.size());
+        f.name = Unique(functionnames, NameOf(sf));
+        f.pos = PosOf(sf->line);
+        f.external = f.declared = true;
+        f.pure = sf->ispure;
+        f.symbol = sf->cname;
+        made.push_back(sp);
+        m.functions.push_back(std::move(f));
+        return indices[sp] = (int)made.size() - 1;
+    }
+    bool IsNumber(TypeId t) const { return IsKind(t, T_INT) || IsKind(t, T_BOOL); }
+    // Whether it is an export that the module has all of: C calls it, and gives it numbers alone.
+    bool Numbers(const FnSpec *sp) const {
+        if (!whole || !sp->sf->isexport || sp->rets.size() > 1) return false;
+        auto Is = [](const TypeExpr *t) { return t->kind == TY_BOOL || t->kind == TY_INT; };
+        return all_of(sp->rets.begin(), sp->rets.end(), Is) && all_of(sp->params.begin(), sp->params.end(), [&](auto p) { return Is(p->type); });
+    }
+
+    void Begin(FnSpec *sp, int index) {
         spec = sp;
         fn = m.functions[index];
         targets.clear();        // Another may have been given up half way.
         temps.clear();
         homes.clear();
-        Source source { sp, {} };
         for (auto &n : names) n.clear();
+    }
+
+    // `body`: with its body, and not only declared.
+    void Define(FnSpec *sp, int index, bool body) {
+        if (m.functions[index].external) return;
+        Begin(sp, index);
+        Source source { sp, {} };
         vector<pair<VarDef *, Val>> values;
         for (size_t i = 0; i < sp->params.size(); i++) {
             auto p = sp->params[i];
@@ -447,11 +498,52 @@ private:
             if (!fn.results.empty()) Wrong("a function that ends without its results", sp->sf->line);
             End(OP_RETURN, {}, sp->sf->line);
         });
-        if (DepthOf(fn.body) > MAXDEPTH) throw NotCovered { "blocks nested this deeply", sp->sf->line };
-        Claims();
-        m.functions[index] = std::move(fn);
+        Finish(index, sp->sf->line);
         table.resize(std::max(table.size(), (size_t)index + 1));
         table[index] = std::move(source);
+    }
+
+    void Finish(int index, Line l) {
+        if (DepthOf(fn.body) > MAXDEPTH) throw NotCovered { "blocks nested this deeply", l };
+        Claims();
+        m.functions[index] = std::move(fn);
+    }
+
+    // The function that gives each global its contents, unless there is nothing for it to do.
+    void Before() {
+        if (ast.globals.empty()) return;
+        auto index = (int)made.size();
+        auto first = ast.globals.front()->line, last = ast.globals.back()->line;
+        made.push_back(nullptr);
+        m.functions.emplace_back();
+        indices[nullptr] = index;
+        Begin(nullptr, index);
+        fn.pos = PosOf(first);
+        fn.starts = true;
+        fn.body = In([&] {
+            for (auto g : ast.globals) Initialize(g);
+            End(OP_RETURN, {}, last);
+        });
+        if (fn.body.ops[0].kind == OP_RETURN && (int)made.size() == index + 1) {
+            made.pop_back();
+            m.functions.pop_back();
+            indices.erase(nullptr);
+            return;
+        }
+        fn.name = Unique(functionnames, "start");
+        Finish(index, first);
+    }
+
+    void Initialize(VarDecl *g) {
+        auto l = g->line;
+        for (size_t i = 0; i < g->defs.size(); i++) {
+            auto vd = g->defs[i];
+            auto init = i < g->inits.size() ? g->inits[i] : nullptr;
+            auto it = globals.find(vd);
+            // Of what is known already, what else it does.
+            if (constants.count(vd)) { if (!Quiet(init, true)) InScope([&] { Value(init, TypeOf(vd->type, l)); }, l); }
+            else if (it != globals.end() && !m.globals[it->second].constant) Variable(vd, init, l);
+        }
     }
 
     // ---- Roots -------------------------------------------------------------------
@@ -492,13 +584,15 @@ private:
             if (a.root) {
                 auto h = homes.find(a.root);
                 auto o = owners.find(a.root);
-                if (h != homes.end() && h->second.storage >= 0) r.storage = h->second.storage;
+                auto g = globals.find(a.root);
+                if (g != globals.end()) r = { Root::IN, g->second, 0, Root::GLOBAL };
+                else if (h != homes.end() && h->second.storage >= 0) r.storage = h->second.storage;
                 else if (o != owners.end()) r = o->second;
                 else return {};
                 r.how = a.exact ? Root::IN : Root::OUTLIVES;
-                if (r.function == indices[spec]) r.function = -1;
-                auto &owner = r.function < 0 ? fn : m.functions[r.function];
-                if (r.how == Root::IN && !r.cls && !m.HasRoom(owner.storage[r.storage].type, to)) continue;
+                if (auto me = indices.find(spec); me != indices.end() && r.function == me->second) r.function = -1;
+                auto owner = [&] { return g != globals.end() ? m.globals[r.storage].type : (r.function < 0 ? fn : m.functions[r.function]).storage[r.storage].type; };
+                if (r.how == Root::IN && !r.cls && !m.HasRoom(owner(), to)) continue;
             }
             if (find(roots.begin(), roots.end(), r) == roots.end()) roots.push_back(r);
         }
@@ -508,14 +602,18 @@ private:
     // Once the function is made, and so are the variables that others lead to.
     void Claims() {
         for (auto &[vd, h] : homes) {
-            if (h.storage < 0) continue;
+            if (h.storage < 0 || vd->isglobal) continue;
             auto &s = fn.storage[h.storage];
             if (s.kind != L_CAPTURED) owners[vd] = { Root::IN, h.storage, 0, indices[spec] };
-            if (!IsRefOrSlice(vd->type)) s.roots = RootsOf(vd->contents, s.type);
-            else if (vd->refrootknown) s.roots = RootsOf(vd->ref, s.type);
+            s.roots = ClaimOf(vd, s.type);
         }
+        if (!spec) return;
         auto &given = spec->record.retroots;
         for (size_t i = 0; i < fn.results.size(); i++) fn.resultroots.push_back(i < given.size() && given[i].set ? RootsOf(given[i].alts, fn.results[i]) : Roots {});
+    }
+
+    Roots ClaimOf(const VarDef *vd, TypeId t) {
+        return !IsRefOrSlice(vd->type) ? RootsOf(vd->contents, t) : vd->refrootknown ? RootsOf(vd->ref, t) : Roots {};
     }
 
     // Finds the functions that the program can get to, and what each captures: the
@@ -546,8 +644,15 @@ private:
             auto d = Is<VarDecl>(n);
             if (d && d->inits.empty()) for (auto vd : d->defs) if (!vd->isvar) late.insert(vd);
         };
-        // What makes the value of a global is in no function.
-        ast.ForEachRootTree([&](Node *n) { Has(n, [&](const Node *c) { Called(c, beyond); Late(c); return false; }); });
+        auto Referred = [&](const Node *n) {
+            auto u = Is<Unary>(n);
+            auto id = u && u->op == T_BITAND ? Is<Ident>(u->child) : nullptr;
+            if (id && id->vdef->type->kind != TY_REF) located.insert(id->vdef);
+        };
+        // What makes the value of a global is in no function of the program's.
+        vector<FnSpec *> before;
+        ast.ForEachRootTree([&](Node *n) { Has(n, [&](const Node *c) { Called(c, before); Late(c); Referred(c); return false; }); });
+        if (!whole) beyond = before;
         auto Add = [&](FnSpec *sp, VarDef *vd) {
             if (vd->isglobal || vd->ownerspec == sp || !found[sp].insert(vd).second) return false;
             captured[sp].push_back(vd);
@@ -561,9 +666,7 @@ private:
             if (!sp->needs.empty()) returning.insert(sp);
             Has(sp->body, [&](const Node *n) {
                 if (auto id = Is<Ident>(n); id && id->vdef) Add(sp, id->vdef);
-                auto u = Is<Unary>(n);
-                auto id = u && u->op == T_BITAND ? Is<Ident>(u->child) : nullptr;
-                if (id && id->vdef->type->kind != TY_REF) located.insert(id->vdef);
+                Referred(n);
                 Late(n);
                 auto r = Is<goose::Return>(n);
                 if (r && r->targetspec && r->targetspec != sp) returning.insert(sp);
@@ -583,6 +686,7 @@ private:
         vector<FnSpec *> next;
         for (auto sp : entries) if (sp->sf->isexport || sp->sf->isthread) next.push_back(sp);
         beyond.insert(beyond.end(), next.begin(), next.end());
+        erase_if(next, [&](auto sp) { return Numbers(sp); });
         while (!next.empty()) {
             auto sp = next.back();
             next.pop_back();
@@ -595,7 +699,7 @@ private:
         map<const FnSpec *, int> cycles;
         for (size_t i = 0; i < made.size(); i++) {
             const FnSpec *head = made[i];
-            if (!head->incycle) continue;
+            if (!head || !head->incycle) continue;
             while (head->cyclelink) head = head->cyclelink;
             m.functions[i].cycle = cycles.try_emplace(head, (int)cycles.size() + 1).first->second;
         }
@@ -621,6 +725,7 @@ private:
     }
 
     int Declared(VarDef *vd, TypeId t, Line l) {
+        if (vd->isglobal) return HomeOf(vd, l).storage;
         if (vd->reusable) throw NotCovered { "a reusable array", l };
         auto id = Local(vd->name, t, l);
         fn.storage[id].once = late.count(vd);
@@ -638,7 +743,7 @@ private:
 
     void Store(VarDef *vd, Val v, Line l) {
         auto id = Declared(vd, TypeOf(v), l);
-        Do(OP_STORE, { Spot(id), v }, l);
+        Do(vd->isglobal ? OP_STORE_INIT : OP_STORE, { Spot(id), v }, l);
     }
 
     // A parameter or binder. It is in storage, as every other variable is, only if
@@ -651,6 +756,21 @@ private:
     const Home &HomeOf(const VarDef *vd, Line l) {
         auto it = homes.find(vd);
         if (it != homes.end()) return it->second;
+        if (auto g = globals.find(vd); g != globals.end()) {
+            fn.storage.push_back(m.StorageOf(g->second));
+            return homes[vd] = { (int)fn.storage.size() - 1, {} };
+        }
+        if (auto why = lacking.find(vd); why != lacking.end()) throw NotCovered { why->second.what, l };
+        // A constant that is read as a number has a place once something refers to it.
+        if (auto c = constants.find(vd); whole && c != constants.end()) {
+            auto of = find_if(ast.globals.begin(), ast.globals.end(), [&](VarDecl *g) { return count(g->defs.begin(), g->defs.end(), vd); });
+            hir::Global it;
+            it.type = c->second.type;
+            it.constant = true;
+            it.data = { c->second.bits };
+            Add(vd, *of, std::move(it));
+            return HomeOf(vd, l);
+        }
         if (vd->isglobal) throw NotCovered { "a global variable", l };
         Wrong(cat(vd->name, " is not at hand"), l);
     }
@@ -660,20 +780,83 @@ private:
         for (auto g : ast.globals) try { Global(g); } catch (NotCovered &) { m.lacksstart = true; }
     }
 
-    // A global that is a constant is read as that. Any other is not covered, and
-    // a program that has one can only do without if making it does nothing.
+    // A global that is a constant number is read as that. Any other is in the module, but
+    // for one that this has no form for, if it is not used and to make it does nothing. If the
+    // functions are tried one by one, there are no others, and then all depends on that.
     void Global(VarDecl *g) {
         for (size_t i = 0; i < g->defs.size(); i++) {
             auto vd = g->defs[i];
             auto init = i < g->inits.size() ? g->inits[i] : nullptr;
             // What a constant's value is computed from cannot fail, but it can be
             // the value of a block that does other things first.
-            auto fixed = !vd->isvar && !vd->refwrite;
+            // Nor may a reference change what it is computed from, which the checker kept as `constsrc`.
+            auto fixed = !vd->isvar;
+            for (const VarDef *from = vd; from; from = from->constsrc) fixed &= !from->refwrite;
             auto known = fixed && vd->constknown && !vd->constflt && vd->type->kind == TY_INT && !vd->type->ix;
-            if (!init || !Quiet(init, known)) throw NotCovered { "a global variable", g->line };
-            if (known) constants[vd] = m.Immediate(TypeOf(vd->type, g->line), (uint64_t)vd->constval);
-            else if (auto b = Is<BoolLit>(init); fixed && b) constants[vd] = m.Immediate(m.Bool(), b->val);
+            auto quiet = init && Quiet(init, known);
+            if (!whole && !quiet) throw NotCovered { "a global variable", g->line };
+            if (init && known) constants[vd] = m.Immediate(TypeOf(vd->type, g->line), (uint64_t)vd->constval);
+            else if (auto b = init ? Is<BoolLit>(init) : nullptr; fixed && b) constants[vd] = m.Immediate(m.Bool(), b->val);
+            else if (whole) try {
+                Global(vd, init, g);
+            } catch (NotCovered &e) {
+                if (!quiet) throw;
+                lacking[vd] = e;
+            }
         }
+    }
+    void Global(VarDef *vd, Node *init, VarDecl *g) {
+        if (vd->reusable) throw NotCovered { "a reusable array", g->line };
+        hir::Global it;
+        it.type = TypeOf(vd->type, g->line);
+        it.let = !vd->isvar;
+        if (it.let && !vd->refwrite && vd->type->cq && IsKind(it.type, T_FIXED)) {
+            it.constant = Data(init, it.type, it.data);
+            if (it.constant) it.let = false;
+            else it.data.clear();
+        }
+        Add(vd, g, std::move(it));
+    }
+    void Add(const VarDef *vd, const VarDecl *g, hir::Global it) {
+        for (auto c : cat(g->ns, "::", vd->name)) it.name += isalnum((uint8_t)c) || c == '_' || c == ':' ? c : '_';
+        if (auto n = ++globalnames[it.name]; n > 1) Append(it.name, "#", n);
+        globals[vd] = (int)m.globals.size();
+        m.globals.push_back(std::move(it));
+    }
+
+    // All integers that an initializer gives, if it only has some. A large one is made as the program starts.
+    static constexpr size_t MAXDATA = 1 << 16;
+    bool Data(Node *n, TypeId t, vector<uint64_t> &to) {
+        if (!n) return false;
+        if (!IsKind(t, T_FIXED)) {
+            auto id = Is<Ident>(n);
+            auto c = id && id->vdef ? constants.find(id->vdef) : constants.end();
+            auto u = Is<Unary>(n);
+            auto less = u && u->op == T_MINUS ? Is<IntLit>(u->child) : nullptr;
+            auto i = less ? less : Is<IntLit>(n);
+            auto b = Is<BoolLit>(n);
+            if (to.size() == MAXDATA || !IsNumber(t) || (!i && !b && c == constants.end())) return false;
+            to.push_back(m.Immediate(t, less ? 0 - (uint64_t)i->val : i ? (uint64_t)i->val : b ? b->val : c->second.bits).bits);
+            return true;
+        }
+        auto count = m.types[t].count;
+        auto sub = m.types[t].sub;
+        if (auto s = Is<StrLit>(n)) {
+            if ((int64_t)s->val.size() != count || s->val.size() > MAXDATA - to.size()) return false;
+            for (auto c : s->val) to.push_back(m.Immediate(sub, (uint8_t)c).bits);
+            return true;
+        }
+        auto a = Is<ArrayLit>(n);
+        if (!a || a->capexpr || (!a->fillval && (int64_t)a->elems.size() != count)) return false;
+        // What fills it is computed once, also for no element.
+        vector<uint64_t> each;
+        if (a->fillval && !Data(a->fillval, sub, each)) return false;
+        for (int64_t i = 0; i < count; i++) {
+            if (!a->fillval) { if (!Data(a->elems[i], sub, to)) return false; continue; }
+            if (each.size() > MAXDATA - to.size()) return false;
+            to.insert(to.end(), each.begin(), each.end());
+        }
+        return true;
     }
 
     // Whether an initializer neither does anything nor can fail. `known`: that
@@ -1659,18 +1842,19 @@ private:
             for (size_t i = 0; i < wants.size(); i++) if (wants[i].kind == Want::VALUE) Store(x->defs[i], *v++, l);
             return;
         }
-        for (size_t i = 0; i < x->defs.size(); i++) {
-            auto t = TypeOf(x->defs[i]->type, l);
-            auto init = i < x->inits.size() ? x->inits[i] : nullptr;
-            if (!init || IsKind(t, T_GROW) || (IsArray(t) && Builds(init))) {
-                auto id = Declared(x->defs[i], t, l);
-                if (init) InScope([&] { Into(init, Init(id)); }, l);
-                continue;
-            }
-            Val v;
-            InScope([&] { v = Value(init, t); }, l);
-            Store(x->defs[i], v, l);
+        for (size_t i = 0; i < x->defs.size(); i++) Variable(x->defs[i], i < x->inits.size() ? x->inits[i] : nullptr, l);
+    }
+
+    void Variable(VarDef *vd, Node *init, Line l) {
+        auto t = TypeOf(vd->type, l);
+        if (!init || IsKind(t, T_GROW) || (IsArray(t) && Builds(init))) {
+            auto id = Declared(vd, t, l);
+            if (init) InScope([&] { Into(init, Init(id)); }, l);
+            return;
         }
+        Val v;
+        InScope([&] { v = Value(init, t); }, l);
+        Store(vd, v, l);
     }
 
     void Assignment(Assign *x) {

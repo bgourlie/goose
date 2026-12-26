@@ -21,29 +21,31 @@ struct Plan {
         int stacks = 0;         // How many data stacks it uses itself, counted from the first that its caller leaves it.
         int64_t all = 0;        // And together with what it calls. If there is one, it is told which is the first.
         int own = -1;           // Which of its results the call itself gives: the first that needs no place to go to.
-        bool placed = false;    // It is told where it was called from: a failure in a library is one of the program's line that called it. main is not told, since that is where the program begins.
+        bool placed = false;    // It is told where it was called from: a failure in a library is one of the program's line that called it. Where the program can be entered, nobody has called it.
         vector<bool> keeps;     // Of each parameter that comes by a pointer, whether what is there stays as it is. Then it need not be a copy.
     };
     vector<Of> of;              // Each function.
+    int64_t all = 0;            // How many data stacks the program needs, whichever way it is entered.
     vector<Returning> from;     // ReturnsFrom.
     string wrong;               // Why there is no plan, or "".
 
     explicit Plan(const Module &m) : of(m.functions.size()), from(ReturnsFrom(m)) {
         for (size_t i = 0; i < of.size(); i++) {
             auto &f = m.functions[i];
+            if (f.external) { of[i].own = f.results.empty() ? -1 : 0; continue; }
             if (!f.mir) { wrong = cat(f.name, f.declared ? " has no body here" : " is not MIR"); return; }
             for (size_t r = 0; r < f.results.size() && of[i].own < 0; r++)
                 if (m.types[f.results[r]].kind != T_GROW && !ByPointer(m, f.results[r])) of[i].own = (int)r;
             of[i].stacks = Stacks(m, f.body);
             Keeps(m, f, of[i].keeps);
         }
-        auto main = m.FindFunction("main");
         for (auto again = true; again;) {
             again = false;
-            for (size_t i = 0; i < of.size(); i++) again |= (int)i != main && !of[i].placed && (of[i].placed = Places(m, m.functions[i], m.functions[i].body));
+            for (size_t i = 0; i < of.size(); i++) again |= !m.functions[i].Entry() && !of[i].placed && (of[i].placed = Places(m, m.functions[i], m.functions[i].body));
         }
         Count(m);
-        if (wrong.empty() && main >= 0 && of[main].all > MAXSTACKS) wrong = cat("the program needs ", of[main].all, " data stacks at once");
+        for (auto i : m.Entries()) all = max(all, of[i].all);
+        if (wrong.empty() && all > MAXSTACKS) wrong = cat("the program needs ", all, " data stacks at once");
     }
 
 private:

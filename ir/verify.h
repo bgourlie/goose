@@ -129,6 +129,20 @@ inline void NumberCycles(Module &m) {
     }
 }
 
+// Whether C can have a function of this name, and whether it can be one of the program's.
+inline bool WordOfC(const string &name) {
+    static const set<string_view> words = {
+        "auto", "break", "case", "char", "const", "continue", "default", "do", "double", "else", "enum", "extern", "float", "for", "goto", "if",
+        "inline", "int", "long", "register", "restrict", "return", "short", "signed", "sizeof", "static", "struct", "switch", "typedef", "union",
+        "unsigned", "void", "volatile", "while", "alignas", "alignof", "asm", "bool", "constexpr", "false", "nullptr", "static_assert",
+        "thread_local", "true", "typeof", "typeof_unqual", "_Alignas", "_Alignof", "_Atomic", "_BitInt", "_Bool", "_Complex", "_Generic",
+        "_Imaginary", "_Noreturn", "_Static_assert", "_Thread_local" };
+    return words.count(name) > 0;
+}
+inline bool FreeInC(const string &name) {
+    return ValidSymbol(name) && !WordOfC(name) && name[0] != '_' && !name.starts_with("gs_") && name != "main" && name != "goose_init" && name != "goose_exit";
+}
+
 // ---- Shape ------------------------------------------------------------------
 
 struct Shape : Checks {
@@ -166,9 +180,17 @@ struct Shape : Checks {
         if (!m.Interned()) Bad("the table of types was changed by other means than Intern");
         for (size_t i = 0; i < m.positions.size(); i++)
             if (!InRange(m.files, m.positions[i].file) || m.positions[i].line < 0) Bad(cat("position ", i, " is in no file"));
+        Globals();
         set<string> names;
+        map<string, const Function *> symbols;
+        const Function *start = nullptr;
         for (auto &fn : m.functions) {
             f = &fn;
+            if (fn.starts && start) Bad(cat(start->name, " is what the program does before main already"));
+            if (fn.starts) start = &fn;
+            if (fn.starts && (fn.declared || fn.exported || fn.name == "main" || !fn.params.empty() || !fn.with.empty() || !fn.results.empty()))
+                Bad("what the program does before main has a body, takes nothing, gives nothing, and is not called");
+            InC(symbols);
             if (!ValidName(fn.name, true)) Bad("not a name for a function");
             else if (!names.insert(fn.name).second) Bad("there are two functions of this name");
             Signature();
@@ -176,6 +198,51 @@ struct Shape : Checks {
                 Bad("main takes nothing and gives nothing");
         }
         f = nullptr;
+        if (start && m.lacksstart) Bad(cat(start->name, " is what the program does before main, which the module is said to lack"));
+        if (!start && !m.lacksstart && any_of(m.globals.begin(), m.globals.end(), [](auto &g) { return !g.constant; })) Bad("nothing gives the globals their contents");
+    }
+
+    void Globals() {
+        set<string> names;
+        for (auto &g : m.globals) {
+            if (!ValidGlobal(g.name)) Bad(cat("@", g.name, " is no name for a global"));
+            else if (!names.insert(g.name).second) Bad(cat("there are two @", g.name));
+            if (!ValidType(g.type)) { Bad(cat("@", g.name, " has no type")); continue; }
+            if (!g.constant) {
+                if (!g.data.empty()) Bad(cat("@", g.name, " has contents from the beginning, but is no constant"));
+                continue;
+            }
+            if (g.let || !g.roots.empty()) Bad(cat("@", g.name, " is a constant, which has neither roots nor a let"));
+            auto n = m.Scalars(g.type);
+            if (n < 0) { Bad(cat("@", g.name, " is ", An(g.type), ", which is no constant")); continue; }
+            auto t = g.type;
+            while (m.types[t].kind == T_FIXED) t = m.types[t].sub;
+            if ((size_t)n != g.data.size()) Bad(cat("@", g.name, " has ", g.data.size(), " integers, not ", n));
+            else if (any_of(g.data.begin(), g.data.end(), [&](auto v) { return m.Immediate(t, v).bits != v; })) Bad(cat("@", g.name, " has what is no ", TypeText(m, t)));
+        }
+    }
+
+    // What C and a function have to know of each other. Only integers and booleans pass between them yet.
+    void InC(map<string, const Function *> &symbols) {
+        if (f->pure && !f->external) Bad("only what is in C says that it is pure");
+        if (f->symbol.empty() && !f->external) return;
+        if (f->external && (!f->declared || f->exported)) Bad("it is in C, and so has no body here, and is not exported");
+        if (f->external && f->name == "main") Bad("main is not in C");
+        if (f->external && (!f->reaches.empty() || any_of(f->storage.begin(), f->storage.end(), [](auto &s) { return s.kind == L_GLOBAL; }))) Bad("it is in C, which knows of no global");
+        if (!f->external && (!f->exported || f->declared)) Bad("it has a name in C, but is not exported, or not here");
+        if (f->external ? !ValidSymbol(f->symbol) || WordOfC(f->symbol) : !FreeInC(f->symbol)) Bad("its name in C is not one that it can have");
+        auto Scalar = [&](TypeId t) { return ValidType(t) && (m.types[t].kind == T_INT || m.types[t].kind == T_BOOL); };
+        auto fine = f->with.empty() && f->results.size() < 2 && f->leaves.empty() && !f->returnsfrom;
+        for (auto v : f->params) fine &= InRange(f->values, v) && Scalar(f->values[v].type);
+        for (auto t : f->results) fine &= Scalar(t);
+        if (!fine) Bad("C takes and gives integers and booleans, and gives at most one");
+        // Two declarations can bind the same function in C.
+        auto [it, fresh] = symbols.insert({ f->symbol, f });
+        if (fresh) return;
+        auto &other = *it->second;
+        if (!f->external || !other.external) { Bad(cat(other.name, " has the same name in C")); return; }
+        auto Same = [&](int v, int w) { return !InRange(f->values, v) || !InRange(other.values, w) || f->values[v].type == other.values[w].type; };
+        if (f->results != other.results || !equal(f->params.begin(), f->params.end(), other.params.begin(), other.params.end(), Same)) Bad(cat(other.name, " is the same in C, and has other types"));
     }
 
     void Signature() {
@@ -184,12 +251,22 @@ struct Shape : Checks {
         for (auto l : f->with) {
             if (!InRange(f->storage, l)) Bad("it is handed what is no storage");
             else if (f->storage[l].kind != L_CAPTURED && f->storage[l].kind != L_OWNED)
-                Bad(cat("it is handed ", StorageName(l), ", which is a local"));
+                Bad(cat("it is handed ", StorageName(l), ", which is a ", f->storage[l].kind == L_GLOBAL ? "global" : "local"));
             else if (!ValidType(f->storage[l].type)) Bad(cat(StorageName(l), " has no type"));
             else if (f->storage[l].kind == L_OWNED && m.types[f->storage[l].type].kind != T_GROW)
                 Bad(cat("it is handed ", StorageName(l), " as its own, which is ", An(f->storage[l].type), " and no T[>..]"));
         }
         for (auto t : f->results) if (!ValidType(t)) Bad("a result without a type");
+        set<int> globals;
+        for (auto &s : f->storage) {
+            if (s.kind != L_GLOBAL) { if (s.global != -1) Bad(cat("@", s.name, " is a global, and is not")); continue; }
+            if (!InRange(m.globals, s.global)) { Bad(cat("@", s.name, " is no global")); continue; }
+            auto &g = m.globals[s.global];
+            if (s.name != g.name || s.type != g.type || s.roots != g.roots || !s.given.empty() || s.once) Bad(cat("what it says of @", g.name, " is not what the module says"));
+            if (!globals.insert(s.global).second) Bad(cat("it uses @", g.name, " twice"));
+        }
+        for (size_t i = 0; i < f->reaches.size(); i++)
+            if (auto g = f->reaches[i]; !InRange(m.globals, g) || (i && g <= f->reaches[i - 1]) || globals.count(g)) Bad("what it reaches are no globals, in order, that it does not use");
         set<int> leaves;
         for (auto to : f->leaves) {
             if (to != -1 && (!InRange(m.functions, to) || &m.functions[to] == f)) Bad("it may return from what is no other function");
@@ -229,6 +306,12 @@ struct Shape : Checks {
                 if (r != Root { r.how }) Bad(cat(what, " has a root with more than it needs"));
                 continue;
             }
+            if (r.function == Root::GLOBAL) {
+                if (r.cls || !InRange(m.globals, r.storage)) Bad(cat(what, " has a root that is no global"));
+                else if (r.how == Root::IN && !m.HasRoom(m.globals[r.storage].type, t)) Bad(cat(what, " cannot lead into @", m.globals[r.storage].name, ", which is ", An(m.globals[r.storage].type)));
+                continue;
+            }
+            if (!f) { Bad(cat(what, " has a root in a function")); continue; }
             if (r.function != -1 && (!InRange(m.functions, r.function) || &m.functions[r.function] == f)) {
                 Bad(cat(what, " has a root in ", InRange(m.functions, r.function) ? "this function, named as another" : "no function"));
                 continue;
@@ -249,7 +332,12 @@ struct Shape : Checks {
         }
     }
 
-    // Once all functions are known to be right otherwise.
+    // Once all types and functions are known to be right otherwise.
+    void Claims() {
+        f = nullptr;
+        for (auto &g : m.globals) Check(g.roots, g.type, "@" + g.name, true);
+    }
+
     void Claims(const Function &fn) {
         f = &fn;
         auto &[values, storage] = found[f - m.functions.data()];
@@ -265,6 +353,7 @@ struct Shape : Checks {
         for (size_t i = 0; i < f->storage.size(); i++) {
             if (!storage[i].defs) continue;
             auto &s = f->storage[i];
+            if (s.kind == L_GLOBAL) continue;
             Check(s.roots, s.type, "@" + s.name, s.kind == L_CAPTURED);
             if (s.once && m.types[s.type].kind == T_GROW) Bad(cat("@", s.name, " is a T[>..], which is no let without a value"));
             if (s.kind == L_OWNED) Check(s.given, s.type, "@" + s.name, true);
@@ -283,7 +372,9 @@ struct Shape : Checks {
             string name;
             if constexpr (is_same_v<T, string>) name = table[i]; else name = table[i].name;
             if (e.defs != 1) Bad(e.defs ? cat(sigil, name, " is defined ", e.defs, " times") : cat("nothing defines ", sigil, name));
-            if (!ValidName(name, false)) Bad(cat(sigil, name, " is not a name"));
+            auto global = false;
+            if constexpr (is_same_v<T, Storage>) global = table[i].kind == L_GLOBAL;
+            if (!global && !ValidName(name, false)) Bad(cat(sigil, name, " is not a name"));
             else if (!names.insert(name).second) Bad(cat("there are two ", sigil, name));
         }
     }
@@ -302,6 +393,7 @@ struct Shape : Checks {
         if (fn.cycle < 0) Bad("a cycle's number is from 1");
         for (auto v : fn.params) DefineValue(v);
         for (auto l : fn.with) storage[l].defs++;
+        for (size_t l = 0; l < fn.storage.size(); l++) if (fn.storage[l].kind == L_GLOBAL) storage[l].defs++;
         if (!fn.body.binders.empty() || fn.body.sink >= 0) Bad("the function's body has binders or a sink");
         if (!fn.declared) Walk(fn.body);
         else if (!fn.body.ops.empty()) Bad("it is only declared, but has a body");
@@ -482,7 +574,7 @@ struct Shape : Checks {
         if (o.kind == OP_LOCAL && !o.args.empty())
             if (auto l = get_if<StorageRef>(&o.args[0]); l && InRange(f->storage, l->id)) {
                 storage[l->id].defs++;
-                if (f->storage[l->id].kind != L_LOCAL) Bad("a local that the function is handed");
+                if (f->storage[l->id].kind != L_LOCAL) Bad(f->storage[l->id].kind == L_GLOBAL ? "a local that is a global" : "a local that the function is handed");
                 if (!ValidType(f->storage[l->id].type)) Bad(cat(StorageName(l->id), " has no type"));
             }
     }
@@ -604,9 +696,9 @@ struct Types : Checks {
         return nullptr;
     }
 
-    // The program starts at main, so what it may go back to from there is to be main.
+    // Where the program is entered, there is nothing else that it may go back to.
     void Running(int to) {
-        if (f->name == "main" && (to < 0 || f != &m.functions[to])) Bad(cat("it may return from ", to < 0 ? "a function that is not here" : m.functions[to].name, ", which is not running"));
+        if ((f->name == "main" || f->starts || !f->symbol.empty()) && (to < 0 || f != &m.functions[to])) Bad(cat("it may return from ", to < 0 ? "a function that is not here" : m.functions[to].name, ", which is not running"));
     }
 
     void Run(const Function &fn) {
@@ -617,6 +709,23 @@ struct Types : Checks {
         op = nullptr;
         for (auto to : fn.leaves) Running(to);
         if (!fn.declared && !Ends(fn.body)) Bad("its body has to end in a return, or in what else ends a block");
+    }
+
+    // Only what the program does before main gives a global its contents.
+    void First(int id) {
+        auto &s = f->storage[id];
+        if (s.kind != L_GLOBAL) return;
+        if (!f->starts) Bad(cat("@", s.name, " gets its contents before main"));
+        else if (m.globals[s.global].constant) Bad(cat("@", s.name, " is a constant, and has its contents"));
+    }
+    // Something new is put in place of all that is in a storage, by its name.
+    void Replaced(const Operand &o) {
+        auto p = get_if<Place>(&o);
+        if (!p || p->onvalue || f->storage[p->base].kind != L_GLOBAL) return;
+        auto &g = m.globals[f->storage[p->base].global];
+        auto direct = none_of(p->steps.begin(), p->steps.end(), [](auto &s) { return s.kind == S_DEREF; });
+        if (g.constant && direct) Bad(cat("@", g.name, " is a constant"));
+        else if (g.let && p->steps.empty()) Bad(cat("@", g.name, " is a let, which has a value"));
     }
 
     static bool Ends(const Block &b) { return !b.ops.empty() && Info(b.ops.back().kind).Has('E'); }
@@ -694,6 +803,16 @@ struct Types : Checks {
                 auto t = Of(o.args[0]);
                 if (Is(t, T_GROW)) Bad(cat(An(t), " is not stored, but built"));
                 else Want(o, 1, t, "what is stored");
+                Replaced(o.args[0]);
+                break;
+            }
+            case OP_STORE_INIT: {
+                auto &p = get<Place>(o.args[0]);
+                auto t = Of(o.args[0]);
+                if (p.onvalue || !p.steps.empty() || f->storage[p.base].kind != L_GLOBAL) { Bad("it gives a global its contents, and this is none"); break; }
+                if (Is(t, T_GROW)) Bad(cat(An(t), " is not stored, but built"));
+                else Want(o, 1, t, "what is stored");
+                First(p.base);
                 break;
             }
             case OP_LEN:
@@ -762,13 +881,15 @@ struct Types : Checks {
             case OP_BUILD_INIT: {
                 auto t = Of(o.args[0]);
                 if (!Array(t)) Bad(cat(An(t), " is not built"));
-                else if (auto id = get<StorageRef>(o.args[0]).id; f->storage[id].kind != L_LOCAL) Bad(cat(StorageName(id), " is not a local of ", f->name));
+                else if (auto id = get<StorageRef>(o.args[0]).id; f->storage[id].kind != L_LOCAL && f->storage[id].kind != L_GLOBAL) Bad(cat(StorageName(id), " is not a local of ", f->name));
                 else Region(o, Ty(t).sub);
+                First(get<StorageRef>(o.args[0]).id);
                 break;
             }
             case OP_BUILD_ASSIGN: case OP_BUILD_APPEND: {
                 auto elem = Growing(o);
                 if (elem >= 0) Region(o, elem);
+                if (o.kind == OP_BUILD_ASSIGN) Replaced(o.args[0]);
                 break;
             }
             case OP_BUILD_RESULT: {
@@ -843,6 +964,7 @@ struct Types : Checks {
                 if (InDefer()) Bad("it would leave a defer");
                 if (In(OP_CALL)) Bad("it would leave a left block");
                 if (o.kind == OP_RETURN_FROM && f == &m.functions[o.callee]) Bad("it leaves the function that it is in, which is a return");
+                else if (o.kind == OP_RETURN_FROM && m.functions[o.callee].starts) Bad("what the program does before main is left by nothing else");
                 else if (o.kind == OP_RETURN_FROM) Running(o.callee);
                 auto want = GivenValues(Target(o));
                 auto builds = want.size() < Target(o).results.size();
@@ -895,6 +1017,10 @@ struct Types : Checks {
         if (from[o.callee].any && InDefer()) Bad(cat("a defer calls ", callee.name, ", in which there is a return from"));
         if (from[o.callee].any && In(OP_CALL)) Bad(cat("it calls ", callee.name, ", in which there is a return from, while another is under way"));
         for (auto to : from[o.callee].to) Running(to);
+        if (callee.starts) Bad(cat(callee.name, " is what the program does before main"));
+        for (auto &s : callee.storage)
+            if (s.kind == L_GLOBAL && none_of(f->storage.begin(), f->storage.end(), [&](auto &has) { return has.kind == L_GLOBAL && has.global == s.global; }))
+                Bad(cat(callee.name, " uses @", s.name, ", and ", f->name, " does not say so"));
         size_t i = 0;
         size_t vals = 0, stores = 0, into = 0;
         for (auto &a : o.args) (holds_alternative<Val>(a) ? vals : holds_alternative<StorageRef>(a) ? stores : into)++;
@@ -913,6 +1039,7 @@ struct Types : Checks {
             auto &want = callee.storage[l];
             auto &has = f->storage[get<StorageRef>(o.args[i++]).id];
             if (has.type != want.type) Bad(cat("@", has.name, " is ", An(has.type), ", not ", An(want.type)));
+            if (has.kind == L_GLOBAL) Bad(cat("@", has.name, " is a global, which is not handed over"));
             if (want.kind == L_OWNED && has.kind == L_CAPTURED) Bad(cat("@", has.name, " belongs to another function, and cannot be handed over"));
             if (has.once != want.once) Bad(cat("@", has.name, " is ", has.once ? "" : "not ", "given a value only once, but ", callee.name, " says otherwise"));
         }
@@ -942,6 +1069,7 @@ struct Scopes : Checks {
         built.clear();
         for (auto v : fn.params) given[v] = 1;
         for (auto l : fn.with) there[l] = 1;
+        for (size_t l = 0; l < fn.storage.size(); l++) there[l] |= fn.storage[l].kind == L_GLOBAL;
         Walk(fn.body, false);
     }
 
@@ -1031,8 +1159,33 @@ struct Flow : FlowWalk<uint8_t> {
     void Run(const Function &fn) {
         vector<uint8_t> has(fn.storage.size(), H_NO);
         for (auto l : fn.with) has[l] = m.types[fn.storage[l].type].kind == T_GROW ? H_YES : H_CALLED;
+        for (size_t l = 0; l < fn.storage.size(); l++)
+            if (fn.storage[l].kind == L_GLOBAL && !fn.starts) has[l] = H_YES;
         returns.clear();
+        f = &fn;
+        if (fn.starts) {
+            globals.assign(m.globals.size(), -1);
+            for (size_t l = 0; l < fn.storage.size(); l++) if (fn.storage[l].kind == L_GLOBAL) globals[fn.storage[l].global] = (int)l;
+        }
         FlowWalk::Run(fn, std::move(has));
+    }
+
+    // ---- What the program does before main ----
+    //
+    // Each global gets its contents in its turn, and nothing names it before that. A constant
+    // has them from the beginning.
+
+    vector<int> globals;                // Of each, which storage of this function it is, or -1.
+
+    // The first of those before `end` that has no contents, or -1. The names of two functions
+    // for one global are the same.
+    int Missing(size_t end) const {
+        for (size_t g = 0; g < end; g++) if (!m.globals[g].constant && (globals[g] < 0 || at.has[globals[g]] != H_YES)) return (int)g;
+        return -1;
+    }
+    void InTurn(int global) {
+        if (!at.reached || !f->starts) return;
+        if (auto g = Missing((size_t)global); g >= 0) Bad(cat("@", m.globals[g].name, " comes before @", m.globals[global].name, ", and has no contents yet"));
     }
 
     // ---- Uses ----
@@ -1040,7 +1193,8 @@ struct Flow : FlowWalk<uint8_t> {
     // Its contents are read, changed or referred to.
     void Contents(int id) {
         if (!at.reached || Gone(id)) return;
-        if (!contents && m.types[f->storage[id].type].kind != T_GROW) return;
+        if (auto &s = f->storage[id]; s.kind == L_GLOBAL && m.globals[s.global].constant) return;
+        else if (!contents && s.kind != L_GLOBAL && m.types[s.type].kind != T_GROW) return;
         if (at.has[id] == H_NO) Bad(cat(StorageName(id), " has no contents yet"));
         else if (at.has[id] & H_NO) Bad(cat(StorageName(id), " has contents only on some of the ways here"));
     }
@@ -1128,7 +1282,12 @@ struct Flow : FlowWalk<uint8_t> {
             auto p = get_if<Place>(&a);
             if (!p) continue;
             if (!p->onvalue) {
-                if (Defines(o, *p)) at.has[p->base] = H_YES;
+                if (o.kind == OP_STORE_INIT) {
+                    InTurn(f->storage[p->base].global);
+                    First((size_t)p->base, cat(StorageName(p->base), " has contents already"));
+                    at.has[p->base] = H_YES;
+                } else if (f->storage[p->base].kind == L_GLOBAL) Contents(p->base);
+                else if (Defines(o, *p)) at.has[p->base] = H_YES;
                 else if (!InParts(o, *p)) Contents(p->base);
                 else Unbuilt(p->base);      // The rest is for the interpreter to look after.
             }
@@ -1175,6 +1334,7 @@ struct Flow : FlowWalk<uint8_t> {
             case OP_BUILD_INIT: {
                 auto id = get<StorageRef>(o.args[0]).id;
                 Gone(id);
+                if (f->storage[id].kind == L_GLOBAL) InTurn(f->storage[id].global);
                 Build(o, id, cat(StorageName(id), " has contents already"));
                 break;
             }
@@ -1193,6 +1353,7 @@ struct Flow : FlowWalk<uint8_t> {
             case OP_RETURN:
             case OP_RETURN_FROM:
                 Return(o);
+                if (f->starts && at.reached) if (auto g = Missing(m.globals.size()); g >= 0) Bad(cat("@", m.globals[g].name, " has got no contents"));
                 Leave(o);
                 break;
             default:
@@ -1203,6 +1364,13 @@ struct Flow : FlowWalk<uint8_t> {
 
     void Call(const Op &o) {
         auto &callee = m.functions[o.callee];
+        for (auto &s : callee.storage) {
+            if (s.kind != L_GLOBAL) continue;
+            auto id = (int)(find_if(f->storage.begin(), f->storage.end(), [&](auto &has) { return has.kind == L_GLOBAL && has.global == s.global; }) - f->storage.begin());
+            Untouched({ false, id });
+            if (!f->starts || !at.reached) continue;
+            if (!m.globals[s.global].constant && at.has[id] != H_YES) Bad(cat(callee.name, " uses @", s.name, ", which has no contents yet"));
+        }
         size_t next = 0;
         vector<int> own;
         for (auto &a : o.args) {
@@ -1578,6 +1746,7 @@ inline vector<Problem> Verify(Module &m, bool contents = true) {
         return problems.empty();
     };
     if (!Part(shape)) return problems;
+    shape.Claims();
     for (auto &fn : m.functions) shape.Claims(fn);
     if (!problems.empty()) return problems;
     auto from = ReturnsFrom(m);

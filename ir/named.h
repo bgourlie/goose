@@ -92,7 +92,7 @@ struct Reach {
                     if (!Handed(o)) break;
                     for (auto v : o.results) Gives(v, true);
                     // It may put them into what holds references, or into a result.
-                    auto holds = false;
+                    auto holds = Slots(o);
                     for (auto &a : o.args) {
                         if (auto v = get_if<Val>(&a)) holds |= Depth(v->Immediate() ? v->type : f.values[v->id].type) > 1;
                         else if (auto l = get_if<StorageRef>(&a)) holds |= Depth(f.storage[l->id].type) > 0;
@@ -114,8 +114,15 @@ struct Reach {
         }
     }
 
+    // Whether what a call calls has to do with globals that hold references.
+    bool Slots(const Op &o) const {
+        auto &all = m.functions[o.callee].storage;
+        return any_of(all.begin(), all.end(), [&](auto &s) { return s.kind == L_GLOBAL && Depth(s.type); });
+    }
+
     // Whether an operation, without what is in its blocks, names the array or uses what may lead there.
     bool Handed(const Op &o) const {
+        if (o.kind == OP_CALL && Holds(-1) && Slots(o)) return true;
         for (auto &a : o.args) {
             if (Leads(a)) return true;
             if (auto l = get_if<StorageRef>(&a); l && (l->id == array || Beyond(f.storage[l->id].type, l->id))) return true;

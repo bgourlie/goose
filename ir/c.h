@@ -32,6 +32,7 @@ struct Around {
     // Of storage that the function is handed, by its number in Function::with, and of the pointer to its stack.
     struct Handed { string x, stack; };
     virtual Handed With(int nth) = 0;
+    virtual Handed Global(int) { return {}; }           // The same of one. Only a whole program has them.
     virtual string Stack(int num) = 0;                  // A pointer to the function's data stack with this number.
 
     // ---- What stands outside of functions ----
@@ -181,7 +182,7 @@ struct ToC {
     string Why(const Block &b) {
         for (auto &o : b.ops) {
             switch (o.kind) {
-                case OP_LOCAL: case OP_LOAD: case OP_STORE: case OP_REF: case OP_LEN: case OP_SLICE: case OP_TEXT:
+                case OP_LOCAL: case OP_LOAD: case OP_STORE: case OP_STORE_INIT: case OP_REF: case OP_LEN: case OP_SLICE: case OP_TEXT:
                 case OP_TAKE: case OP_TAKE_RESULT: case OP_GIVE: case OP_KEEP_RESULT: case OP_PUSH: case OP_POP: case OP_TRUNCATE:
                 case OP_BUILD_INIT: case OP_BUILD_ASSIGN: case OP_BUILD_APPEND: case OP_BUILD_RESULT: case OP_WRITE: case OP_COPY:
                 case OP_PRINT: case OP_RENDER:
@@ -354,6 +355,12 @@ struct ToC {
             auto [x, stk] = env.With((int)i);
             places[f.with[i]] = f.storage[f.with[i]].kind == L_OWNED ? x : cat("(*", x, ")");
             stacks[f.with[i]] = stk;
+        }
+        for (size_t i = 0; i < f.storage.size(); i++) {
+            if (f.storage[i].kind != L_GLOBAL) continue;
+            auto [x, stk] = env.Global(f.storage[i].global);
+            places[i] = x;
+            stacks[i] = stk;
         }
         for (size_t i = 0; i < f.params.size(); i++) {
             auto name = env.Param((int)i);
@@ -603,7 +610,7 @@ struct ToC {
                 if (place->loads.count(o.results[0])) values[o.results[0]] = At(o.args[0]).x;
                 else Gives(At(o.args[0]).x);
                 break;
-            case OP_STORE: {
+            case OP_STORE: case OP_STORE_INIT: {
                 if (place->done.count(&o)) break;
                 if (place->holds.count(&o) && Handed(get<Place>(o.args[0]).base)) break;
                 auto to = At(o.args[0], true).x;

@@ -34,6 +34,7 @@ from pathlib import Path
 
 import places
 import runs
+import shared
 from wrong import FLOW, OTHERS, RIGHT, STACKS, TYPES
 
 HERE = Path(__file__).resolve().parent
@@ -55,6 +56,8 @@ LAYOUTS = [
      HEAD + "\nfn f() with own @a: i64[>..], once @b: i64& in @c, @c: i64 {\n    local once @d: i64\n    return\n}\n"),
     ("an empty left block, which is wrong", HEAD + "mir fn f()->i64[>..]{return from f{build result 0 as$r{}}left{}}",
      HEAD + "\nmir fn f() -> i64[>..] {\n    return from f {\n        build result 0 as $r {\n        }\n    } left {\n    }\n}\n"),
+    ("functions in C", HEAD + 'extern  pure fn a(%x:i32)->i32="abs" extern fn b()="b" export"c"fn d(){return}\n',
+     HEAD + '\nextern pure fn a(%x: i32) -> i32 = "abs"\n\nextern fn b() = "b"\n\nexport "c" fn d() {\n    return\n}\n'),
     ("functions without a body, and what they may leave",
      HEAD.replace("debug", "debug lacks start functions") + "export declare fn a(%x:i64)->i64 return from{?,b,a.c}!2 declare fn b()return from{} declare fn a.c()with own@y:i64[>..]!3 export fn d(){return}\n",
      HEAD.replace("debug", "debug lacks start functions") + "\nexport declare fn a(%x: i64) -> i64 return from { ?, b, a.c } !2\n\ndeclare fn b() return from {}\n\n"
@@ -202,16 +205,19 @@ WITHOUT = [
     ("fn f() {}", 1, "program needs exactly one global fn main()\n"),
     ("fn main() {\n    let x = 1.5;\n}", 4, "not covered: a.goose:2: a float\n"),
     # It prints, though its value is known.
-    ("let N = { print(1); 2 };\nfn main() { print(N); }", 4, "not covered: a.goose:1: a global variable\n"),
-    ("let ZERO = 0;\nlet N = 1 / ZERO;\nfn main() { }", 4, "not covered: a.goose:2: a global variable\n"),
-    ("var xs: u8[..] = [..4];\nfn main() { }", 4, "not covered: a.goose:1: a global variable\n"),
-    ("let xs: u8[>..] = [0; 9000000000000];\nfn main() { }", 4, "not covered: a.goose:1: a global variable\n"),
+    ("let N = { print(1); 2 };\nfn main() { print(N); }", 0, ""),
+    ("let ZERO = 0;\nlet N = 1 / ZERO;\nfn main() { }", 1, "goose runtime error: division by zero (a.goose:2)\n"),
+    # One that nothing uses is in the way only if it does something.
+    ("var xs: u8[..] = [1, 2];\nfn main() { }", 0, ""),
+    ("var xs: u8[..] = [1, 2];\nfn main() {\n    print(xs);\n}", 4, "not covered: a.goose:3: an array of another kind\n"),
+    ("var xs: u8[..] = [..4];\nfn main() { }", 4, "not covered: a.goose:1: an array of another kind\n"),
+    ("let xs: u8[>..] = [0; 9000000000000];\nfn main() { }", 3, "stopped: an array is too large\n"),
     ("fn f(c: bool) { " + "if c { " * 1000 + "}" * 1001 + "\nfn main() { f(true); }", 4, "not covered: a.goose:1: blocks nested this deeply\n"),
     ("fn f(c: bool) { " + "if c { " * 999 + "}" * 1000 + "\nfn main() { f(true); }", 0, ""),
     *(("fn main() { let a0 = [1];" + "".join(f" let a{i} = [a{i - 1}];" for i in range(1, n)) + " }", *what)
       for n, what in ((1001, (4, "not covered: a.goose:1: types nested this deeply\n")), (1000, (0, "")))),
     ("fn f() { }\nfn main() {\n    f;\n}", 4, "not covered: a.goose:3: a function value\n"),
-    ("var n = 1;\nfn main() {\n    print(n);\n}", 4, "not covered: a.goose:3: a global variable\n"),
+    ("var n = 1;\nfn main() {\n    print(n);\n}", 0, ""),
     ("fn main() {\n    fn leave() { return 1 from main; }\n    leave();\n}", 4, "not covered: a.goose:1: a result of main\n"),
 ]
 
@@ -440,12 +446,12 @@ def main():
         return None if got == want else f"expected: {want}\n     got: {got}"
 
     def verify(text, where=None, message=None):
-        text = HEAD + (text if text.startswith(("fn ", "declare ", "mir ")) else f"fn f() {{ {text} }}") + OTHERS
+        text = HEAD + (text if text.startswith(runs.WHOLE) else f"fn f() {{ {text} }}") + OTHERS
         code, out, err = ir("verify", "-", text=text)
         # The operation's position is the one that it names.
         line = re.search(r" !(\d+)$", where or "")
         line = f", a.goose:{line[1]}" if line else ""
-        want = [f"{line}: " + (f"{where}: {message}" if where else message)] if message else []
+        want = [message if where is None else f"{line}: " + (f"{where}: {message}" if where else message)] if message else []
         got = [re.sub(r"^in \w+", "", s) for s in out.splitlines()]
         return None if (code, got, err) == (1 if want else 0, want, "") else f"expected: {want}\n     got: {got} {err}"
 
@@ -466,7 +472,7 @@ def main():
 
     def run(text):
         """As it is, and with all functions made into MIR that can be, or some, which is the same."""
-        text = runs.HEAD + (text if text.startswith(("fn ", "declare ", "mir ")) else f"fn main() {{ {text} }}") + runs.OTHERS
+        text = runs.module(text)
         hir = ir("run", "-", text=text)
         for how in ("--mir",), ("--some", "1"), ("--some", "2"), ("--some", "3"):
             code, out, err = ir("run", *how, "-", text=text)
@@ -507,7 +513,7 @@ def main():
         with tempfile.TemporaryDirectory() as folder:
             (Path(folder) / "a.goose").write_text(text)
             got = ir("run", *STDLIB, "a.goose", cwd=folder)
-        return None if got[:2] == (code, "") and got[2].startswith(message) else f"expected: {code} {message}\n     got: {got}"
+        return None if got[0] == code and (not code or not got[1]) and got[2].startswith(message) else f"expected: {code} {message}\n     got: {got}"
 
     def single(text, says):
         with tempfile.TemporaryDirectory() as folder:
@@ -536,6 +542,13 @@ def main():
         got = "; ".join(re.findall(r"^ *((?:take|give|print|call|aside)\b.*?)(?: as \$\S*)?(?: !\d+)?(?: \{)?$", out, re.M))
         return None if got == want else f"expected: {want}\n     got: {got or err}"
 
+    def called(calls, *want):
+        text = runs.module(shared.CALLED)
+        for how in ((), ("--mir",), ("--leads",)):
+            if (got := ir("run", *how, *(a for c in calls for a in ("--call", c)), "-", text=text)) != (want[1], want[0], want[2]):
+                return f"expected: {want}\n     got: {got} {' '.join(how)}"
+        return None
+
     def refused(*args):
         """Options that are for something else."""
         code, out, err = ir(*args)
@@ -557,15 +570,15 @@ def main():
     jobs = [(p.name, program, (p,)) for p in programs + translations + singles]
     jobs.append(("types.hir", types, (HERE / "types.hir",)))
     jobs += [(name, layout, (text, want)) for name, text, want in LAYOUTS]
-    jobs += [(message or "an empty module", error, (text, line, message)) for text, line, message in ERRORS]
+    jobs += [(message or "an empty module", error, (text, line, message)) for text, line, message in ERRORS + [(t + "fn main() { return }\n", *at) for t, *at in shared.UNREADABLE]]
     jobs += [("verify " + p.name, verified, (p,)) for p in programs + translations + singles]
-    jobs += [(text, verify, (text, where, message)) for text, where, message in TYPES + FLOW + STACKS]
-    jobs += [(text, verify, (text,)) for text in RIGHT]
+    jobs += [(text, verify, (text, where, message)) for text, where, message in TYPES + FLOW + STACKS + shared.WRONG + shared.REACHES]
+    jobs += [(text, verify, (text,)) for text in RIGHT + shared.RIGHT]
     jobs += [(f"run {' '.join(how)}{p.name}", outputs, (p, *how)) for p in programs for how in ((), ("--mir",))]
     jobs += [(f"translate and run {' '.join(how)}{p.name}", made, (p, *how)) for p in sorted((HERE / "programs").glob("*.goose")) for how in ((), ("--mir",), ("--some", "1"))]
-    jobs += [(text, ends, (text, out, end)) for text, out, end in runs.RESULTS]
+    jobs += [(text, ends, (text, out, end)) for text, out, end in runs.RESULTS + shared.RESULTS]
     jobs += [(text, stops, (text, code, message)) for text, code, message in runs.ENDS]
-    jobs += [(text, mistaken, (text, where, message)) for text, where, message in runs.MISTAKES + runs.FALSE]
+    jobs += [(text, mistaken, (text, where, message)) for text, where, message in runs.MISTAKES + runs.FALSE + shared.MISTAKES]
     jobs += [(text, ends, (text, "", None)) for text in runs.CLAIMS]
     jobs += [("translate for " + p.name, translated, (p.with_suffix(".goose"),)) for p in translations]
     jobs += [("translate the functions of " + p.name, translated, (p.with_suffix(".goose"), "--functions")) for p in singles]
@@ -574,7 +587,8 @@ def main():
     jobs.append(("--some leaves some out", leaves, ()))
     jobs += [(text, placed, (text, want, copied)) for text, want, copied in places.PLACES]
     jobs += [(text, taken, (text, want)) for text, want in places.TAKEN]
-    jobs += [("usage", refused, args) for args in (("print", "--all", "x.hir"), ("--table", "load route -x", "ops"), ("--table", "load 0 -w", "ops"), ("--table", "load route -1>0", "ops"), ("--table", "load flag -A", "ops"), ("functions", "x.hir"), ("print", "--functions", "x.hir"), ("run", "--types", "x.hir"), ("print", "--leads", "x.hir"))]
+    jobs += [(f"the calls {calls}", called, (calls, *want)) for calls, *want in shared.CALLS]
+    jobs += [("usage", refused, args) for args in (("print", "--all", "x.hir"), ("--table", "load route -x", "ops"), ("--table", "load 0 -w", "ops"), ("--table", "load route -1>0", "ops"), ("--table", "load flag -A", "ops"), ("print", "--call", "f()", "x.hir"), ("run", "--header", "a.h", "x.hir"), ("print", "--header", "a.h", "x.hir"), ("functions", "x.hir"), ("print", "--functions", "x.hir"), ("run", "--types", "x.hir"), ("print", "--leads", "x.hir"))]
     jobs += [(wrong[0], right, wrong) for wrong in WRONG]
     jobs += [("modules damaged in known ways", shape, ()), ("modules damaged at random", shape, ("300", *programs, *translations, *singles))]
     with ThreadPoolExecutor() as pool:
@@ -588,7 +602,7 @@ def main():
     used = set()
     for p in programs:
         for s in lines(p.read_text(encoding="utf-8")):
-            m = re.match(r"(?:%[^=]*= )?(build \w+|(?:take|keep) result|for ref|return from|[a-z_.]+)", s.strip())
+            m = re.match(r"(?:%[^=]*= )?(build \w+|(?:take|keep) result|for ref|return from|store init|[a-z_.]+)", s.strip())
             if m:
                 used.add(m[1])
     code, ops, _ = ir("ops")

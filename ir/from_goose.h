@@ -8,7 +8,7 @@ namespace goose::hir {
 struct FromGoose {
     bool accepted = false;  // By the compiler, which has said on standard error what it has to say.
     string notcovered;      // What HIR, or the translation, has no form for yet, and where.
-    Module module;          // If there is nothing like that.
+    Module module;          // If there is nothing like that. What its functions reach is not said yet (uses.h).
     // Of a translation function by function: each that the program can get to, and why
     // it is not covered, if so.
     struct Part { string name, place, notcovered; };

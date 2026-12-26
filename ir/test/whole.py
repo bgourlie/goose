@@ -6,11 +6,12 @@
    and that as text into C. The C from the program itself has to be the same. Several programs are built into one
    executable, half of them with gcc and half with clang, optimized, and with a look at whether the top of each data
    stack is where the array ends that was built there (GS_CHECK_TOPS). Each has to print the same as in the
-   interpreter, and to end like that. Those of bench/ and speed/ would take it too long: they have to do what the
-   compiler makes of them.
+   interpreter, and to end like that. Those of bench/ and speed/ would take it too long, and it cannot call
+   C: they have to do what the compiler makes of them.
 2. The HIR texts of runs.py and of programs/.
 3. What there is no C for: with the reason, which has to be one of REFUSED, and the same for a program and its text.
 4. What the compiler refuses, this refuses with the same words, also what it finds only after the type checker.
+5. The libraries of libraries.py, which a program in C starts: also in the interpreter, and as the compiler makes them.
 
 whole.txt has the programs that there is C of, and how often each reason is given for that there is none. It has to
 be the same; --write makes it anew. With --random N, instead of all that, N random programs. --native: also not
@@ -18,14 +19,18 @@ optimized, with sanitizers, and with the runtime in the same file."""
 import argparse
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import libraries
 import runs
-from compare import MADE, NOT_COVERED, REFUSED as SAID_NO, difference, endless, readable, run
+import shared
+from compare import IN_C, MADE, NOT_COVERED, REFUSED as SAID_NO, difference, endless, readable, run
 from failures import OTHERWISE, PROGRAMS, WRAPS
 from mixed import RESERVE, ROOMS, roomy
 from randoms import program
@@ -46,6 +51,9 @@ BENCHMARK = re.compile(r"/(bench|speed)/")
 # And git says how long it has tried where there is no network.
 BESIDES = re.compile(rb"^(fetching|building) the package .*\n|^ *\^~*\n| after \d+ ms", re.M)
 REFUSES = "refused by the compiler"
+# A package of this has C of its own, which would have to be built and linked, too.
+WITH_MORE = {"test/packages/pkg_cmake_lib.goose"}
+LIBRARIES = libraries.LIBRARIES + libraries.MISUSES + libraries.OURS + libraries.HOSTS
 TOGETHER = 16           # So many programs are in one executable.
 # Reading a clock, or where something is in memory. Of these only the exit code is compared.
 CHANGES = re.compile(r"\b(time_ns|clock_ns|clock|args(?=\(\))|getenv|hardware_threads)\(")
@@ -54,6 +62,7 @@ CHANGES = re.compile(r"\b(time_ns|clock_ns|clock|args(?=\(\))|getenv|hardware_th
 def modules(args, small):
     """Each module as text: its name, whether it is in the list, the text, and what a program was that it was made from."""
     files = [(f, f.relative_to(ROOT).as_posix()) for d in ("test", "samples", "bench", "ir/test") for f in sorted((ROOT / d).rglob("*.goose"))]
+    files = [f for f in files if f[1] not in WITH_MORE]
     for i, text in enumerate(dict.fromkeys(PROGRAMS + WRAPS + OTHERWISE)):
         files.append((small / f"failure{i}.goose", None))
         files[-1][0].write_text(text)
@@ -62,7 +71,7 @@ def modules(args, small):
     if args.random:
         return
     texts = [(f.name, f.read_text()) for f in sorted((HERE / "programs").glob("*.hir"))]
-    texts += [(f"runs.py: {t[0]}", runs.HEAD + (t[0] if t[0].startswith(("fn ", "declare ", "mir ")) else f"fn main() {{ {t[0]} }}") + runs.OTHERS) for t in runs.RESULTS]
+    texts += [(f"runs.py: {t[0]}", runs.module(t[0])) for t in runs.RESULTS + shared.RESULTS]
     for i, (name, text) in enumerate(texts):
         file = small / f"text{i}.hir"
         file.write_text(text)
@@ -76,6 +85,8 @@ NONE = [
     ("module debug\nfn main() { return }\ndeclare fn f()", "f has no body here"),
     ("module debug\nfn main() { return }\nexport fn f() { return }", "f is exported"),
     ("module debug\nfn f() { return }", "there is no main"),
+    ("module debug\nfn main() { return }\nexport \"add_fn1\" fn f() { return }", "C has something called add_fn1, which is a name of the program's own"),
+    ("module debug\nextern fn f() = \"n_gl0\"\nfn main() { return }", "C has something called n_gl0, which is a name of the program's own"),
     ("module debug\nfn main() { if false { local @a: i64[4294967296][65536]&[1] %r = load @a[0:i64 < 1:i64] } return }", "a type has more than 2^48 bytes"),
     ("module debug\nmir fn main() { local @a: i64[>..] take 1024, @a build init @a as $a { } give @a return }", "the program needs 1025 data stacks at once"),
     ("module debug\nfile 0 \"a.goose\"\nmir fn main() { call f() free 1000 !1 return }\nmir fn f() { print 24 as $t { } return }", "the program needs 1025 data stacks at once"),
@@ -85,6 +96,10 @@ SAID = [
     ("module debug\nfile 0 \"a.goose\"\nfn main() { call f(1:i64) !1 return }\ncheckfree fn f(%i: i64) { check.bounds %i, 2:i64 !1 if true { check.slice 0:i64, %i, 2:i64 !1 } else { } check.assert true !1 return }",
      "// checkfree, with 2 checks of an index or a slice that nothing has removed yet\nstatic void f_fn1("),
     ("module debug\nfile 0 \"a.goose\"\nfn main() { call f(1:i64) !1 return }\ncheckfree fn f(%i: i64) { check.pop %i !1 return }", "}\n\nstatic void f_fn1("),
+    ("module debug\nfile 0 \"a.goose\"\nextern pure fn p(%x: i32) -> i32 = \"abs\"\nfn main() { %x = call p(1:i32) !1 return }", "\nGS_PURE gs_i32 abs(gs_i32);\n"),
+    # The runtime has something with this before a parenthesis, but no such function.
+    ("module debug\nfile 0 \"a.goose\"\nextern fn p(%x: i32) -> i32 = \"pack\"\nfn main() { %x = call p(1:i32) !1 return }", "\ngs_i32 pack(gs_i32);\n"),
+    ("module debug\nfile 0 \"a.goose\"\nextern fn p(%x: i32) -> i32 = \"abs\"\nfn main() { %x = call p(1:i32) !1 return }", "\ngs_i32 abs(gs_i32);\n"),
     # With some options, that would be a backslash.
     ("module debug\nfn main() { print as $t { render $t, \"what??/\" } return }", '"what?\\?/"'),
 ]
@@ -98,6 +113,78 @@ def small_ones(args, small):
         code, c, errors = run(args, [args.goose_ir, "c", str(file)])
         if (code, c, readable(errors)) != (NOT_COVERED, b"", f"not covered: {wanted}\n") if (text, wanted) in NONE else code != MADE or wanted not in c.decode():
             yield f"FAIL {text}\nit has to have or say: {wanted}\nexit code {code}: {readable(errors)}"
+
+
+def no_exports(args, small):
+    """What is wrong if C has nothing to call."""
+    (small / "only.hir").write_text("module debug\nfn main() { return }\n")
+    got = run(args, [args.goose_ir, "c", "--header", str(small / "only.h"), str(small / "only.hir")])
+    return [] if got == (NOT_COVERED, b"", b"not covered: there is nothing that C can call\n") and not (small / "only.h").exists() else [f"FAIL a program for C without anything to call: {got}"]
+
+
+def host(header, calls):
+    """A program in C that makes these calls and prints what they give."""
+    gives = {name: kind for kind, name in re.findall(r"^(\w+) (\w+)\(", header, re.M)}
+    text = ""
+    for call in calls:
+        call = re.sub(r"\d{19,}", r"\g<0>ULL", call)
+        if call == "AGAIN":
+            text += "    goose_exit();\n    goose_init(argc, argv);\n"
+        elif call[0] == "!":
+            text += f"    {call[1:]};\n"
+        else:
+            text += '    printf("%llu\\n", (unsigned long long)' if gives[call.split("(")[0]].endswith("u64") else '    printf("%lld\\n", (long long)'
+            text += f"{call});\n"
+    return text
+
+
+def library(args, small, runtime, nth, cc, extra):
+    """What is wrong with one of the libraries."""
+    source, calls, *want = LIBRARIES[nth]
+    here = small / f"library{nth}-{cc.name}{len(extra)}"
+    here.mkdir()
+    (here / "a.goose").write_text(source)
+    code, output, errors = run(args, [args.goose_ir, "c", "--header", "a.h", "a.goose"], cwd=here)
+    if code != MADE:
+        return f"exit code {code}: {readable(errors)}"
+    (here / "ours.c").write_bytes(output)
+    header = (here / "a.h").read_text()
+    back = more = ""
+    if nth >= len(LIBRARIES) - len(libraries.HOSTS):
+        body, more, want = f"    {calls}\n", libraries.IN_C, (0, want[0], "")
+    elif isinstance(calls, str):
+        body, back, want = f"    {calls}\n", want[0], (1, "", f"goose runtime error: {want[1]}\n")
+    else:
+        body = f"    goose_init(argc, argv);\n{host(header, calls)}    goose_exit();\n"
+        end = want[1] or 0
+        want = (1, want[0], end) if isinstance(end, str) else (end, want[0], "")
+        if "AGAIN" not in calls:
+            for how in (), ("--mir",), ("--leads",):
+                got = run(args, [args.goose_ir, "run", *how, *(a for c in calls for a in ("--call", c.strip("!"))), "a.goose"], cwd=here)
+                if (got[0], *map(readable, got[1:])) != want:
+                    return f"the interpreter {' '.join(how)}: {got}"
+    (here / "host.c").write_text(f'#include "a.h"\n#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n{more}void back(void) {{ {back} }}\nint main(int argc, char **argv) {{\n{body}    return 0;\n}}\n')
+    theirs = run(args, [args.goose, "--header", "b.h", "-o", "theirs.c", "a.goose"], cwd=here)
+    if theirs[0] != MADE:
+        return f"the compiler: {theirs}"
+    # A program in C++ can include the header as well, and calls the same.
+    names = re.findall(r"^\w+ (\w+)\(", header, re.M)
+    (here / "in.cpp").write_text('#include "a.h"\n' + "".join(f"auto of_{name} = {name};\n" for name in names))
+    if plus := shutil.which({"clang": "clang++", "gcc": "g++"}.get(cc.name, "c++")):
+        code, _, said = run(args, [plus, "-c", "in.cpp", "-o", "in.o"], cwd=here)
+        if code or not names:
+            return f"the header in C++: {readable(said)[:3000]}"
+        known = readable(run(args, ["nm", "in.o"], cwd=here)[1]) if shutil.which("nm") else ""
+        if known and (other := [name for name in names if f" U {name}\n" not in known]):
+            return f"C++ calls these something else: {other}"
+    for c in ["ours.c"] + ["theirs.c"] * (nth not in range(len(libraries.LIBRARIES + libraries.MISUSES), len(LIBRARIES) - len(libraries.HOSTS))):
+        exe = here / "a.exe"
+        ok, said = cc.compile([here / c, here / "host.c"], exe, opt=1, extra=extra, runtime=runtime, warn="none", strict_decls=True)
+        if not ok:
+            return said[:3000]
+        got = run(args, [str(exe)], cwd=here)
+        if (got[0], *map(readable, got[1:])) != want:
+            return f"{c}: {got}, and not {want}"
 
 
 def rooms(args, small, cc, runtime):
@@ -153,6 +240,8 @@ def make(args, small, nth, file, name, debug):
         alone = run(args, [args.goose_ir, "c", "--standalone", str(text)])
         (small / f"{nth}.alone.c").write_bytes(alone[1])
     want = run(args, [args.goose, *of])[:2] if BENCHMARK.search(file) else run(args, [args.goose_ir, "run", "--mir", str(text)])
+    if len(want) == 3 and IN_C.search(want[2]):
+        want = run(args, [args.goose, *of])[:2]
     path = small / f"{nth}.c"
     path.write_bytes(c)
     return named, name, path, want, None
@@ -184,11 +273,12 @@ def main():
         small = Path(small)
         os.environ["GOOSE_HOME"] = str(small / "home")
         bad += small_ones(args, small)
+        bad += no_exports(args, small)
         if args.random:
             jobs = []
             for seed in range(args.seed, args.seed + args.random):
                 file = small / f"random{seed}.goose"
-                file.write_text(program(seed, seed % 3 > 0))
+                file.write_text(program(seed, seed % 3 > 0, seed % 4 > 1))
                 jobs.append((str(file), None, ("--debug",) if seed % 2 else ()))
         else:
             jobs = list(modules(args, small))
@@ -216,6 +306,12 @@ def main():
             got = [run(args, [str(exe), str(i)], cwd=tempfile.mkdtemp(dir=small), limit=5 if len(want) == 3 and endless(want) else 60) for i, (_, _, want) in enumerate(part)]
             exe.unlink()
             return got
+        if not args.random:
+            calls = [(n, cc, extra) for n in range(len(LIBRARIES)) for cc, how, _, extra, linked in kinds if how == 1 and linked]
+            for (n, cc, extra), wrong in zip(calls, pool.map(lambda j: library(args, small, runtime, *j), calls)):
+                done["libraries"] += not wrong
+                if wrong:
+                    bad.append(f"FAIL a library, {cc.name} {' '.join(extra)}\n{LIBRARIES[n][0]}\n{wrong}")
         # In release and in debug, a program comes to the other compiler.
         nth = {f: i for i, (f, *_) in enumerate(jobs)}
         parts = [[r for r in ready if (nth[r[0].split()[0]] + r[0].endswith("--debug")) % 2 == k] for k in range(2)] if len(found) == 2 and not args.native else [ready] * len(kinds)

@@ -60,6 +60,8 @@ struct Assignments : FlowWalk<uint8_t> {
                 auto before = exits[i];
                 vector<uint8_t> has(g.storage.size(), A_NO);
                 for (auto l : g.with) has[l] = g.storage[l].kind == L_OWNED ? A_YES : A_GIVEN;
+                // The verifier has looked at when globals get their contents.
+                for (size_t l = 0; l < has.size(); l++) if (g.storage[l].kind == L_GLOBAL) has[l] = A_YES;
                 fn = (int)i;
                 Run(g, std::move(has));
                 again = again || exits[i] != before;
@@ -107,7 +109,7 @@ struct Assignments : FlowWalk<uint8_t> {
                 break;
             }
             case OP_CALL:
-                if (at.reached) Call(o);
+                if (at.reached && !m.functions[o.callee].external) Call(o);
                 break;
             case OP_RETURN:
             case OP_RETURN_FROM:
@@ -181,7 +183,7 @@ struct Assignments : FlowWalk<uint8_t> {
     map<Spot, const Op *> Wrong(const Facts &facts, string &unclear) const {
         set<int> reached;
         for (size_t i = 0; i < m.functions.size(); i++) {
-            if (!m.functions[i].exported && m.functions[i].name != "main") continue;
+            if (!m.functions[i].exported && !m.functions[i].Entry()) continue;
             reached.merge(After((int)i, facts.calls));
             reached.insert((int)i);
         }

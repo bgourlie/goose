@@ -16,7 +16,8 @@ Those in goose/, in failures.py and in covered.txt have to be covered. Without f
 a program of test/ or samples/ that is covered and not in that list is named, so that
 it can be added, and so is one of WRONG in run.py that the compiler gets right by now.
 If both ways have to be stopped, after a minute or 20 MB of output, or run out of room,
-only what they printed until then is compared, and the program counts as too much.
+only what they printed until then is compared, and the program counts as too much. That is
+also so if the interpreter gets to a function that is in C ("in C").
 
 With --random N it takes N random programs instead, those of the seeds from --seed
 on. `python ir/test/randoms.py SEED` prints one. A difference can also be a fault of
@@ -45,6 +46,7 @@ MADE, REFUSED, MISTAKE, STOPPED, NOT_COVERED = 0, 1, 2, 3, 4
 MOST = 20_000_000       # A program that prints more bytes than this is stopped.
 # What the runtime says when a stack is full. An abort's message ends with its position.
 FULL = re.compile(rb"^goose runtime error: (native call|data) stack overflow(\n|: a value on )", re.M)
+IN_C = re.compile(rb"^stopped: it calls \S+, which is in C$", re.M)
 # How the compiler says why it refuses a program, and that the fault is its own.
 REFUSAL = re.compile(rb"^(.*: error: .*|.*: codegen: .*|program needs .*)$", re.M)
 INTERNAL = re.compile(rb": (error|codegen): internal\b")
@@ -157,6 +159,8 @@ def compare(args, file, debug):
         # Neither has an end. What they printed until they were stopped has to agree.
         if ours[1].startswith(theirs[1]) or theirs[1].startswith(ours[1]):
             return "too much", readable(ours[2]).strip().split("\n")[-1] or "it had to be stopped"
+    if ours[0] == STOPPED and IN_C.search(ours[2]) and not refusal(theirs) and theirs[1].startswith(ours[1]):
+        return "in C", ""
     if args.random and ours[0] is None and theirs[1].startswith(ours[1]):
         return "too much", "it had to be stopped"       # What took the compiled program some seconds.
     void = args.random and VOID.search(theirs[2])
@@ -212,8 +216,8 @@ def main():
     with ThreadPoolExecutor(args.jobs) as pool:
         if args.random:
             for seed in range(args.seed, args.seed + args.random):
-                brings = seed % 3 > 0
-                (small / f"{'brings' if brings else 'random'}{seed}.goose").write_text(program(seed, brings))
+                brings, shared = seed % 3 > 0, seed % 4 > 1
+                (small / f"{'brings' if brings else 'random'}{seed}.goose").write_text(program(seed, brings, shared))
             args.files = [small]
         elif everything:
             for i, text in enumerate(dict.fromkeys(PROGRAMS + WRAPS)):
@@ -252,7 +256,7 @@ def main():
         print(f"in WRONG, but the compiler gets it right: {text}")
     for reason, n in reasons.most_common():
         print(f"{n:6} not covered: {reason}")
-    print(", ".join(f"{ways[w]} {w}" for w in ("same", "different", "wrong", "too much", "without C", "not covered", "refused")))
+    print(", ".join(f"{ways[w]} {w}" for w in ("same", "different", "wrong", "too much", "in C", "without C", "not covered", "refused")))
     compared = ways["same"] + ways["different"] + ways["too much"]
     if not compared:
         print("nothing was compared")

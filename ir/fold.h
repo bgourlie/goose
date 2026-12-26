@@ -39,7 +39,7 @@ struct Folds {
     static bool ReadsFirst(const Op &o) {
         switch (o.kind) {
             // A `return` stores its results one by one, but the caller has new variables for them.
-            case OP_STORE: case OP_WRITE: case OP_PUSH: case OP_CALL: case OP_IF: case OP_RETURN: return true;
+            case OP_STORE: case OP_STORE_INIT: case OP_WRITE: case OP_PUSH: case OP_CALL: case OP_IF: case OP_RETURN: return true;
             default: return Quiet(o);
         }
     }
@@ -57,7 +57,7 @@ struct Folds {
 
     // Whether this one takes an expression for the value: as an operand, or as what it stores somewhere.
     static bool Takes(const Op &o, int v) {
-        auto at = o.kind == OP_STORE || o.kind == OP_WRITE || o.kind == OP_PUSH ? 1 : 0;
+        auto at = o.kind == OP_STORE || o.kind == OP_STORE_INIT || o.kind == OP_WRITE || o.kind == OP_PUSH ? 1 : 0;
         if (at == 0 && o.kind != OP_IF && o.kind != OP_CALL && o.kind != OP_RETURN && !Expression(o)) return false;
         return any_of(o.args.begin() + at, o.args.end(), [&](auto &a) { auto x = get_if<Val>(&a); return x && !x->Immediate() && x->id == v; });
     }

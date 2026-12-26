@@ -334,6 +334,13 @@ fn main() {
 
 # A module, and what is found: a function, a part of the operation, and what is said.
 TEXTS = [
+    # What is in C comes back.
+    ("""extern fn c() = "c"
+        fn main() { local once @x: i64 store @x, 1:i64 call c() !1 store @x, 2:i64 return }""", [("main", "store @x, 2:i64", "let x may be assigned already")]),
+    # What the program does before main.
+    ("""global @::g: i64
+        start fn start() uses @::g { local once @x: i64 store @x, 1:i64 store @x, 2:i64 store init @::g, 1:i64 return }
+        fn main() { return }""", [("start", "store @x, 2:i64", "let x may be assigned already")]),
     ("""fn main() { local @a: i64 call show() with @a !1 store @a, 1:i64 call show() with @a !1 return }
         fn show() with @x: i64 { %v = load @x return }""", [("show", "%v = load @x", "x may be used before it is assigned")]),
     ("""fn main() { local @a: i64 store @a, 1:i64 call show() with @a !1 return }

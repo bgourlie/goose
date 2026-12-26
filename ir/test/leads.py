@@ -683,6 +683,18 @@ fn main() {
     var top: i64[:][>..]&[>..] = [rows];
     g(top[..]);
 }"""),
+    ("behind a call of a function in C, of which nothing is known but that it can return", """
+extern fn c() = "c"
+fn main() {
+    local @a: i64 store @a, 1:i64
+    local @b: i64 store @b, 1:i64
+    local @r: i64& %a = ref @a store @r, %a
+    if false { %b = ref @b store @r, %b call c() !1 } else { }
+    %r = load @r //! @a, @b
+    store %r.*, 2:i64 //! in @a, @b
+    return
+}
+"""),
     ("text of its own that is what it was handed", """
 fn f(p: u8[:]) -> i64 {
     let s = "abc";
@@ -690,6 +702,36 @@ fn f(p: u8[:]) -> i64 {
     return p.len + s[1];
 }
 fn main() { print(f("abc")); }"""),
+    ("a global: what a call leaves in one, what main is not handed again, and what an export finds", """
+global @::g: i64
+global @::h: i64
+global @::r: i64&
+start fn start() uses @::g, @::h, @::r {
+    store init @::g, 1:i64
+    store init @::h, 2:i64
+    %g = ref @::g //! @::g
+    store init @::r, %g
+    return
+}
+fn main() uses @::r, @::h reaches @::g { //! does rw to @::r; does w to *@::r; does wa to @::h
+    %a = load @::r //! *@::r
+    store %a.*, 1:i64 //! in *@::r
+    call set() !1
+    %b = load @::r //! @::h
+    store %b.*, 2:i64 //! in @::h
+    return
+}
+fn set() uses @::r, @::h {
+    %h = ref @::h //! @::h
+    store @::r, %h
+    return
+}
+export "get" fn get() -> i64 uses @::r reaches @::g, @::h {
+    %r = load @::r //! *@::r
+    %v = load %r.* //! in *@::r
+    return %v
+}
+"""),
     ("something else is in what has been printed before, when it is printed again", """
 fn main() {
     local @c: i64[>..] build init @c as $c { write $c, 1:i64 }
@@ -740,7 +782,7 @@ def wanted(text, hir):
     answers, same, where = {}, set(), None
     for line, s in enumerate(text.splitlines(), 1):
         code, _, notes = s.partition(" //! ")
-        where = line if not hir else m[1] if (m := re.match(r"fn (\w+)", code)) else where
+        where = line if not hir else m[1] if (m := re.match(r"(?:start |export \S+ )?fn (\w+)", code)) else where
         for note in filter(None, notes.split("; ")):
             if " may be " in note or note.startswith("does "):
                 same.add((where, note))
@@ -783,7 +825,7 @@ def main():
     def example(text):
         """Whether the answers are those in it, and it runs to its end."""
         text = text.lstrip()
-        hir = "local @" in text
+        hir = "local @" in text or text.startswith("global @")
         with tempfile.TemporaryDirectory() as folder:
             name = "a.hir" if hir else "a.goose"
             (Path(folder) / name).write_text((leading.HEAD if hir else "") + text)
@@ -835,7 +877,7 @@ def main():
         return f"expected: {code} {out}{message}\n     got: {got}"
 
     def whole(text):
-        return runs.HEAD + (text if text.startswith(("fn ", "declare ", "mir ")) else f"fn main() {{ {text} }}") + runs.OTHERS
+        return runs.module(text)
 
     def false(text):
         """What has false roots. There is nothing wrong with where it leads."""
