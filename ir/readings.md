@@ -1091,7 +1091,8 @@ have a `goose_exit` of its own.
 > first variant. That goes for a `uN in? a` as well, though its null is the highest value and not 0
 > ([§3.11](../docs/goose_spec.md#311-index-and-bound-types)). A struct or a `T[k]` has zero in each
 > field or element. The frame of another coroutine stands at its start, with zero in each parameter.
-> Defaults that are declared do not count.
+> An optional index is null there too, in a field, an element or a parameter. Defaults that are
+> declared do not count.
 >
 > If zero is no value of the type that is yielded, because it would be a null in a reference that is
 > not optional, or a 0 in an index type whose array can be empty, it is an error to `resume` the

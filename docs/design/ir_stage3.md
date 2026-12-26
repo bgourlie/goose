@@ -4,7 +4,10 @@ The plan for the stage after [stage 2](ir_stage2.md), in [the order of work](ir.
 which steps the work goes, what each has to show, and when to stop. Each step still gets a short plan of its own
 before it is built. If one finds that this plan has to change, it is changed here in the same commit.
 
-**Where it is:** planned. Nothing of it is built.
+**Where it is:** planned. Nothing of it is built. On 2026-12-26 it was gone over again, after Goose got the
+optional index type `uN in? a` and a BCE that proves much more. Four studies tried out what that changes, a
+fifth tried to refute them, and Astra judged by itself first and then together with them. The steps, their
+order and the stop after step 9 stayed. What was added stands where it belongs.
 
 ## 1. What it is for
 
@@ -48,28 +51,48 @@ programs either. So the mix of two generators has not covered up a mistake of ou
 | Mean of the programs in `bench/` | without BCE | without inlining | without both |
 |---|---:|---:|---:|
 | clang `-O2` | 1.03 | 1.04 | 1.23 |
-| TinyCC | 1.13 | 1.14 | 1.28 |
+| gcc `-O2` | 1.23 | 1.04 | 1.34 |
+| TinyCC | 1.14 | 1.12 | 1.30 |
 
 With clang, 34 of 36 programs are at 1.45 or less without both. `blur` and its variant `blur_assert` are at
-13.4: then clang no longer makes vectors of their loop. Any one of three things brings them back: BCE, inlining,
-or reading the base and the length of each array once before the loop. The last alone takes `blur` from 4,435 to
-381 million instructions, with every check still there. Today's `goose` has 330. With TinyCC the worst is
-`blur`, too, at 1.89. So an independent backend can do without the optimizer for a while.
+13.4: then clang no longer makes vectors of their loop. Any one of three things brings them back: BCE,
+inlining, or reading the base and the length of each array once before the loop. The last alone takes `blur`
+from 4,435 to 381 million instructions, with every check still there. Today's `goose` has 330. With TinyCC the
+worst is `blur`, too, at 1.89. So with clang and TinyCC an independent backend can do without the optimizer for
+a while.
+
+gcc is what `goose build` takes on Linux, where `cc` is gcc. There it is different since f7d58923: BCE now also
+finds out which loops have **independent iterations**, and the C says so with `GCC ivdep`. (MSVC is told as
+well, clang and TinyCC are not.) Without BCE, `blur`, `blur_assert`, `blur_rows` and the `matmul` of `plb2`
+take 4 to 9 times the instructions, and no other program more than 1.34 times. `blur` in million instructions,
+with gcc:
+
+| Today's `goose` | without the pragma | C from the IR | base and length once | no checks | both | both, and the pragma |
+|---:|---:|---:|---:|---:|---:|---:|
+| 354 | 1,613 | 3,698 | 3,497 | 1,822 | 1,621 | 362 |
+
+The last four were changed by hand in the C from the IR. So gcc needs three things at once, where clang needs
+one of three. `-O3` does not help: with its checks, the C from the IR stays at 3,698 there. The two rows that
+are not clang's, this table, and the counts below are from f7d58923. All else in this section is from
+6a4acbf2, and clang's row is the same on both.
 
 **How far it is.** Each row adds something to all the rows above it. The table counts the functions that need
 nothing more then, and the programs in which that is so of every function. It only looks at the types and
 builtins that a function names, so the real numbers can be lower, but not higher. Real programs are those in
 `samples/` and `bench/goose`:
 
-| With | Functions of 7,888 | Programs of 1,131 | Real ones of 67 |
+| With | Functions of 8,027 | Programs of 1,140 | Real ones of 67 |
 |---|---:|---:|---:|
-| what there is | 2,489 | 126 | 4 |
-| globals | 2,754 | 155 | 4 |
-| C functions | 2,815 | 162 | 4 |
-| structs of a fixed size | 3,813 | 245 | 8 |
-| floats, text, parallel loops taken as plain ones, four helpers | 4,925 | 367 | 12 |
-| `T[..k]`, `T[]`, structs and enums of any size, optionals, links, varints | 7,287 | 800 | 35 |
-| all but coroutines, threads and pools | 7,640 | 990 | 62 |
+| what there is | 2,520 | 126 | 4 |
+| globals | 2,791 | 155 | 4 |
+| C functions | 2,852 | 162 | 4 |
+| structs of a fixed size | 3,748 | 245 | 8 |
+| floats, text, parallel loops taken as plain ones, four helpers | 4,825 | 366 | 12 |
+| `T[..k]`, `T[]`, structs and enums of any size, optionals, links, varints | 7,206 | 800 | 35 |
+| all but coroutines, threads and pools | 7,778 | 998 | 62 |
+
+Index types are in 281 functions, 183 of them in the compiler that is written in Goose, and the optional ones
+only in tests. So they need not come early for the sake of programs.
 
 **Real programs need data of variable size**: 38 of the 67 name some. All data of a fixed size, with enums,
 optionals, index types and `T[..k]`, gets to 16. So how data of variable size is built cannot be left for the
@@ -83,8 +106,10 @@ Some words that are used from here on:
   the start of a pool.
 * An **open end** is the array that a struct ends in, if that can grow.
 * A **region** is a block of HIR in which one thing is built. `build init @x as $x { … }` is one.
-* A **claim** is something that an operation says and nobody has proved, as that an index is below the length.
-  The interpreter checks each claim when it runs.
+* A **claim** is something that the text says and the C does not check, as that an index is below the length.
+  It may have been proved or not. The interpreter checks each claim when it runs. A type can make a claim too:
+  a `u32 in nodes` is an index below the length that `nodes` has when the value is made, or any later one. It
+  says nothing about a length that was read before.
 * **By hand** means written as HIR, and not translated from Goose.
 * A **lane** is one of several iterations of a loop that a processor does at once.
 
@@ -96,7 +121,7 @@ true of today's few types:
 |---|---|---|---|
 | 1 | What is built is a whole array: a variable, or a result inside a `return`. | A call that is replaced by the function's body: there is no `return` any more, so the array is built elsewhere and copied. A field, or one element, of variable size. | 6 to 9 |
 | 2 | What was built can be moved to where it belongs. | A link in it that leads to something else, which stays where it is. | 7, 8 |
-| 3 | Every type has at most one other type inside, which was declared before it. What grows is built, all else is a value. | `struct Tree { v: i64, kids: const Tree[:] }`. A struct with a link, which has a fixed size and may not be copied. | 4, 8 |
+| 3 | Every type has at most one other type inside, which was declared before it. What grows is built, all else is a value. | `struct Tree { v: i64, kids: const Tree[:] }`. `var links: (u32 in? links)[>..]`, where the way back goes through a global. A struct with a link, which has a fixed size and may not be copied. | 4, 8 |
 | 4 | An array is the elements that it has now, and their number. | A `T[..k]` that got shorter: a link may still lead to an element that was taken away, and that has to be there ([a test](../../test/storage/relative_limited_prefix_kept.goose)). | 8 |
 | 5 | The type says how something lies in memory. | A struct with an open end lies in one way as a variable, and in another as the last field of a struct with a string ([a test](../../test/codegen/variable_prefix_frame_tail.goose)). | 4, 8 |
 | 6 | Each pass has its own list of what operations do, and an operation that is missing there does nothing. | Any new operation. With one that was added on trial, `leads.h` said that its reference leads nowhere. Neither the C++ compiler nor the verifier complained. | 2 |
@@ -104,6 +129,8 @@ true of today's few types:
 | 8 | An array of a fixed size is a value. Where it lies, who may write it and when it is copied, `c.h` finds out while it prints. | Structs make that the common case, inlining removes the calls that its rules look at, and machine code has no C compiler that takes out a copy. | 9, 10 |
 | 9 | A function is entered at its start, and what is computed is there until its block ends. | `yield`. | 13 |
 | 10 | The base, the length and the top of an array are read from memory at each operation. | A loop that has them in variables, as today's generator does. `c.h` has one such case in the printer, where nothing can check it. | 14 |
+| 11 | A type says nothing about which storage there is, and zero is its default. | `N&<u32 in pool>` and `u32 in nodes` name a global. The null of a `u32 in? nodes` is the highest value, while 0 can be an index. A `u32 in nodes` has no default. | 4, 6 |
+| 12 | What is known about a program is worked out where it is used. | A check that is proved, or independent iterations: found in HIR, used by a pass on MIR and in the C, and wrong as soon as a rewrite takes away what it rests on. | 9, 14 |
 
 And one rule was too strict: *finding a place reads no memory*. A field behind a string can only be found by
 reading the string's length. What holds is that finding a place reads **nothing that can change while the place
@@ -138,12 +165,19 @@ and the runtime stay shared. Two kinds of errors come from today's optimizer, BC
   `par_for_large` in their names, and `simd_for_large_reduction_helper`) are listed as a difference. When
   threads come, such values should lie somewhere else in a worker, so that the rule can stay.
 
+A third kind stands in the C itself, as an `#error`: the stack of an array that a `u32 in? a` names must not
+have room for so many elements that the null becomes an index. That comes with index types in stage 4, for
+every such type in the program, used or not. Borrowed as well are the reports and switches that take what they
+say from BCE and from today's generator: `goose check --claims`, `--bce-lines` and `--reverse-independent`.
+They go when those go, unless the IR has something in their place by then.
+
 **3. A struct of a fixed size is a value in HIR** if its type has no link that counts from its own place
-(decision 4), as an array of a fixed size is, with one operation that makes it from its fields. In a variable, a
-field is a step of a place, and is read and written there. Goose needs that: in `p = P { p.y, if c { return; }
-else { 6 } }` all fields are computed before `p` changes, and an exit leaves the old `p`. That a part of a value
-can be taken out without storage is for passes only: the translation does not make it. A conversion that can
-abort is an operation of its own, before the next field is computed.
+(decision 4), as an array of a fixed size is, with one operation that makes it from its fields. That operation
+gets every field, also those that the program left out: nobody behind the translation fills in a default. In a
+variable, a field is a step of a place, and is read and written there. Goose needs that: in
+`p = P { p.y, if c { return; } else { 6 } }` all fields are computed before `p` changes, and an exit leaves the
+old `p`. That a part of a value can be taken out without storage is for passes only: the translation does not
+make it. A conversion that can abort is an operation of its own, before the next field is computed.
 
 **4. What a type is asked, is asked by name.** Today the code asks one thing about a type: is it a `T[>..]`?
 That test, in about a hundred lines, stands for several questions, which have different answers once there are
@@ -155,15 +189,23 @@ structs:
   can be copied, but a link to itself needs to know where it lies.
 * Does it have an open end? For an enum, that depends on the variant that is there.
 * What are its elements?
+* What is its default, and is that all zero bytes? What a coroutine gives at its end is another question
+  ([reading 35](../../ir/readings.md#35-what-resume-gives-at-the-end)).
+* Are its elements bytes, so that an array of them is text? A `u8 in a` is not.
+* Which global does it name, and what does it claim of its values?
+
+An integer type can name a global array, and which one is part of which type it is. There is one form for
+`uN in a`, `uN in? a` and `uN upto a`, and for the pool of an `N&<uN in pool>`.
 
 One question cannot be answered by the type: **is what was built still right when it is moved?** Elements that
 link only to each other can be moved together. If one links to something that stays behind, its link has to be
 written for the new place from the start. [result_construction.md](result_construction.md) has these
 distinctions for today's compiler, and HIR takes them over.
 
-**5. Structs and enums are declared by name, and filled after all names are there.** So a type can lead to
-itself. No walk through a type follows a chain any more. The type of a slice or a reference says whether it may
-be written through. HIR drops that today.
+**5. Structs and enums are declared by name, and filled after all names are there**, those of the globals too.
+So a type can lead to itself, also through a global whose own type names it. No walk through a type follows a
+chain any more. The type of a slice or a reference says whether it may be written through. HIR drops that
+today.
 
 **6. Sizes and offsets are worked out in one header**, for the interpreter, for MIR and for whoever prints. It
 is asked about a type *where it lies*: as a variable, as an element, as the last field of something. From step 5
@@ -183,17 +225,30 @@ says so. [Section 5](#5-destinations) has the rules for all of them.
 lists. For each operand: is it read, written, made longer or shorter? Does that happen to the reference itself,
 or to what it leads to? Can the program notice which address it has? Is a reference to it kept somewhere? For
 the operation: where does its result lead, and can it abort, leave, suspend, print, wait or never end? An
-operation without an entry does not compile. For a call, one function reads it off what is called, after each pass anew. Some
-functions are only right because of what another one does: a caller may lend an array only if the called
-function never writes to it. Each such fact stands in the text of the module, and the verifier or the
-interpreter checks it. What is known of arguments and their lengths when a function begins is one, too.
+operation without an entry does not compile. Two more columns are easily forgotten. *Is it only right behind
+something else?* A load whose index is claimed, a `pop`, a `mod` without its check: none of them can abort, but
+each may only run where it would have run before, so no pass moves it in front of the test that it rests on.
+(Today's compiler did that once, with `x && nodes[x] > 0`.) Neither column follows from the other: a `div` rests
+on its check, and can still abort, with the smallest `i64` and -1. *May it be left out, or made one with an equal
+one?* For a `pure` C function [§7.10](../goose_spec.md#710-extern-fn) allows it: a call whose result nobody
+uses may go, and two equal ones with no write between them may become one. That does not follow from the other
+columns, since such a function may never end. Its arguments are still evaluated, and it still reads what it is
+handed.
 
-**9. Globals belong to the module**, along with constant data, a function that fills them in order, and the list
-of what can be entered from outside. The module declares them, and each running instance of the program has its
-own, as a thread does. A thread's begin as copies of those of the instance that starts it, so starting one reads
-them. A function names those that it or its callees touch, and those that the references it follows can lead to.
-That is worked out from what its operations do, and not from the names in the source: `x as Id` with `type Id =
-u32 in tab` reads `tab.len`.
+For a call, one function reads it off what is called, after each pass anew. It says it with the names that
+`leads.h` has: which parameter or storage, and how many steps away. A callee that is handed a reference to a
+slice reaches what the slice shows, and that is two steps. For a C function it is read off the declaration, and
+nothing checks it. Some functions are only right because of what another one does: a caller may lend an array
+only if the called function never writes to it. Each such fact stands in the text of the module, and the
+verifier or the interpreter checks it. What is known of arguments and their lengths when a function begins is
+one, too.
+
+**9. Globals belong to the module**, along with constant data, a function that fills them in order, and the
+list of what can be entered from outside. The module declares them, and each running instance of the program
+has its own, as a thread does. A thread's begin as copies of those of the instance that starts it, so starting
+one reads them. A function names those that it or its callees touch, and those that the references it follows
+can lead to. That is worked out from what its operations do, and not from the names in the source: `x as Id`
+with `type Id = u32 in tab` reads `tab.len`. A type that only names an array is no use of it.
 
 **10. Large values have a place in MIR, and each copy says why it is there**: the program asks for it, a
 parameter has to be a variable of its own, the layout changes, an exit needs it, others could see what is being
@@ -349,8 +404,9 @@ and in a simulation with random values. One scheme was right in all of it, and s
   grows is different: the array is empty when it begins, and is built in its place. But if its elements can be
   linked to, a link may still read a removed one after an exit, so the same holds for the slots.
 
-The last point goes further than the spec allows today
-([reading 16](../../ir/readings.md#16-the-old-value-stays-until-the-new-one-is-complete)). It is decided in one place of the lowering, so another answer would cost little.
+The last point goes further than the spec allows today ([reading
+16](../../ir/readings.md#16-the-old-value-stays-until-the-new-one-is-complete)). It is decided in one place of
+the lowering, so another answer would cost little.
 
 Today's generator lets values wait as well, but writes their links for the place where they wait:
 
@@ -375,29 +431,31 @@ function that these call. For `stop` above it would be wrong, since the `defer` 
 ## 6. Steps
 
 Each is one commit if nothing else is said: a short plan, Astra's review of it, the build, reviews by Astra and
-by fresh reviewers, commit and push. Sizes are guesses, without tests. They sum up to about 5,200 lines for part
-one, and 1,750 for part two. Stage 2 took about 5,000 lines, and nearly twice as many of tests.
+by fresh reviewers, commit and push. Sizes are guesses, without tests. They sum up to about 5,400 lines for
+part one, and 1,800 for part two. Stage 2 took about 5,000 lines, and nearly twice as many of tests.
 
 ### Part one: can the IR say it?
 
 **1. C from the IR alone.** *About 500 lines.*
-`goose-ir c`, from the two stand-ins that were tried. What a signature needs is worked out from the module, in a
-pass of its own that machine code could use too: a data stack and how many, which result is the C function's
+`goose-ir c`, from the two stand-ins that were tried. What a signature needs is worked out from the module, in
+a pass of its own that machine code could use too: a data stack and how many, which result is the C function's
 own, what goes by pointer and whether that is written, which functions a `return … from` passes through, and
 later where a result will lie, if it has links. `c.h` asks for names and types through one interface that both
 ways implement, and does not ask the tree. The corrections of a stack's top go into the mixed way only. A copy
-that the program does not ask for is marked in the text, and so is a `checkfree` function. For a program from
-source, the old passes run after HIR is made, and what they refuse is refused (decision 2). The C says itself
-whether it is a debug build. Each function gives its text and a list of what it needs: types, texts, positions.
-`export` is refused until step 3, as it would now be dropped without a word. Two corrections come first, each a
-commit of its own. Neither MIR nor the C looks whether a large array without a value fits on its stack
-([reading 25](../../ir/readings.md#25-taking-room-without-writing-to-it)). And a `for` over a `T[k]` can fail
-after its last iteration ([reading 26](../../ir/readings.md#26-what-a-for-walks)).
+that the program does not ask for is marked in the text, and so is a `checkfree` function. What it says about
+those counts only the checks that `checkfree` is about, of an index, a slice and a conversion to an index or
+bound type, and no `assert`, `pop` or division. For a program from source, the old passes run after HIR is
+made, and what they refuse is refused (decision 2). The C says itself whether it is a debug build. Each
+function gives its text and a list of what it needs: types, texts, positions. `export` is refused until step 3,
+as it would now be dropped without a word. Two corrections come first, each a commit of its own. Neither MIR
+nor the C looks whether a large array without a value fits on its stack ([reading
+25](../../ir/readings.md#25-taking-room-without-writing-to-it)). And a `for` over a `T[k]` can fail after its
+last iteration ([reading 26](../../ir/readings.md#26-what-a-for-walks)).
 *Those are done when* an array that just fits is taken, and one that does not, one behind others that are there
-already, and several small ones that pass the gap together fail properly in both builds, with a stack that is no
-whole number of pages; and when a loop that puts an empty slice in the place of the outer one in its last iteration
-ends well over a row that is a `T[k]`, and fails over one that is a `T[:]`, and over a `T[..k]` once that is
-there.
+already, and several small ones that pass the gap together fail properly in both builds, with a stack that is
+no whole number of pages; and when a loop that puts an empty slice in the place of the outer one in its last
+iteration ends well over a row that is a `T[k]`, and fails over one that is a `T[:]`, and over a `T[..k]` once
+that is there.
 *Done when* all programs that HIR covers as a whole are printed from their HIR as text, for release and for
 debug, or refused with a reason that is on a list, and do the same as in the interpreter. One that was printed
 before and no longer is, is a failure. The C of the mixed way stays the same to the byte from
@@ -407,27 +465,51 @@ the two corrections on.
 Decision 8, for the operations that there are. The eight lists of today ask the table.
 *Done when* the C is the same to the byte, and the interpreter, which sees what an operation really does, finds
 each entry that was made to say too little. One that says too much is found by the pass that asks for it, or is
-on a list. A column that nothing can see or ask yet is added by the step that needs it.
+on a list. A load that a pass moved in front of the test that its claim rests on is one of the planted
+mistakes: the interpreter finds it as a wrong claim. That the table was wrong about it, only a pass that moves
+something can show, which is step 14. A column that nothing can see or ask yet is added by the step that needs
+it.
 
 **3. What belongs to the program.** *About 400 lines.*
 Globals, constants with data, the function that fills them, exported functions, and C functions that take and
-give numbers. In C, a global is reached by its name and is no argument.
+give numbers, also `extern pure fn` (decision 8). If such a pure function gives something, its declaration in C
+says that it is pure (`GS_PURE`), also when the HIR was read back from text. In C, a global is reached by its
+name and is no argument. The function that fills the globals also writes the default of each that has no value,
+and no printer relies on C's zeros. A function without a body has no exit of its own, so what comes after a
+call of it looks unreachable to `assigned.h` and `leads.h`, and an unassigned variable that is read there goes
+unnoticed (tried). Today the command refuses such modules before it asks them. Both need a way out for C
+functions first, which is another thing than a function of the program that HIR does not cover.
 *Done when* a global that is set in a function that C calls, one that grows, one that is changed by a `defer`
 after `return g`, and an exit in the filling function do what the spec says, and a C program can start Goose,
 call an export twice, end it and start it again. The list of a function's globals has one that is only written
-by a callee, and one that is only written through a reference. If one is left out on purpose, that is found.
+by a callee, and one that is only written through a reference. If one is left out on purpose, that is found. So
+are, in a module that is written by hand, a filling function that reads a later global, one that only reads its
+length, an unassigned variable that is read behind a call of a C function, and what a reference leads to there.
 *It answers* whether this list is enough for passes that look at one function by itself.
 
-**4. Types with parts.** *About 900 lines, in three commits.*
+**4. Types with parts.** *About 1,000 lines, in three commits.*
 First the table of declarations, the questions of decision 4, `const` slices and the header for sizes, still
-without assertions, with all C the same to the byte. Then structs of a fixed size in HIR, with the verifier, the
+without assertions, with all C the same to the byte. An integer type that names a global array comes with it,
+but only by hand: in the text, the verifier and the interpreter, about 55 lines that exist as a trial. It is
+the smallest type that leads to itself through a global and claims something, and its default is not zero: a
+`u32 in? a` has null, and `u32 in a` and `u32 upto a` have none. The verifier takes a constant of such a type if
+it is null, where that is allowed, or in range of a `T[k]`, where `upto` takes the length as well. For
+all else the interpreter looks at the length. Translating such types from Goose, C for them, and the
+conversions with their messages come in stage 4. Then structs of a fixed size in HIR, with the verifier, the
 interpreter, the translation and random programs. Then references and slices in fields, with the roots that the
-checker has. For one that is read out of a field, `leads.h` says "anything of this type". An enum and an
-optional reference only by hand, for one question: to read what a variant holds, an operation claims which one
-is there, and to follow a reference that may be null, that it is not.
-*Done when* `Tree` above and a list that leads to itself, written by hand, pass through everything that walks
-types, structs do in the interpreter what they do with `goose`, and the interpreter finds a wrong claim about a
-variant that a call has changed meanwhile, and one about null.
+checker has. For one that is read out of a field, `leads.h` says "anything of this type". Here a position gets
+its column, and a chain: the default of a field is written in one place and runs in another, so an operation
+knows both, as if it had been called from there, and for each link the function it is in. A passed block has
+the same chain. It stands in the text and is read back. An enum and an optional reference only by hand, for one
+question: to read what a variant holds, an operation claims which one is there, and to follow a reference that
+may be null, that it is not.
+*Done when* `Tree` and `links` above and a list that leads to itself, written by hand, pass through everything
+that walks types, structs do in the interpreter what they do with `goose`, and the interpreter finds a wrong
+claim about a variant that a call has changed meanwhile, and one about null. The null of a `u32 in? a` comes
+from the function that gives defaults, which has none for the other two, and a planted 0 there is found. An
+array of `u8 in a` does not print as text. The default of a field in a library that fails names the line of the
+program that made the struct ([§9.3](../goose_spec.md#93-what-the-runtime-still-checks)), and the function that
+runs a passed block is told from the one that it is written in.
 
 **5. Structs in C, simply.** *About 250 lines.*
 By value, and by pointer over 256 bytes as today, with a copy wherever one might be needed. Structs with links
@@ -442,6 +524,13 @@ They come in the text, the verifier and the interpreter, and only by hand. `buil
 owns its results stay as they are written, and go through rules 1, 2, 3 and 5. A `move` in one goes on meaning
 only "by its name", and `named.h` decides whether the array can lie there. In a `build part`, a `move` is a
 promise, and rule 4 holds. So the translation and all passes stay as well, and the C is the same to the byte.
+
+Whether a limited array is full is an operation of its own, `check.capacity`, since [reading
+19](../../ir/readings.md#19-when-a-full-array-notices-that-it-is-full) puts it before the argument in one case
+and behind it in another. And `leads.h` has to stop forgetting: today it drops what an array held when that is
+emptied or written as a whole. In a `T[..k]` or a `T[..]`, and wherever a link can lead, a reference may still
+read a removed element ([§5.3](../goose_spec.md#53-limited-arrays-k--)), also if the array is part of something
+larger that is assigned to. A `push` that uses such a slot again writes an element, and the table says so.
 *Done when* the programs of the trial pass, what is wrong is refused, and random programs do what the evaluator
 says. Among those by hand are [named_result_sibling_read](../../test/codegen/named_result_sibling_read.goose),
 `above` in [exits.goose](../../ir/test/programs/exits.goose), and `fill` from section 5, each with its calls and
@@ -480,6 +569,10 @@ that never mixes.
   again after inlining,
 * an exit's value for the last slot of a `T[..k]`, where there is no room behind it, and one for an array in
   which a link leads to an element that was removed,
+* the core of `through_slot` in [bce_call_growth](../../test/optimizer/bce_call_growth.goose), where one
+  reference to a slot stays, and the reference that is read through it is another one once the slot is used again:
+  the new one if the new element is finished, and the old one if an exit abandons it. What was read before that
+  does not change,
 * the core of four tests, each as HIR by hand:
   [variable_prefix_frame_tail](../../test/codegen/variable_prefix_frame_tail.goose) (a struct with an open end
   inside one with a string),
@@ -494,10 +587,16 @@ Today's compiler is right in the four tests and wrong in most of the others. Tha
 a condition of stage 4, since they use much more of the language.
 *It answers* whether what is left of the language is only more of the same.
 
-**9. Inlining.** *About 400 lines.*
+**9. Inlining.** *About 450 lines.*
 The first pass that changes HIR. It takes any function that is in no cycle of calls, also one that is called
-several times. A switch says which, by name. Which ones are worth it is not decided here. An operation knows
-from now on where it was written and through which calls it came.
+several times. A switch says which, by name. Which ones are worth it is not decided here. The chain of step 4
+gets a link for each call that was removed.
+
+What is known when a function begins, and that a check is proved, are claims that a removed call must not
+break. Both come here, by hand: a function that begins with `n <= a.len` and has a check marked that rests on
+it. Only the interpreter reads such a mark, and still looks at what the check asks. A mark in a file is no
+proof ([readings](../../ir/readings.md)), so the C keeps the check. The interpreter looks at the fact where the
+function begins, after all arguments are evaluated. The array's length may have changed since `n` was computed.
 
 Of 838 functions with HIR that are called once, 20 give an array that grows. These decide whether step 6 was
 right. Of the others some of each kind are taken: with early returns (230), in the library (45), with several
@@ -518,13 +617,14 @@ it writes one, and writes a `copy` where the answer is no.
 *Done when* each program that was chosen beforehand *is* inlined, has its aborts at the position they had, and
 has no copy more than before, but for arguments that were lent before and are copied now. Those are put on a
 list, from what `c.h` says it lends. Among the programs are a link from step 8, `return d, d[0]`, and `fill`
-from section 5.
+from section 5. A wrong `n <= a.len` is found before inlining and after it, and so is a wrong mark
+at a check where the fact at the beginning is true: if the pass lost the marks, the first alone would not show it.
 *It answers* whether HIR can be rewritten, and whether step 6 was right.
 
 **Then the work stops, for a look at the whole.** This is what there is by then:
 
 * A command that prints a whole C program without today's generator, for numbers, arrays, globals, simple C
-  functions and structs of a fixed size. That is at most 245 of the 1,131 programs, and 8 of the 67 real ones.
+  functions and structs of a fixed size. That is at most 245 of the 1,140 programs, and 8 of the 67 real ones.
   Floats, text, enums and optionals are missing. Data of variable size works only in programs written as HIR.
 * `goose` is unchanged, and nothing is faster.
 
@@ -534,11 +634,13 @@ And these are the questions. When a call is removed:
 * Does the result still belong to the same storage?
 * Does an interrupted construction leave the same behind?
 * Can nobody else tell?
+* Is what was claimed still true, and does a failure still name the right place and function?
 
-If the answer is yes each time, section 5 holds, and with it the way in which the rest of the language is built.
-The owner decides then how to go on. Questions 8 to 10 of [section 3](#3-what-could-go-wrong-late) are still
-open, and part two is about them. If one answer is no, nothing is added before section 5 has been designed
-again.
+If the answer to the first four is yes, section 5 holds, and with it the way in which the rest of the language
+is built. The owner decides then how to go on. Questions 8 to 10 and 12 of [section
+3](#3-what-could-go-wrong-late) are still open, and part two is about them. If one of the first four answers is
+no, nothing is added before section 5 has been designed again. If only the last one is, that goes for claims
+and positions, and section 5 stays.
 
 ### Part two: does it hold when code is changed?
 
@@ -565,48 +667,73 @@ same with it and without it. The speed is measured.
 **12. What is cheap by then.** *About 500 lines, 213 of which exist as a trial.*
 Floats, `str` and `format` into an array that grows, C functions with slices and text, four helpers like
 `chunk`, and `par for` and `simd for` as plain loops, which the spec allows but for reductions of floats. HIR
-keeps that such a loop was marked, and what it reduces. That is a claim. The interpreter also runs the loop
-backwards, with integers, where the result has to be the same if nothing aborts. A pass that cannot keep the
-claim takes the mark away. None of it decides anything. But every step is judged by running programs: 367 can be
+keeps that such a loop was marked, and what it reduces. That is a claim. The interpreter checks it: for each
+cell it notes which iteration wrote or read it, and one that writes what another touches is a mistake, unless
+the loop reduces there or the storage began in the same iteration (tried, 43 lines). Running the loop
+backwards, with integers, is a second test, where nothing aborts. By itself it is a weak one: a loop that adds
+into one shared cell gives the same both ways. A marked loop stays a `count` or a `for`, since a counter of our
+own would be shared. A pass that cannot keep the claim takes the mark away. Pure C functions that take slices
+come here as well. None of it decides anything. But every step is judged by running programs: 366 can be
 covered as a whole then, and 126 are now. So single ones of these can come earlier, if a step gets better tests
 by it.
 *Done when* the programs that this adds are on the list of those that are covered, and do the same as in the
 interpreter.
 
 **13. Leaving a function and coming back.** *About 300 lines, and an experiment that is thrown away.*
-`suspend` as an operation in the verifier, the interpreter and C, with a frame that is written by hand, and then
-the simplest coroutine from the checked tree, whose frame is a struct. What it keeps and the numbers of its
-`yield`s come from that tree, before any pass
-([reading 36](../../ir/readings.md#36-the-frame-of-a-coroutine-is-fixed-before-optimizing)).
-[ir.md, 5.2](ir.md#52-coroutines) has the rule: nothing lives across it but what the frame keeps. The studies found where it says too little: a `count` or
-`for` keeps a counter that is no value. Today's verifier lets it through, and the program never ends at `-O2`.
-Nor may anything lent live across it, a region that is open, or a top that is not in memory.
+`suspend` as an operation in the verifier, the interpreter and C, with a frame that is written by hand, and
+then the simplest coroutine from the checked tree, whose frame is a struct. What it keeps and the numbers of
+its `yield`s come from that tree, before any pass ([reading
+36](../../ir/readings.md#36-the-frame-of-a-coroutine-is-fixed-before-optimizing)). [ir.md,
+5.2](ir.md#52-coroutines) has the rule: nothing lives across it but what the frame keeps. The studies found
+where it says too little: a `count` or `for` keeps a counter that is no value. Today's verifier lets it
+through, and the program never ends at `-O2`. Nor may anything lent live across it, a region that is open, or a
+top that is not in memory.
 *Done when* a frame is copied halfway, and both go on with different inputs, a copy that is made while the body
 runs is what [reading 40](../../ir/readings.md#40-a-copy-of-a-coroutine-that-is-running) says, and a pass that
 removes an earlier `suspend` changes no byte of a frame.
 
+A local in a frame has no contents before its first store, though its bytes are zero.
+
 The experiment is one loop of a `simd for` in lanes, only in the interpreter: with a `while` that ends at
 different times in different lanes, an access that would be out of bounds in a lane that is switched off, and a
-last group that is not full. Lanes are the only thing found that might want another form of MIR.
+last group that is not full. The loop `lanes` in
+[spmd_index_type_optional](../../test/codegen/spmd_index_type_optional.goose) has the last two, and no check in
+front of its access, since the type promises the index. In a lane that is off, neither the claim nor the access
+counts. The `while` has to be added. Lanes are the only thing found that might want another form of MIR.
 
-**14. An array's base, length and top in variables.** *About 300 lines.*
+**14. An array's base, length and top in variables.** *About 350 lines.*
 A pass on MIR, with a region that says for one array that these three are in variables meanwhile, the top only
 if the loop pushes. First loops that only read and write elements, as in `blur`. Then loops that push: 265 of
 310 need nothing to be known about other arrays. Then one that does, `for i in src.len { dst.push(src[i]); }`.
 It shows how what `leads.h` finds in HIR gets to a pass on MIR ([question 7](ir.md#15-open-questions)). While
 the region is open, the interpreter puts wrong values into memory on purpose, so that whoever still looks there
-is found. `c.h` loses its own case.
-*Done when* `blur` has its vectors back without inlining and with all its checks, and a planted look at the old
-base, length or top is found, also through a call, another name of the array, a reference that leads to another
-array since, and an exit.
-*It answers* whether MIR can take a decision about speed that is checked and can be switched off. If not, `push`
-has to be taken apart after all.
+is found. `c.h` loses its own case. A pure C function counts as a reader of all three. And a write to a slot
+that holds a reference or a slice ends what was known through it: after a `clear` and a `push`, what
+is read through an old reference to the slot is another array, of another length.
+
+With gcc this alone brings no vectors back (section 2). So `blur` is written a second time, by hand, with its
+checks marked as proved and its loop as independent, and both facts have to get from HIR to the C. No pass
+finds them in this stage, so a switch, which is only there for this, says that the marks are to be believed.
+That the iterations are independent is another fact than that the program marked the loop: in a marked loop the
+failure of any iteration may be the one that is reported, in any other the first one counts. And it has to hold
+for the loop as it is in the end. The top of a stack, a variable or a copy that lowering adds can be shared by
+all iterations, and then the fact goes. (`ivdep` speaks of all the memory that the C loop touches.)
+*Done when* `blur` has its vectors back with clang `-O2`, without inlining and with all its checks. With gcc
+`-O2` it has them in the second version, while the interpreter still checks both facts. `-O2` is what `goose`
+uses, and at `-O3` clang would find them without this step. A planted look at the old base, length or top is
+found, also through a call, another name of the array, a reference that leads to another array since, and an
+exit. So is a load that is moved in front of the test that its claim rests on, and a loop that is still marked
+as independent though lowering has put something shared into it.
+*It answers* whether MIR can take a decision about speed that is checked and can be switched off, and how a
+fact from HIR gets there. If not, `push` has to be taken apart after all.
 
 **15. Look at it again.**
-The table of section 2 with what is really covered. The speed of C from the IR alone against `goose`. What this
-has cost, and what merging master has cost. The owner decides whether `goose` gets a switch for C from the IR.
-For ten functions, a reviewer writes down what someone who makes machine code from their MIR would still have to
-ask, and whom. Then the plan of the next stage.
+The table of section 2 with what is really covered. The speed of C from the IR alone against `goose`, for
+clang, gcc and TinyCC each by itself. (Of the C that mixes, with clang 1.05 times the time and with gcc 1.10,
+without `blur` and its like and `matmul`, and 1.20 and 1.31 with them.) What this has cost, and what merging
+master has cost. The owner decides whether `goose` gets a switch for C from the IR. For ten functions, a
+reviewer writes down what someone who makes machine code from their MIR would still have to ask, and whom. Then
+the plan of the next stage.
 
 ## 7. How each step is tested
 
@@ -628,6 +755,9 @@ As in [stage 2](ir_stage2.md#7-how-each-step-is-tested), with these changes:
 * **Each new rule of the verifier has a program written by hand that breaks it**, and a mistake planted for it.
 * **Speed is measured and is no condition**, but for `blur` in step 14. What is watched besides:
   `speed/push_bytes` (1.3 times as long as today's with clang), and small structs with TinyCC.
+* **Where a program differs from `goose`, `goose --no-bce` is asked as well**, before the mistake is looked for
+  in the IR. BCE now also removes `assert`s that it takes for proved, so a check that it removes wrongly is
+  hidden more often than before. How often a pure C function is called is not compared at all.
 * **Nothing uses the network.** Goose fetches packages by itself, for the programs in `test/ui` and
   `test/physics` and a few in `samples/`. Those are left out, and the tests run with the network cut off.
 
@@ -641,7 +771,9 @@ As in [stage 2](ir_stage2.md#7-how-each-step-is-tested), with these changes:
 * **Inlining loses something that is needed to be right**, or the pass has to be told about single constructs of
   Goose.
 * **Step 8 needs changes to what steps 4 to 7 have decided**, and not only additions.
-* **The same rule of the language is written a second time in a printer.**
+* **The same rule of the language is written a second time in a printer**, or a pass or a printer cannot tell
+  whether something that it relies on is still true. A pass that then gives up what was known and keeps the
+  check has not failed.
 * A step that takes more than twice the lines of its guess is a reason to write down why, and to look at the
   plan before the next one.
 
@@ -649,18 +781,42 @@ As in [stage 2](ir_stage2.md#7-how-each-step-is-tested), with these changes:
 
 **Stage 4: the rest of the language**, in the order in which it is wanted: enums and optionals, limited arrays
 and the other data of variable size, links in general, views of bytes, format functions, index types, threads
-and `par for` on several of them, lanes, pools, debug information. Not tried at all so far: an enum with an open
-end.
+and `par for` on several of them, lanes, pools, debug information, `root struct`s. Not tried at all so far: an
+enum with an open end.
+
+A `root struct` can have several arrays that grow, and is handed on as a whole. Each of its fields is storage
+of its own then, a `W&` is one reference for each, and HIR needs nothing new for it, as far as a study could
+tell. Index types can name such a field. All kinds of them have to be there before BCE is, since §7.14 names
+what they prove. An array that an index or bound type names never gets shorter, and the module will have to say
+so. HIR drops that today. (A pool that a relative reference names can get shorter.) Two things about them are
+easily got wrong:
+
+* A `u32 in a` proves nothing about a length that was read before the value was made. In `log[logged(weight)]`
+  ([claims_report](../../test/optimizer/claims_report.goose)) the callee pushes and gives the index of what it
+  pushed, and the check has to stay.
+* `x as (u32 upto a)` takes the length itself as well, and a failure names the length and not the number after
+  it.
 
 The last part of it is BCE on the IR. It is an optimization, but `checkfree` is part of the language, and only
 when the IR can judge that itself is the backend independent as a whole.
 [§7.14](../goose_spec.md#714-checkfree-fn-no-bounds-check-left) lists what has to be proved, and today's
 compiler proves more: `blur` is `checkfree`, and only the lengths at its calls show that it can be. So each
-`checkfree` function in `test/`, `samples/` and `bench/` that is rightly accepted today has to be accepted then. For
-others the verdict may differ. A trial on HIR as it is took away 2,083 of 4,201 checks in the tests, without
-SSA. Of 533 lines where the BCE of that time removed every bounds check, it did so in 368. One of its rules was wrong, for
-conversions from `u64`, and neither the tests nor 1,299 random programs showed that. So the random programs need
-the shapes that BCE is about first.
+`checkfree` function in `test/`, `samples/` and `bench/` that is rightly accepted today has to be accepted
+then. For others the verdict may differ. A trial on HIR as it is took away 2,104 of 4,280 bounds, slice and
+`pop` checks in the tests, without SSA. Of 543 lines where today's BCE removes every bounds and slice check, it
+does so in 371. (Both on f7d58923.) Asserts, `pop_n`, `resize` and divisors, which BCE now looks at as well,
+need nothing more of HIR.
+
+Six rules of the trial were wrong at first, and neither the tests nor 1,299 random programs showed it. One was
+about conversions from `u64`. The other five kept something for good that they had worked out with the help of
+a condition: `a % b < b` is only true where `b > 0` is. **What was found with a condition holds only where the
+condition does.** Our random programs did not have the shapes for that, and a small generator that has them
+found it once in some thousand programs. So BCE is tested with tens of thousands of them, and a wrong rule that
+is put in on purpose has to be found. `bench/bce_fuzz.py`, `bench/indep_fuzz.py` and the marks in
+[loop_indep](../../test/optimizer/loop_indep.goose) can be used as they are by then.
+
+With BCE comes the question which loops have independent iterations, which gcc and MSVC have to be told. The
+reports of `--claims` come when what they report on is there.
 
 At the end of stage 4 the IR can print C for every program. `goose` itself goes on using today's generator until
 the IR's C is fast enough ([ir.md, section 11](ir.md#11-how-to-tell-whether-it-works)).
@@ -711,7 +867,8 @@ These places say something else, and are changed together with this plan. In [ir
   for every program.
 * *Section 12*: changes have to be made in both generators until then.
 * *Section 15*: question 6 is answered for this stage by decision 2, question 8 by section 5, and question 4 by
-  decision 11 as far as anyone has seen.
+  decision 11 as far as anyone has seen. Question 7 has an answer to try, in step 14.
+* *Section 11*: the limit for speed holds for clang and for gcc, each by itself.
 * *Appendix A*: no operation gives a location, and `format` adds each piece of text by itself. So an overload
   finds all that was written before it, also of its own argument. For a target that is no `u8[>..]`, an argument
   with an overload in it has a text of its own, which is added when it is done

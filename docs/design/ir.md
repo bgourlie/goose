@@ -1183,7 +1183,7 @@ already use**. After stage 3:
 Limits for the C path, before it replaces today's generator. Too few benchmarks
 are covered to judge them before stage 4:
 
-* within about 2% of today's speed on `bench/` with an optimizing compiler, and
+* within about 2% of today's speed on `bench/` with clang and with gcc, each by itself, and
   about 5% under TinyCC, both measured directly;
 * no large increase in compile time or memory.
 
@@ -1311,7 +1311,10 @@ generation.
 7. **How do results of an analysis on HIR reach a pass on MIR?** BCE decides
    today which views to hoist, and which loops have independent iterations. The
    optimizer marks the loops that are worth restating. Those facts have to
-   survive the lowering steps, or be worked out again after them.
+   survive the lowering steps, or be worked out again after them. For independent
+   iterations that is a mark on the loop, which lowering keeps, apart from the one
+   that says the program marked it, and it goes as soon as lowering puts something
+   shared into the loop. [Stage 3, step 14](ir_stage3.md#6-steps) tries that by hand.
 8. **How does the lowering find named results?** The spec guarantees that some
    returned locals are built in the caller's destination. HIR has a `move` for
    `return a`, which says no more than that the program returns `a` by its name.
