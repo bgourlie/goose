@@ -681,7 +681,7 @@ bench/goose/words_dictionary.goose xs_next xs_mod hash#2 hash_lanes#2 hash_le64#
 ir/test/mixed/before.goose wide deep small outside
 ir/test/mixed/bringing.goose main wants search named own finds part deep deep.out twice twice.holds twice.says twice.ends both one count past goes either single beyond ends wide narrow adds adds.logs adds.keeps adds.inner adds.more takes takes.gives takes.three takes.hands takes.handed halves.leaf tidy tidy.own tidy.longer tidy.counts tidy.more
 ir/test/mixed/calls.goose main sizes four between shown below even odd down up captures captures.fourth captures.third captures.first captures.second far far.quiet far.printing far.inner far.inner.innermost unused nothing
-ir/test/mixed/control.goose main rounds searching blocks matched both both.seen swapped swapped.other once names main_g double forever
+ir/test/mixed/control.goose main rounds searching blocks matched both both.seen swapped swapped.other once names main_g double forever rows rows.first
 ir/test/mixed/copies.goose over over.ping over.pong over.twice over#2 over.ping#2 over.pong#2 over.twice#2
 ir/test/mixed/counts.goose main longer shorter lengths moved moved.kept moved.size
 ir/test/mixed/deep.goose main steps eval round walk turned

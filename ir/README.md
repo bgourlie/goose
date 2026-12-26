@@ -592,7 +592,9 @@ running, and an open `print` writes nothing.
 iteration it follows the path again and compares the index with the length it
 finds. So pushes in the body extend the loop, and a body that points `r`
 elsewhere continues it there, at the next index. To walk what `r` refers to at
-the start, load `r` and use the value.
+the start, load `r` and use the value. How long a `T[n]` is, its type says: there
+the path is not followed once more after the last iteration
+([reading 26](readings.md#26-what-a-for-walks)).
 
 The indices on a path are not evaluated again, and are not checked again
 either. So where a path has read memory, it may not go on to an element, unless
@@ -603,7 +605,8 @@ a slice, `@s[%i < %n]`. The other loops are written out:
 `r[f()]` as anywhere else, with its check: `r` is loaded, then its length, then
 `f` runs. After that comes a `loop`, which for every iteration, the first
 included, loads `r`, checks the same index against the length there, and
-compares its own count with the length of what it finds. (The loops at the end
+compares its own count with the length of what it finds. If that is a `T[n]`, it is
+a `count` from 0 to `n` that does the same in each iteration. (The loops at the end
 of [loops.hir](test/programs/loops.hir) leave out the first check, since nothing
 can happen between it and the second.)
 
@@ -1148,5 +1151,5 @@ where references may lead.
 | `return block { … }` | Each value has its `build result` in the block. But if there is another `return` in it, with a `break` in that which has a value, then it is built in a local: in there, `build result` is that other `return`'s. |
 | a result `i64[2]` of a call, where an `i64[>..]` is wanted | The value goes to a local, and is copied from there. |
 | `default<T>()` | A zero or `false`; of an array, a `count` that writes the default of its elements. |
-| `for x in a[i]` | A `for`, if it can take the path that leads there. Otherwise a `loop`, as [above](#loops). |
+| `for x in a[i]` | A `for`, if it can take the path that leads there. Otherwise a `loop`, or over a `T[n]` a `count`, as [above](#loops). |
 | a temporary | A local at the start of a `scope` around its statement. One in the condition of a `while` has its own `scope` around what computes the condition. Its `build init` stays where the value is made. If a call makes it, that is after the call's arguments. |

@@ -191,6 +191,12 @@ struct Interpreter {
 
     const Type &Ty(TypeId t) const { return m.types[t]; }
     TypeId TypeOf(const Val &v) const { return v.Immediate() ? v.type : fr->f->values[v.id].type; }
+    // Without going there.
+    TypeId TypeOf(const Place &p) const {
+        auto t = p.onvalue ? fr->f->values[p.base].type : fr->f->storage[p.base].type;
+        for (size_t i = 0; i < p.steps.size(); i++) t = Ty(t).sub;
+        return t;
+    }
     Cell *Slot(int value) { return fr->values.data() + fr->layout->at[value]; }
     int64_t Num(const Val &v) { return (int64_t)(v.Immediate() ? v.bits : Slot(v.id)->bits); }
     int64_t Num(const Operand &o) { return Num(get<Val>(o)); }
@@ -276,8 +282,9 @@ struct Interpreter {
 
     // That of a slice can be asked for even if its elements have been removed.
     int64_t Length(const Operand &o) {
-        auto v = get_if<Val>(&o);
-        return v ? Read(*v)[0].len : Elements(Find(o)).len;
+        if (auto v = get_if<Val>(&o)) return Read(*v)[0].len;
+        auto at = Find(o);
+        return Ty(at.type).kind == T_SLICE ? Read(at)->len : Elements(at).len;
     }
 
     Spot Element(const View &v, int64_t i) const { return { v.o, v.at + i * sizes[v.elem], v.elem, v.when }; }
@@ -1080,7 +1087,10 @@ struct Interpreter {
             if (sign ? at >= hi : (uint64_t)at >= (uint64_t)hi) { nactive--; return; }
             SetNum(binders[0], (uint64_t)at);
         } else if (o.kind != OP_LOOP) {
-            if (a.round >= Length(o.args[0])) { nactive--; return; }
+            // How long a T[k] is, its type says. The way there is taken before the first one, and not once more after the last.
+            auto p = get_if<Place>(&o.args[0]);
+            auto &t = Ty(p ? TypeOf(*p) : TypeOf(get<Val>(o.args[0])));
+            if (a.round >= (t.kind == T_FIXED && a.round ? t.count : Length(o.args[0]))) { nactive--; return; }
             auto e = Element(Elements(o.args[0]), a.round);
             At(e);
             Over(e);

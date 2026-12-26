@@ -334,6 +334,9 @@ WRONG = [
     ("var c = [[1, 2], [3, 4]]; var d = [[5, 6], [7, 8]]; var t = c[..]; for x in t[0] { print(x); t = d[..]; }", "1\n6\n"),
     # Or already in the first, because of the index.
     ("var c = [[1, 2], [3, 4]]; var t = c[..]; fn next() -> i64 { t = c[1..]; return 0; } for x in t[next()] { print(x); }", "3\n4\n"),
+    # Or where it is not there any more after the last one. Only a `T[k]` says how long it is without that.
+    ("let c = [1, 2]; let d = [c[..]]; var t = d[..]; for x, i in t[0] { print(x); if i == 1 { t = t[..0]; } } print(3);", "1\n2\n",
+     1, "goose runtime error: index 0 out of bounds (length 0) (a.goose:1)\n"),
     # The same by reference, where what leads to the element is not known to lead into the other array.
     ("var a = [1, 2]; var b = [3, 4]; var s = a[..]; var r .= a[0]; for &x in s { r .= x; s = b[..]; } print(r);", "",
      2, "mistake: in main, a.goose:1: store @r, %x !1: what goes into @r leads into @b, which its roots do not say\n"),

@@ -597,30 +597,18 @@ fn captures(%n: i64) -> i64 !74 {
     %v#7 = ref @many !85
     local @all: i64[2][>..]& in @many !85
     store @all, %v#7 !85
-    scope !86 {
-        local @tmp: i64 !86
-        %v#8 = load @all !86
-        %v#9 = len %v#8.* !86
-        check.bounds 0:i64, %v#9 !86
-        store @tmp, 0:i64 !86
-        loop :loop !86 {
-            %v#10 = load @all !86
-            %v#11 = len %v#10.* !86
-            check.bounds 0:i64, %v#11 !86
-            %v#12 = load @tmp !86
-            %v#13 = lt %v#12, 2:i64 !86
-            if %v#13 !86 {
-            } else {
-                break :loop !86
-            }
-            %v#14 = add %v#12, 1:i64 !86
-            store @tmp, %v#14 !86
-            %v#15 = ref %v#10.*[0:i64 < %v#11][%v#12 < 2:i64] !86
-            store %v#15.*, %v#12 !86
-        }
+    %v#8 = load @all !86
+    %v#9 = len %v#8.* !86
+    check.bounds 0:i64, %v#9 !86
+    count %i = 0:i64, 2:i64 !86 {
+        %v#10 = load @all !86
+        %v#11 = len %v#10.* !86
+        check.bounds 0:i64, %v#11 !86
+        %v#12 = ref %v#10.*[0:i64 < %v#11][%i < 2:i64] !86
+        store %v#12.*, %i !86
     }
-    %v#16 = load @total !87
-    return %v#16 !87
+    %v#13 = load @total !87
+    return %v#13 !87
 }
 
 fn leaving(%xs: i64[>..]& in #1 distinct) -> i64[>..], i64 !92 {

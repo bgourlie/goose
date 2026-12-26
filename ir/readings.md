@@ -884,15 +884,14 @@ fn main() {
 ```
 
 *Why:* "loaded again on every iteration" (§6.5), so on the first as well. Going the way once more at
-the end is no iteration, but without it, the length is not known.
+the end is no iteration, but without it, nobody knows how long the array or slice is by then.
 
 *Today:* `goose` prints 1 and 2 both times. If `s` is a reference to the array (`var s .= t;`, and
 `s .= u;` in the loop), the second loop prints 1 and 6, but still 1 and 2 with `-O0` if the index is
 a call. `goose` also loads a slice variable again that a block gives, as in `for x in { s }`, and
 with `-O2` sometimes one that a call or an `if` gives. If the loop goes over an element of a limited
 array that is a local variable, as in `for x in rows[1]`, and the body makes `rows` shorter, `goose`
-does not check the index again and goes on. The IR does it as it says here, but goes the way once
-more for a `T[k]` as well, and can fail there. That has to be changed.
+does not check the index again and goes on. The IR does it as it says here.
 
 ### 27. When `==` reads its operands
 

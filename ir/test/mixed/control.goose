@@ -94,7 +94,26 @@ fn forever(n: i64) -> i64 {
     loop { k = double(k); if k > 1000 { return k; } }
 }
 
+// Over a row of a fixed length, a `for` is over after the last element: the way there is not taken once more.
+fn rows() {
+    let rows = [[1, 2], [3, 4]];
+    var s = rows[..];
+    fn first() -> i64 { print("first"); return 0; }
+    for x, i in s[0] { print(x, " ", i); if i == 1 { s = s[..0]; } }
+    s = rows[..];
+    for &x, i in s[first()] { print("ref ", x); if i == 1 { s = s[..0]; } }
+    var many: i64[2][>..] = [[5, 6]];
+    let none: i64[2][>..] = [];
+    var r .= many;
+    for x, i in r[0] { print("by reference ", x); if i == 1 { r .= none; } }
+    var kept: i64[2][>..] = [[7, 8]];
+    r .= kept;
+    for &x, i in r[0] { x += 10; if i == 1 { r .= none; continue; } print("not the last ", x); }
+    print(kept);
+}
+
 fn main() {
+    rows();
     for i in 12 { print(rounds(i), " ", searching(i * 11), " ", blocks(i), " ", matched(i)); }
     print(both(true, true), " ", both(true, false), " ", both(false, true), " ", both(false, false));
     let a, b = swapped(3, 4);

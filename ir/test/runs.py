@@ -488,6 +488,14 @@ RESULTS = [
      "store @s, %t } for %y in %s { call say(%y) !3 store @s, %s } return", "1\n1\n2\n3\n", None),
     # In the last iteration the slice still has a length, though not all of its elements.
     (A + "%s = slice @a, 0:i64, 3:i64, 3:i64 for %x, %i in %s { call say(%x) !3 %l = eq %i, 2:i64 if %l { pop @a } } return", "1\n2\n3\n", None),
+    # How long a T[n] is, its type says: after the last iteration, there need not be any more.
+    ("local @a: i64[2][>..] build init @a as $a { local @o: i64[2] build init @o as $o { write $o, 1:i64 write $o, 2:i64 } %o = load @o write $a, %o } "
+     "%n = len @a for %x, %i in @a[0:i64 < %n] { call say(%x) !3 %l = eq %i, 1:i64 if %l { truncate @a, 0:i64 } } return", "1\n2\n", None),
+    ("local @a: i64[2][>..] build init @a as $a { local @o: i64[2] build init @o as $o { write $o, 1:i64 write $o, 2:i64 } %o = load @o write $a, %o } "
+     "%n = len @a for ref %x, %i in @a[0:i64 < %n] { %v = load %x.* call say(%v) !3 %l = eq %i, 1:i64 if %l { truncate @a, 0:i64 } } return", "1\n2\n", None),
+    # Also of a slice that is in storage.
+    (A + "%s = slice @a, 0:i64, 3:i64, 3:i64 local @s: i64[:] store @s, %s for %x, %i in @s { call say(%x) !3 %l = eq %i, 2:i64 if %l { pop @a } } "
+     "return", "1\n2\n3\n", None),
     # Handed over.
     ("fn main() { " + A + "call f() with @a !3 return } fn f() with own @x: i64[>..] { push @x, 4:i64 " + show("@x") + "return }",
      "[1, 2, 3, 4]\n", None),
@@ -703,6 +711,10 @@ MISTAKES = [
     *(("fn main() { local @x: i64[2] call f() with @x !3 return } fn f() with @y: i64[2] { store @y[0:i64 < 2:i64], 1:i64 store @y[1:i64 < 2:i64], "
        "2:i64 " + use + " return }", use.removesuffix(" { }"), "@x has no contents yet")
       for use in ("%v = load @y", "%r = ref @y", "%n = len @y", "for %x in @y { }")),
+    ("fn main() { local @x: i64[0] call f() with @x !3 return } fn f() with @y: i64[0] { for %x in @y { } return }", "for %x in @y", "@x has no contents yet"),
+    # Before the last iteration, the way to a T[n] is still taken.
+    ("local @a: i64[2][>..] build init @a as $a { local @o: i64[2] build init @o as $o { write $o, 1:i64 write $o, 2:i64 } %o = load @o write $a, %o } "
+     "%n = len @a for %x in @a[0:i64 < %n] { truncate @a, 0:i64 } return", "for %x in @a[0:i64 < %n]", "there is no element 0: the length is 0"),
     ("fn main() { local @x: i64 call f() with @x !3 return } fn f() with @y: i64 { %v = load @y return }", "%v = load @y", "@x has no contents yet"),
     (ONE + "build init @x as $x { write $x, 1:i64 } return", "build init @x as $x", "@x has contents already"),
     (ONE + "block :l { build init @x as $x { break :l } } return", "build init @x as $x", "@x has contents already"),

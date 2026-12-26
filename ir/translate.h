@@ -1813,17 +1813,24 @@ private:
             struct Back { Walk *&walk, *outer; ~Back() { walk = outer; } } back { walk, exchange(walk, &mine) };
             return Whole(Array(x->iter), l);
         };
-        Find();
+        auto a = Find();
+        auto Each = [&](Val i) { Bound(Give(ref ? OP_REF : OP_LOAD, { Step(a, i) }, l), i); };
+        if (IsKind(Behind(Gives(x->iter)), T_FIXED)) {
+            // How long it is, its type says. So the way is not taken once more after the last iteration.
+            auto i = NewValue("i", m.I64());
+            Leavable(Target::LOOP, OP_COUNT, l, {}, [&] { a = Find(); Each(i); }, { m.Immediate(m.I64(), 0), a.n }, { i.id });
+            return;
+        }
         auto at = Aside(m.Immediate(m.I64(), 0), l);
         Leavable(Target::LOOP, OP_LOOP, l, {}, [&] {
-            auto a = Find();
+            a = Find();
             auto i = Give(OP_LOAD, { Spot(at) }, l);
             auto o = Start(OP_IF, { Give(OP_LT, { i, a.n }, l) }, l);
             o.blocks.push_back(In([] {}));
             o.blocks.push_back(In([&] { Leave(targets.back(), {}, l); }));
             Put(std::move(o), true, NOTYPE, l);
             Do(OP_STORE, { Spot(at), Give(OP_ADD, { i, m.Immediate(m.I64(), 1) }, l) }, l);
-            Bound(Give(ref ? OP_REF : OP_LOAD, { Step(a, i) }, l), i);
+            Each(i);
         });
     }
 
